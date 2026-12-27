@@ -1,6 +1,7 @@
-HOME_DIR := $(HOME)
-LLVM_MINGW := $(HOME_DIR)/project/MacGaming/toolchains/llvm-mingw-20260908-ucrt-macos-universal
-WINE_DIR := $(HOME_DIR)/project/MacGaming/toolchains/wine
+# Override on the command line or via environment variables:
+#   make -C pe LLVM_MINGW=/path/to/llvm-mingw WINE_DIR=/path/to/wine all
+LLVM_MINGW ?= /usr/local/llvm-mingw
+WINE_DIR ?= /usr/local/wine
 
 ARM64EC_CC := $(LLVM_MINGW)/bin/arm64ec-w64-mingw32-gcc
 X64_CC := $(LLVM_MINGW)/bin/x86_64-w64-mingw32-gcc

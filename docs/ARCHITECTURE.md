@@ -4,8 +4,8 @@
 
 ## 1. Non-Negotiable Invariants
 
-1. **Strict isolation from `~/project/MacGaming/dxmt`**: `dxmt/AGENTS.md` forbids AI-generated code for contributions to DXMT. This repository is an independent clean-room project; never edit or commit inside `~/project/MacGaming/dxmt`.
-2. **`wine.app` signature invariance**: Never modify or re-sign `~/Library/Application Support/Yaagl ZZZ OS/wine/lib/wine/aarch64-unix/wine.app` (preserves Apple `com.apple.developer.cross-architecture-support`).
+1. **Clean-room independence**: Independent clean-room Rust implementation; do not copy code from DXMT, vkd3d-proton, or other third-party D3D12 translation layers.
+2. **`wine.app` signature invariance**: Never modify or re-sign the installed Wine 12 `wine.app` bundle (preserves Apple `com.apple.developer.cross-architecture-support`); run integration tests against an isolated APFS clone.
 3. **Single owner per piece of state**: Every resource, command stream, descriptor table, residency set, and PSO cache entry has exactly one owning module and thread-safety contract.
 4. **Native-first verification**: Core D3D12 logic, IR optimization, barrier resolution, and live Metal 4 GPU execution must be testable via `cargo test` on macOS without launching Wine.
 
@@ -20,7 +20,7 @@ All touched boundaries verified on the target host (Apple M5 Max, macOS 27.3.1, 
 2. **Wine 12 ARM64EC + Apple CrossArchitecture**:
    - Loads builtin ARM64EC PE DLLs from `aarch64-windows/` (verified: `PE32+ executable (DLL) Aarch64`) and pairs them via `__wine_init_unix_call()` / `__wine_unix_call()` with native arm64 Mach-O `.so` in `aarch64-unix/`.
    - Both PE code and Unix `.so` share the **same 64-bit virtual address space** inside one macOS process (enabling zero-copy UMA `MTLBuffer.contents` sharing for `ID3D12Resource::Map`).
-   - Cached local toolchains: `~/project/MacGaming/toolchains/llvm-mingw-20260908-ucrt-macos-universal/bin/arm64ec-w64-mingw32-gcc` and `~/project/MacGaming/toolchains/wine/bin/winebuild`.
+   - Requires an ARM64EC `llvm-mingw` toolchain (`arm64ec-w64-mingw32-gcc`) and Wine 12 `winebuild` (`make -C pe LLVM_MINGW=... WINE_DIR=... all`).
 3. **macOS Windowing (`winemac.so`)**:
    - Exposes `macdrv_functions` via `dlsym(RTLD_DEFAULT, "macdrv_functions")` to map `HWND` → `client_cocoa_view` → `macdrv_view_create_metal_view` → `macdrv_view_get_metal_layer` (`CAMetalLayer*`).
 4. **Apple Metal 4 (`MacOSX.sdk`, verified present)**:
@@ -272,7 +272,7 @@ Each phase ends with an executable exit predicate (`prove-it-works` / `benchmark
   - `pe/` minimal ARM64EC `d3d12.dll` + `dxgi.dll` + `d3d12mt4.dll` and `mt4-wine` (`d3d12mt4.so`).
 - **Exit Predicates**:
   1. `cargo test` executes real Metal 4 GPU compute + copy + render pass on M5 Max and verifies readback pixels/buffers (exit 0).
-  2. Minimal Windows `d3d12_smoke.exe` runs under Yaagl Wine 12 + CrossArchitecture (with `wine.app` signature verified untouched) and passes offscreen Compute→Copy→Render pixel verification + onscreen `Present`.
+  2. Minimal Windows `d3d12_smoke.exe` runs under Wine 12 ARM64EC + CrossArchitecture (with `wine.app` signature verified untouched) and passes offscreen Compute→Copy→Render pixel verification + onscreen `Present`.
 
 ### Phase 2 — Parallel Architecture Tracks (`/teamwork` Fan-Out)
 Once Phase 1 locks `mt4-wire` and `mt4-hal`, four tracks proceed in parallel:

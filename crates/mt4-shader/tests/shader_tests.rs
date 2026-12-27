@@ -29,9 +29,7 @@ fn locate_or_extract_d3dmetal() -> Option<(PathBuf, Option<TempDirGuard>)> {
         }
     }
 
-    let home = std::env::var_os("HOME")?;
-    let zip_path = PathBuf::from(home)
-        .join("Library/Application Support/Yaagl ZZZ OS/d3dmetal-native-cache/D3DMetal.framework-4.0b2.zip");
+    let zip_path = PathBuf::from(std::env::var_os("MT4_D3DMETAL_ZIP")?);
     if !zip_path.exists() {
         return None;
     }
@@ -216,7 +214,7 @@ fn missing_irconverter_library_returns_clear_error_without_crash() {
 #[test]
 fn dynamic_dxil_and_dxbc_translation_runs_on_metal4_gpu() {
     let Some((irconv_path, _guard)) = locate_or_extract_d3dmetal() else {
-        eprintln!("skipping live libmetalirconverter test: D3DMetal.framework-4.0b2.zip not found");
+        eprintln!("skipping live libmetalirconverter test: set MT4_IRCONVERTER_PATH or MT4_D3DMETAL_ZIP");
         return;
     };
 
@@ -519,7 +517,7 @@ fn build_sm5_vs_and_ps_input_layout() -> (Vec<u8>, Vec<u8>) {
 #[test]
 fn dxbc_vs_5_0_and_ps_5_0_with_input_layout_runs_on_metal4_gpu() {
     let Some((irconv_path, _guard)) = locate_or_extract_d3dmetal() else {
-        eprintln!("skipping live libmetalirconverter graphics test: D3DMetal.framework-4.0b2.zip not found");
+        eprintln!("skipping live libmetalirconverter graphics test: set MT4_IRCONVERTER_PATH or MT4_D3DMETAL_ZIP");
         return;
     };
 

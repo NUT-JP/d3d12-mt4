@@ -69,14 +69,11 @@ def find_default_irconv(tmp_dir: Path) -> str | None:
     env_path = os.environ.get("MT4_IRCONVERTER_PATH")
     if env_path and os.path.isfile(env_path):
         return env_path
-    zip_path = (
-        Path.home()
-        / "Library/Application Support/Yaagl ZZZ OS/d3dmetal-native-cache/D3DMetal.framework-4.0b2.zip"
-    )
-    if zip_path.is_file():
+    zip_env = os.environ.get("MT4_D3DMETAL_ZIP")
+    if zip_env and os.path.isfile(zip_env):
         extract_dir = tmp_dir / "d3dmetal"
         extract_dir.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["unzip", "-q", str(zip_path), "-d", str(extract_dir)], check=True)
+        subprocess.run(["unzip", "-q", zip_env, "-d", str(extract_dir)], check=True)
         cand = extract_dir / "D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib"
         if cand.is_file():
             return str(cand)
@@ -120,13 +117,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run vkd3d-proton d3d12.exe tests on d3d12-mt4")
     parser.add_argument(
         "--vkd3d-exe",
-        default=str(repo_root().parent / "vkd3d-proton/build-tests/d3d12.exe"),
-        help="Path to compiled vkd3d-proton d3d12.exe",
+        default=os.environ.get(
+            "VKD3D_D3D12_EXE",
+            str(repo_root().parent / "vkd3d-proton/build-tests/d3d12.exe"),
+        ),
+        help="Path to compiled vkd3d-proton d3d12.exe (or set VKD3D_D3D12_EXE)",
     )
     parser.add_argument(
         "--wine-src",
-        default=str(Path.home() / "Library/Application Support/Yaagl ZZZ OS/wine"),
-        help="Source Wine 12 tree to APFS-clone into an isolated temp directory",
+        default=os.environ.get("MT4_WINE_DIR") or os.environ.get("WINE_DIR") or "",
+        help="Source Wine 12 ARM64EC tree to APFS-clone into an isolated temp directory (or set MT4_WINE_DIR / WINE_DIR)",
     )
     parser.add_argument(
         "--suite",
@@ -152,6 +152,13 @@ def main() -> int:
         if not f.is_file():
             print(f"ERROR: missing built artifact {f}; run `make -C pe` first", file=sys.stderr)
             return 2
+
+    if not args.wine_src or not Path(args.wine_src).is_dir():
+        print(
+            "ERROR: Wine source tree not specified or missing; pass --wine-src /path/to/wine or set MT4_WINE_DIR",
+            file=sys.stderr,
+        )
+        return 2
 
     wine_app = Path(args.wine_src) / "lib/wine/aarch64-unix/wine.app"
     tmp_dir = Path(tempfile.mkdtemp(prefix="d3d12-mt4-vkd3d-"))

@@ -432,12 +432,13 @@ pub fn stages_from_barrier_layout(layout: u32) -> Mt4Stages {
         | 0x15 => Mt4Stages::VERTEX | Mt4Stages::FRAGMENT | Mt4Stages::DISPATCH,
         D3D12_BARRIER_LAYOUT_COPY_SOURCE
         | D3D12_BARRIER_LAYOUT_COPY_DEST
-        | D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE
-        | D3D12_BARRIER_LAYOUT_RESOLVE_DEST
         | 0x16
         | 0x17
         | 0x1c
         | 0x1d => Mt4Stages::BLIT,
+        D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE | D3D12_BARRIER_LAYOUT_RESOLVE_DEST => {
+            Mt4Stages::FRAGMENT | Mt4Stages::BLIT
+        }
         0x18 | 0x19 => Mt4Stages::DISPATCH | Mt4Stages::BLIT,
         0x1a | 0x1b => Mt4Stages::DISPATCH,
         _ => Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE,
@@ -448,8 +449,8 @@ pub fn stages_from_barrier_layout(layout: u32) -> Mt4Stages {
 pub fn resolve_legacy_barrier(b: &LegacyBarrierWire) -> (Mt4Stages, Mt4Stages, bool) {
     match b.kind {
         D3D12_RESOURCE_BARRIER_TYPE_UAV => (
-            Mt4Stages::DISPATCH | Mt4Stages::FRAGMENT,
-            Mt4Stages::DISPATCH | Mt4Stages::FRAGMENT | Mt4Stages::BLIT,
+            Mt4Stages::VERTEX | Mt4Stages::FRAGMENT | Mt4Stages::DISPATCH | Mt4Stages::BLIT,
+            Mt4Stages::VERTEX | Mt4Stages::FRAGMENT | Mt4Stages::DISPATCH | Mt4Stages::BLIT,
             true,
         ),
         D3D12_RESOURCE_BARRIER_TYPE_ALIASING => (

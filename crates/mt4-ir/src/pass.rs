@@ -9,8 +9,9 @@ use mt4_wire::{
 use crate::barrier::{
     enhanced_access_is_potential_read, enhanced_layout_is_potential_read,
     legacy_state_is_potential_read, resolve_enhanced_barriers, resolve_legacy_barrier,
-    BarrierScope, Mt4Barrier, Mt4Stages, D3D12_BARRIER_LAYOUT_PRESENT,
-    D3D12_BARRIER_LAYOUT_UNDEFINED, D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY,
+    stages_from_barrier_access, stages_from_barrier_sync, BarrierScope, Mt4Barrier, Mt4Stages,
+    D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_LAYOUT_PRESENT, D3D12_BARRIER_LAYOUT_UNDEFINED,
+    D3D12_BARRIER_SYNC_SPLIT, D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY,
     D3D12_RESOURCE_BARRIER_FLAG_END_ONLY, D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
     D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV,
     D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
@@ -283,7 +284,7 @@ pub struct CompiledComputePass {
 
 #[derive(Clone, Debug)]
 pub enum CompiledPass {
-    Render(CompiledRenderPass),
+    Render(Box<CompiledRenderPass>),
     Compute(CompiledComputePass),
     WriteTimestamp { query_heap: u64, index: u32 },
     ResolveSubresource(CmdResolveSubresource),
@@ -370,6 +371,7 @@ enum TimelineEvent {
     },
     BarrierRead {
         resource: Option<u64>,
+        plane_mask: u8,
     },
     DiscardTexture {
         resource: u64,
@@ -377,6 +379,8 @@ enum TimelineEvent {
         num_mips: u32,
         first_slice: u32,
         num_slices: u32,
+        first_plane: u32,
+        num_planes: u32,
     },
 }
 
@@ -401,12 +405,55 @@ struct PassBuilder<'a> {
 
     pending_after_queue: Option<(Mt4Stages, Mt4Stages, bool)>,
     pending_split_barriers: Vec<(u64, u32, Mt4Stages, Mt4Stages, bool)>,
-    active_copy_writes: Vec<(u64, u64, u64)>,
-    active_copy_reads: Vec<(u64, u64, u64)>,
+    active_copy_writes: Vec<(u64, u64, u128)>,
+    active_copy_reads: Vec<(u64, u64, u128)>,
 }
 
-fn ranges_overlap(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
-    a.0 == b.0 && a.1 < b.2 && b.1 < a.2
+fn ranges_overlap(a: (u64, u64, u128), b: (u64, u64, u128)) -> bool {
+    a.0 == b.0 && (a.1 as u128) < b.2 && (b.1 as u128) < a.2
+}
+
+fn enhanced_split_begin_after_stages(sync_before: u32, access_before: u32) -> Mt4Stages {
+    let mut a = stages_from_barrier_sync(sync_before);
+    if a.is_empty() && access_before != D3D12_BARRIER_ACCESS_NO_ACCESS {
+        a = stages_from_barrier_access(access_before);
+    }
+    if a.is_empty() {
+        Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE
+    } else {
+        a
+    }
+}
+
+#[inline]
+fn plane_range_covers(plane_idx: u32, first_plane: u32, num_planes: u32) -> bool {
+    num_planes > 0
+        && plane_idx >= first_plane
+        && (num_planes == u32::MAX || (plane_idx as u64) < (first_plane as u64) + (num_planes as u64))
+}
+
+#[inline]
+fn discard_covered_plane_mask(
+    first_mip: u32,
+    num_mips: u32,
+    num_slices: u32,
+    first_plane: u32,
+    num_planes: u32,
+) -> u8 {
+    if first_mip == u32::MAX {
+        return 0x3;
+    }
+    if num_mips == 0 || num_slices == 0 {
+        return 0;
+    }
+    let mut mask = 0u8;
+    if plane_range_covers(0, first_plane, num_planes) {
+        mask |= 0x1;
+    }
+    if plane_range_covers(1, first_plane, num_planes) {
+        mask |= 0x2;
+    }
+    mask
 }
 
 impl<'a> PassBuilder<'a> {
@@ -491,7 +538,7 @@ impl<'a> PassBuilder<'a> {
         if let Some(rp) = self.open_render.take() {
             let pass_idx = self.passes.len();
             self.record_render_pass_timeline(pass_idx, &rp);
-            self.passes.push(CompiledPass::Render(rp));
+            self.passes.push(CompiledPass::Render(Box::new(rp)));
         }
     }
 
@@ -541,7 +588,7 @@ impl<'a> PassBuilder<'a> {
         };
         let pass_idx = self.passes.len();
         self.record_render_pass_timeline(pass_idx, &rp);
-        self.passes.push(CompiledPass::Render(rp));
+        self.passes.push(CompiledPass::Render(Box::new(rp)));
     }
 
     fn emit_standalone_dsv_clear(&mut self, clear: PendingDsvClear) {
@@ -586,15 +633,23 @@ impl<'a> PassBuilder<'a> {
         };
         let pass_idx = self.passes.len();
         self.record_render_pass_timeline(pass_idx, &rp);
-        self.passes.push(CompiledPass::Render(rp));
+        self.passes.push(CompiledPass::Render(Box::new(rp)));
     }
 
     /// Emits any pending clears that cannot fold into an upcoming draw on `current_rtvs`/`current_dsv`.
     fn flush_unmatched_pending_clears(&mut self) {
         let mut remaining_rtv = Vec::new();
         let rtv_clears = core::mem::take(&mut self.pending_rtv_clears);
+        let cleared_handles: Vec<u64> = rtv_clears.iter().map(|(h, _)| *h).collect();
         for (h, color) in rtv_clears {
-            if self.current_rtvs.contains(&h) {
+            let key_h = self.rtv_key(h);
+            let aliases_loaded_rtv = self.current_rtvs.iter().any(|&other| {
+                other != 0
+                    && other != h
+                    && !cleared_handles.contains(&other)
+                    && targets_overlap(key_h, h, self.rtv_key(other), other)
+            });
+            if self.current_rtvs.contains(&h) && !aliases_loaded_rtv {
                 remaining_rtv.push((h, color));
             } else {
                 self.emit_standalone_rtv_clear(h, color);
@@ -691,7 +746,7 @@ impl<'a> PassBuilder<'a> {
         };
         let pass_idx = self.passes.len();
         self.record_render_pass_timeline(pass_idx, &rp);
-        self.passes.push(CompiledPass::Render(rp));
+        self.passes.push(CompiledPass::Render(Box::new(rp)));
     }
 
     fn infer_rt_dims(&self, rtvs: &[u64], dsv: Option<u64>) -> (u32, u32) {
@@ -793,7 +848,12 @@ impl<'a> PassBuilder<'a> {
 
     fn ensure_open_render(&mut self) -> &mut CompiledRenderPass {
         self.flush_open_compute();
-        if self.open_render.is_none() {
+        if let Some(rp) = &mut self.open_render {
+            if !self.pending_gfx_cmds.is_empty() {
+                let cmds = core::mem::take(&mut self.pending_gfx_cmds);
+                rp.commands.extend(cmds);
+            }
+        } else {
             self.flush_unmatched_pending_clears();
             let mut rp = self.new_render_pass_from_current();
             if let Some((after, before, vis)) = self.pending_after_queue.take() {
@@ -814,9 +874,6 @@ impl<'a> PassBuilder<'a> {
             }
             self.pending_gfx_cmds.clear();
             self.open_render = Some(rp);
-        } else if !self.pending_gfx_cmds.is_empty() {
-            let cmds = core::mem::take(&mut self.pending_gfx_cmds);
-            self.open_render.as_mut().unwrap().commands.extend(cmds);
         }
         self.open_render.as_mut().unwrap()
     }
@@ -824,7 +881,12 @@ impl<'a> PassBuilder<'a> {
     fn ensure_open_compute(&mut self) -> &mut CompiledComputePass {
         self.flush_open_render();
         self.flush_all_pending_clears();
-        if self.open_compute.is_none() {
+        if let Some(cp) = &mut self.open_compute {
+            if !self.pending_compute_cmds.is_empty() {
+                let cmds = core::mem::take(&mut self.pending_compute_cmds);
+                cp.commands.extend(cmds);
+            }
+        } else {
             let mut cp = CompiledComputePass {
                 initial_state: self.compute_state.clone(),
                 commands: Vec::new(),
@@ -847,9 +909,6 @@ impl<'a> PassBuilder<'a> {
             }
             self.pending_compute_cmds.clear();
             self.open_compute = Some(cp);
-        } else if !self.pending_compute_cmds.is_empty() {
-            let cmds = core::mem::take(&mut self.pending_compute_cmds);
-            self.open_compute.as_mut().unwrap().commands.extend(cmds);
         }
         self.open_compute.as_mut().unwrap()
     }
@@ -864,37 +923,37 @@ impl<'a> PassBuilder<'a> {
         let after_render = after.intersects(Mt4Stages::ALL_RENDER);
         let before_render = before.intersects(Mt4Stages::ALL_RENDER);
 
-        if self.open_compute.is_some() && after_compute && before_compute {
-            let cp = self.open_compute.as_mut().unwrap();
-            let new_barrier = Mt4Barrier {
-                scope: BarrierScope::IntraEncoder,
-                after_stages: after & Mt4Stages::ALL_COMPUTE,
-                before_stages: before & Mt4Stages::ALL_COMPUTE,
-                visibility_device: vis,
-            };
-            if let Some(ComputeCmd::Barrier(prev)) = cp.commands.last_mut() {
-                if prev.scope == BarrierScope::IntraEncoder {
-                    prev.after_stages |= new_barrier.after_stages;
-                    prev.before_stages |= new_barrier.before_stages;
-                    prev.visibility_device |= new_barrier.visibility_device;
+        if after_compute && before_compute {
+            if let Some(cp) = &mut self.open_compute {
+                let new_barrier = Mt4Barrier {
+                    scope: BarrierScope::IntraEncoder,
+                    after_stages: after & Mt4Stages::ALL_COMPUTE,
+                    before_stages: before & Mt4Stages::ALL_COMPUTE,
+                    visibility_device: vis,
+                };
+                if let Some(ComputeCmd::Barrier(prev)) = cp.commands.last_mut() {
+                    if prev.scope == BarrierScope::IntraEncoder {
+                        prev.after_stages |= new_barrier.after_stages;
+                        prev.before_stages |= new_barrier.before_stages;
+                        prev.visibility_device |= new_barrier.visibility_device;
+                    } else {
+                        cp.commands.push(ComputeCmd::Barrier(new_barrier));
+                    }
                 } else {
                     cp.commands.push(ComputeCmd::Barrier(new_barrier));
                 }
-            } else {
-                cp.commands.push(ComputeCmd::Barrier(new_barrier));
-            }
-            if new_barrier.after_stages.intersects(Mt4Stages::BLIT)
-                && new_barrier.before_stages.intersects(Mt4Stages::BLIT)
-            {
-                self.active_copy_writes.clear();
-                self.active_copy_reads.clear();
-            }
-            if !before_render {
-                return;
+                if new_barrier.after_stages.intersects(Mt4Stages::BLIT)
+                    && new_barrier.before_stages.intersects(Mt4Stages::BLIT)
+                {
+                    self.active_copy_writes.clear();
+                    self.active_copy_reads.clear();
+                }
+                if !before_render {
+                    return;
+                }
             }
         }
 
-        // Cross-pass boundary: close open passes (and any pending clears touched by this barrier).
         if after_render && !after_compute && before_compute {
             self.flush_open_render();
         } else if after_compute && before_render && !before_compute {
@@ -988,7 +1047,7 @@ impl<'a> PassBuilder<'a> {
                 if dest_offset > 64
                     || (dest_offset as usize)
                         .checked_add(words.len())
-                        .map_or(true, |end| end > 64)
+                        .is_none_or(|end| end > 64)
                 {
                     return Err(DecodeError::InvalidCount {
                         chunk: 0,
@@ -1013,7 +1072,7 @@ impl<'a> PassBuilder<'a> {
                 if dest_offset > 64
                     || (dest_offset as usize)
                         .checked_add(words.len())
-                        .map_or(true, |end| end > 64)
+                        .is_none_or(|end| end > 64)
                 {
                     return Err(DecodeError::InvalidCount {
                         chunk: 0,
@@ -1100,6 +1159,13 @@ impl<'a> PassBuilder<'a> {
                 if self.open_render.is_some() {
                     self.flush_open_render();
                 }
+                let new_key = self.rtv_key(rtv_handle);
+                let aliases_other = self.pending_rtv_clears.iter().any(|&(h, _)| {
+                    h != rtv_handle && targets_overlap(self.rtv_key(h), h, new_key, rtv_handle)
+                });
+                if aliases_other {
+                    self.flush_all_pending_clears();
+                }
                 if let Some(entry) = self
                     .pending_rtv_clears
                     .iter_mut()
@@ -1119,6 +1185,14 @@ impl<'a> PassBuilder<'a> {
                 let clear_stencil = (flags & 2) != 0;
                 if !clear_depth && !clear_stencil {
                     return Ok(());
+                }
+                let new_key = self.dsv_key(dsv_handle);
+                let aliases_other = self.pending_dsv_clears.iter().any(|c| {
+                    c.dsv_handle != dsv_handle
+                        && targets_overlap(self.dsv_key(c.dsv_handle), c.dsv_handle, new_key, dsv_handle)
+                });
+                if aliases_other {
+                    self.flush_all_pending_clears();
                 }
                 if let Some(entry) = self
                     .pending_dsv_clears
@@ -1291,8 +1365,8 @@ impl<'a> PassBuilder<'a> {
             }
             DecodedCmd::CopyBufferRegion(c) => {
                 self.flush_open_render();
-                let dst_range = (c.dst, c.dst_off, c.dst_off.saturating_add(c.num_bytes));
-                let src_range = (c.src, c.src_off, c.src_off.saturating_add(c.num_bytes));
+                let dst_range = (c.dst, c.dst_off, (c.dst_off as u128) + (c.num_bytes as u128));
+                let src_range = (c.src, c.src_off, (c.src_off as u128) + (c.num_bytes as u128));
                 let needs_hazard_barrier = c.num_bytes > 0
                     && (self
                         .active_copy_writes
@@ -1308,7 +1382,7 @@ impl<'a> PassBuilder<'a> {
                         scope: BarrierScope::IntraEncoder,
                         after_stages: Mt4Stages::BLIT,
                         before_stages: Mt4Stages::BLIT,
-                        visibility_device: false,
+                        visibility_device: true,
                     }));
                 }
                 cp.commands.push(ComputeCmd::CopyBufferRegion(c));
@@ -1385,7 +1459,10 @@ impl<'a> PassBuilder<'a> {
                     self.flush_all_pending_clears();
                 }
                 for r in read_events {
-                    self.timeline.push(TimelineEvent::BarrierRead { resource: r });
+                    self.timeline.push(TimelineEvent::BarrierRead {
+                        resource: r,
+                        plane_mask: 0x3,
+                    });
                 }
                 self.record_barrier(after, before, vis);
             }
@@ -1393,40 +1470,96 @@ impl<'a> PassBuilder<'a> {
                 let (after, before, vis) = resolve_enhanced_barriers(&global, &buffer, &texture);
 
                 let mut touched_resources: Vec<Option<u64>> = Vec::new();
-                let mut read_events: Vec<Option<u64>> = Vec::new();
-                let mut discard_events: Vec<(u64, u32, u32, u32, u32)> = Vec::new();
+                let mut read_events: Vec<(Option<u64>, u8)> = Vec::new();
+                let mut discard_events: Vec<(u64, u32, u32, u32, u32, u32, u32)> = Vec::new();
 
                 for g in &global {
+                    if g.sync_after == D3D12_BARRIER_SYNC_SPLIT {
+                        let a = enhanced_split_begin_after_stages(g.sync_before, g.access_before);
+                        self.pending_split_barriers.push((
+                            0,
+                            u32::MAX,
+                            a,
+                            Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE,
+                            true,
+                        ));
+                    } else if g.sync_before == D3D12_BARRIER_SYNC_SPLIT {
+                        self.pending_split_barriers.retain(|(r, _, _, _, _)| *r != 0);
+                    }
                     touched_resources.push(None);
                     if enhanced_access_is_potential_read(g.access_after) {
-                        read_events.push(None);
+                        read_events.push((None, 0x3));
                     }
                 }
                 for b in &buffer {
+                    if b.sync_after == D3D12_BARRIER_SYNC_SPLIT {
+                        let a = enhanced_split_begin_after_stages(b.sync_before, b.access_before);
+                        self.pending_split_barriers.push((
+                            b.resource,
+                            u32::MAX,
+                            a,
+                            Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE,
+                            true,
+                        ));
+                    } else if b.sync_before == D3D12_BARRIER_SYNC_SPLIT {
+                        self.pending_split_barriers
+                            .retain(|(r, _, _, _, _)| *r != b.resource);
+                    }
                     touched_resources.push((b.resource != 0).then_some(b.resource));
                     if enhanced_access_is_potential_read(b.access_after) {
-                        read_events.push((b.resource != 0).then_some(b.resource));
+                        read_events.push(((b.resource != 0).then_some(b.resource), 0x3));
                     }
                 }
                 for t in &texture {
-                    let is_discard = (t.flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD) != 0
-                        || t.layout_after == D3D12_BARRIER_LAYOUT_UNDEFINED;
-                    if is_discard && t.resource != 0 {
-                        discard_events.push((
+                    if t.sync_after == D3D12_BARRIER_SYNC_SPLIT {
+                        let a = enhanced_split_begin_after_stages(t.sync_before, t.access_before);
+                        self.pending_split_barriers.push((
                             t.resource,
                             t.first_mip,
-                            t.num_mips,
-                            t.first_slice,
-                            t.num_slices,
+                            a,
+                            Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE,
+                            true,
                         ));
+                    } else if t.sync_before == D3D12_BARRIER_SYNC_SPLIT {
+                        self.pending_split_barriers
+                            .retain(|(r, _, _, _, _)| *r != t.resource);
                     }
+                    let is_discard = (t.flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD) != 0
+                        || t.layout_after == D3D12_BARRIER_LAYOUT_UNDEFINED;
+                    let discarded_plane_mask = if is_discard && t.resource != 0 {
+                        let m = discard_covered_plane_mask(
+                            t.first_mip,
+                            t.num_mips,
+                            t.num_slices,
+                            t.first_plane,
+                            t.num_planes,
+                        );
+                        if m != 0 {
+                            discard_events.push((
+                                t.resource,
+                                t.first_mip,
+                                t.num_mips,
+                                t.first_slice,
+                                t.num_slices,
+                                t.first_plane,
+                                t.num_planes,
+                            ));
+                        }
+                        m
+                    } else {
+                        0
+                    };
                     touched_resources.push((t.resource != 0).then_some(t.resource));
-                    if !is_discard
+                    let non_discarded_planes = 0x3u8 & !discarded_plane_mask;
+                    if non_discarded_planes != 0
                         && (enhanced_access_is_potential_read(t.access_after)
                             || enhanced_layout_is_potential_read(t.layout_after)
                             || t.layout_after == D3D12_BARRIER_LAYOUT_PRESENT)
                     {
-                        read_events.push((t.resource != 0).then_some(t.resource));
+                        read_events.push((
+                            (t.resource != 0).then_some(t.resource),
+                            non_discarded_planes,
+                        ));
                     }
                 }
 
@@ -1436,17 +1569,26 @@ impl<'a> PassBuilder<'a> {
                 if self.pending_clears_may_alias_resources(&touched_resources) {
                     self.flush_all_pending_clears();
                 }
-                for (res, first_mip, num_mips, first_slice, num_slices) in discard_events {
+                // Emit BarrierRead events before DiscardTexture so a global/resource read
+                // in the same EnhancedBarrier batch always blocks StoreAction::DontCare.
+                for (r, plane_mask) in read_events {
+                    self.timeline.push(TimelineEvent::BarrierRead {
+                        resource: r,
+                        plane_mask,
+                    });
+                }
+                for (res, first_mip, num_mips, first_slice, num_slices, first_plane, num_planes) in
+                    discard_events
+                {
                     self.timeline.push(TimelineEvent::DiscardTexture {
                         resource: res,
                         first_mip,
                         num_mips,
                         first_slice,
                         num_slices,
+                        first_plane,
+                        num_planes,
                     });
-                }
-                for r in read_events {
-                    self.timeline.push(TimelineEvent::BarrierRead { resource: r });
                 }
                 self.record_barrier(after, before, vis);
             }
@@ -1568,7 +1710,7 @@ fn slices_cover(earlier_s: u32, earlier_c: u32, later_s: u32, later_c: u32) -> b
 }
 
 #[inline]
-fn targets_overlap(a: TargetKey, va: u64, b: TargetKey, vb: u64) -> bool {
+fn targets_overlap(a: TargetKey, _va: u64, b: TargetKey, _vb: u64) -> bool {
     match (a, b) {
         (TargetKey::Resource(r1, m1, s1, c1), TargetKey::Resource(r2, m2, s2, c2)) => {
             r1 == r2
@@ -1576,7 +1718,8 @@ fn targets_overlap(a: TargetKey, va: u64, b: TargetKey, vb: u64) -> bool {
                 && slices_overlap(s1, c1, s2, c2)
         }
         (TargetKey::View(v1), TargetKey::View(v2)) => v1 == v2,
-        _ => va != 0 && va == vb,
+        (TargetKey::Resource(..), TargetKey::View(_))
+        | (TargetKey::View(_), TargetKey::Resource(..)) => true,
     }
 }
 
@@ -1605,29 +1748,59 @@ fn infer_transient_store_actions(passes: &mut [CompiledPass], timeline: &[Timeli
         };
 
         let mut can_drop_store = false;
-        for later in &timeline[ev_idx + 1..] {
-            match *later {
+        let mut cursor = ev_idx + 1;
+        while cursor < timeline.len() {
+            match timeline[cursor] {
                 TimelineEvent::AttachmentAccess {
                     pass_idx: later_pass,
-                    plane: later_plane,
-                    view_handle: later_view,
-                    key: later_key,
-                    loads,
-                    clears,
+                    ..
                 } => {
-                    if later_pass == pass_idx {
-                        continue;
+                    // Inspect all AttachmentAccess events belonging to `later_pass` together
+                    // so a Load on MRT slot 1 overrides a Clear on MRT slot 0 in the same pass.
+                    let mut group_end = cursor + 1;
+                    while group_end < timeline.len() {
+                        if matches!(
+                            timeline[group_end],
+                            TimelineEvent::AttachmentAccess { pass_idx: p, .. } if p == later_pass
+                        ) {
+                            group_end += 1;
+                        } else {
+                            break;
+                        }
                     }
-                    if later_plane == plane {
-                        if loads && targets_overlap(key, view_handle, later_key, later_view) {
+                    if later_pass != pass_idx {
+                        let mut any_load = false;
+                        let mut any_full_clear = false;
+                        for later in &timeline[cursor..group_end] {
+                            if let TimelineEvent::AttachmentAccess {
+                                plane: later_plane,
+                                view_handle: later_view,
+                                key: later_key,
+                                loads,
+                                clears,
+                                ..
+                            } = *later
+                            {
+                                if later_plane == plane {
+                                    if loads && targets_overlap(key, view_handle, later_key, later_view) {
+                                        any_load = true;
+                                    }
+                                    if clears && same_target(key, view_handle, later_key, later_view) {
+                                        any_full_clear = true;
+                                    }
+                                }
+                            }
+                        }
+                        if any_load {
                             can_drop_store = false;
                             break;
                         }
-                        if clears && same_target(key, view_handle, later_key, later_view) {
+                        if any_full_clear {
                             can_drop_store = true;
                             break;
                         }
                     }
+                    cursor = group_end;
                 }
                 TimelineEvent::DiscardTexture {
                     resource,
@@ -1635,14 +1808,22 @@ fn infer_transient_store_actions(passes: &mut [CompiledPass], timeline: &[Timeli
                     num_mips,
                     first_slice,
                     num_slices,
+                    first_plane,
+                    num_planes,
                 } => {
                     if let TargetKey::Resource(res, m, s, c) = key {
                         if res == resource {
                             let covers_all = first_mip == u32::MAX;
+                            let plane_idx = match plane {
+                                AttachmentPlane::Color | AttachmentPlane::Depth => 0u32,
+                                AttachmentPlane::Stencil => 1u32,
+                            };
+                            let covers_plane = covers_all
+                                || plane_range_covers(plane_idx, first_plane, num_planes);
                             let covers_mip = covers_all
                                 || (num_mips > 0
                                     && if m == u32::MAX {
-                                        num_mips == u32::MAX
+                                        first_mip == 0 && num_mips == u32::MAX
                                     } else {
                                         m >= first_mip
                                             && (num_mips == u32::MAX
@@ -1651,27 +1832,40 @@ fn infer_transient_store_actions(passes: &mut [CompiledPass], timeline: &[Timeli
                                     });
                             let covers_slice =
                                 covers_all || slices_cover(s, c, first_slice, num_slices);
-                            if covers_mip && covers_slice {
+                            if covers_plane && covers_mip && covers_slice {
                                 can_drop_store = true;
                                 break;
                             }
                         }
                     }
+                    cursor += 1;
                 }
-                TimelineEvent::CopyTexture { src_res } => match (key, src_res) {
-                    (TargetKey::Resource(res, _, _, _), Some(src)) if res != src => {}
-                    _ => {
-                        can_drop_store = false;
-                        break;
+                TimelineEvent::CopyTexture { src_res } => {
+                    match (key, src_res) {
+                        (TargetKey::Resource(res, _, _, _), Some(src)) if res != src => {}
+                        _ => {
+                            can_drop_store = false;
+                            break;
+                        }
                     }
-                },
-                TimelineEvent::BarrierRead { resource } => match (key, resource) {
-                    (TargetKey::Resource(res, _, _, _), Some(r)) if res != r => {}
-                    _ => {
-                        can_drop_store = false;
-                        break;
+                    cursor += 1;
+                }
+                TimelineEvent::BarrierRead { resource, plane_mask } => {
+                    let pbit = match plane {
+                        AttachmentPlane::Color | AttachmentPlane::Depth => 0x1u8,
+                        AttachmentPlane::Stencil => 0x2u8,
+                    };
+                    if (plane_mask & pbit) != 0 {
+                        match (key, resource) {
+                            (TargetKey::Resource(res, _, _, _), Some(r)) if res != r => {}
+                            _ => {
+                                can_drop_store = false;
+                                break;
+                            }
+                        }
                     }
-                },
+                    cursor += 1;
+                }
             }
         }
 

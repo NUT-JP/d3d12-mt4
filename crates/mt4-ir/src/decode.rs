@@ -333,7 +333,7 @@ fn decode_single(op: CmdOp, cur: &mut Cursor<'_>) -> Result<DecodedCmd, DecodeEr
             if dest_offset > 64
                 || dest_offset
                     .checked_add(num_32bit)
-                    .map_or(true, |end| end > 64)
+                    .is_none_or(|end| end > 64)
             {
                 return Err(DecodeError::InvalidCount {
                     chunk,

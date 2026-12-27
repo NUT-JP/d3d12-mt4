@@ -8,3 +8,5 @@ pe/build/
 *.a
 *.exe
 .DS_Store
+__pycache__/
+*.pyc

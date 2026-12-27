@@ -205,10 +205,267 @@ fn missing_irconverter_library_returns_clear_error_without_crash() {
 
     let sm5 = build_minimal_sm5_cs_dxbc();
     assert!(!is_dxil_container(&sm5));
-    assert!(matches!(
-        comp.translate_blob(&sm5, &rs),
-        Err(ShaderError::UnsupportedBytecode(_))
-    ));
+    let sm5_pure = comp
+        .translate_blob(&sm5, &rs)
+        .expect("pure-Rust mt4-dxbc should translate SM5 DXBC without irconverter");
+    assert!(sm5_pure.msl_source.is_some());
+    assert!(sm5_pure.metallib.is_empty());
+    assert_eq!(sm5_pure.threads_per_threadgroup, [1, 1, 1]);
+}
+
+#[test]
+fn pure_rust_dxbc_vs_5_0_and_ps_5_0_runs_on_metal4_gpu_without_irconverter() {
+    let comp = CompositeTranslator::new(DirectMslTranslator::default(), None);
+    assert!(!comp.has_ir_converter());
+    let rs = RootSignatureLayout::default();
+    let (vs_dxbc, ps_dxbc) = build_sm5_vs_and_ps_input_layout();
+
+    let vs_tr = comp
+        .translate_graphics_vs(&vs_dxbc, &rs, &[])
+        .expect("pure-Rust translate vs_5_0");
+    let ps_tr = comp
+        .translate_blob(&ps_dxbc, &rs)
+        .expect("pure-Rust translate ps_5_0");
+
+    let vs_src = vs_tr.msl_source.as_deref().expect("VS MSL source");
+    let ps_src = ps_tr.msl_source.as_deref().expect("PS MSL source");
+    assert_eq!(
+        vs_tr.stage_in_attributes,
+        vec![
+            StageInAttribute {
+                name: "position0".to_string(),
+                attribute_index: IR_STAGE_IN_ATTRIBUTE_START_INDEX,
+            },
+            StageInAttribute {
+                name: "texcoord0".to_string(),
+                attribute_index: IR_STAGE_IN_ATTRIBUTE_START_INDEX + 1,
+            },
+            StageInAttribute {
+                name: "color0".to_string(),
+                attribute_index: IR_STAGE_IN_ATTRIBUTE_START_INDEX + 2,
+            },
+        ]
+    );
+
+    let dev = Mt4Device::create_system_default().expect("Metal 4 device");
+    let compiler = dev.new_compiler(None, Some("pure_dxbc_gfx_test")).unwrap();
+    let vs_lib = compiler
+        .new_library_with_source(vs_src, Some(&vs_tr.entry_point))
+        .expect("compile pure-Rust VS MSL");
+    let ps_lib = compiler
+        .new_library_with_source(ps_src, Some(&ps_tr.entry_point))
+        .expect("compile pure-Rust PS MSL");
+
+    let mut attrs = vec![
+        VertexAttributeDesc {
+            format: Mt4VertexFormat::Invalid,
+            offset: 0,
+            buffer_index: 0,
+        };
+        (IR_STAGE_IN_ATTRIBUTE_START_INDEX + 3) as usize
+    ];
+    attrs[IR_STAGE_IN_ATTRIBUTE_START_INDEX as usize] = VertexAttributeDesc {
+        format: Mt4VertexFormat::Float4,
+        offset: 0,
+        buffer_index: 16,
+    };
+    attrs[(IR_STAGE_IN_ATTRIBUTE_START_INDEX + 1) as usize] = VertexAttributeDesc {
+        format: Mt4VertexFormat::Float2,
+        offset: 16,
+        buffer_index: 16,
+    };
+    attrs[(IR_STAGE_IN_ATTRIBUTE_START_INDEX + 2) as usize] = VertexAttributeDesc {
+        format: Mt4VertexFormat::Float4,
+        offset: 0,
+        buffer_index: 17,
+    };
+
+    let pso = compiler
+        .new_render_pipeline(
+            &RenderPipelineDescriptor {
+                vertex_library: &vs_lib,
+                vertex_function: &vs_tr.entry_point,
+                fragment_library: Some(&ps_lib),
+                fragment_function: Some(&ps_tr.entry_point),
+                color_attachments: vec![RenderColorAttachmentDesc {
+                    pixel_format: Mt4PixelFormat::RGBA8_UNORM,
+                    ..Default::default()
+                }],
+                raster_sample_count: 1,
+                rasterization_enabled: true,
+                input_primitive_topology: Mt4PrimitiveTopologyClass::Triangle,
+                vertex_attributes: attrs,
+                vertex_layouts: vec![
+                    VertexBufferLayoutDesc {
+                        buffer_index: 16,
+                        stride: 24,
+                        step_function: Mt4VertexStepFunction::PerVertex,
+                        step_rate: 1,
+                    },
+                    VertexBufferLayoutDesc {
+                        buffer_index: 17,
+                        stride: 16,
+                        step_function: Mt4VertexStepFunction::PerVertex,
+                        step_rate: 1,
+                    },
+                ],
+                label: Some("pure_rust_dxbc_vs_ps"),
+            },
+            &[],
+        )
+        .expect("new_render_pipeline from pure-Rust mt4-dxbc");
+
+    #[rustfmt::skip]
+    let vb0_data: [f32; 18] = [
+        -1.0, -1.0, 0.0, 1.0,  0.25, 0.50,
+         3.0, -1.0, 0.0, 1.0,  0.25, 0.50,
+        -1.0,  3.0, 0.0, 1.0,  0.25, 0.50,
+    ];
+    #[rustfmt::skip]
+    let vb1_data: [f32; 12] = [
+        0.25, 0.25, 0.75, 1.0,
+        0.25, 0.25, 0.75, 1.0,
+        0.25, 0.25, 0.75, 1.0,
+    ];
+    let vb0 = dev
+        .new_buffer_with_bytes(
+            unsafe {
+                core::slice::from_raw_parts(
+                    vb0_data.as_ptr() as *const u8,
+                    core::mem::size_of_val(&vb0_data),
+                )
+            },
+            Mt4ResourceOptions::STORAGE_MODE_SHARED,
+        )
+        .unwrap();
+    let vb1 = dev
+        .new_buffer_with_bytes(
+            unsafe {
+                core::slice::from_raw_parts(
+                    vb1_data.as_ptr() as *const u8,
+                    core::mem::size_of_val(&vb1_data),
+                )
+            },
+            Mt4ResourceOptions::STORAGE_MODE_SHARED,
+        )
+        .unwrap();
+    let rt_tex = dev
+        .new_texture(&TextureDescriptor {
+            texture_type: Mt4TextureType::D2,
+            pixel_format: Mt4PixelFormat::RGBA8_UNORM,
+            width: 4,
+            height: 4,
+            storage_mode: Mt4StorageMode::Private,
+            usage: Mt4TextureUsage::RENDER_TARGET | Mt4TextureUsage::SHADER_READ,
+            ..Default::default()
+        })
+        .unwrap();
+    let readback = dev
+        .new_buffer(64, Mt4ResourceOptions::STORAGE_MODE_SHARED)
+        .unwrap();
+
+    let res_set = dev.new_residency_set(8, Some("pure_dxbc_rs")).unwrap();
+    res_set.add_allocations(&[&vb0, &vb1, &rt_tex, &readback]);
+    res_set.commit();
+
+    let queue = dev.new_command_queue(Some("pure_dxbc_q")).unwrap();
+    queue.add_residency_set(&res_set);
+    let mut alloc = dev.new_command_allocator(None).unwrap();
+    let mut cb = dev.new_command_buffer().unwrap();
+    let ev = dev.new_shared_event().unwrap();
+
+    let mut arg_table = dev
+        .new_argument_table(&ArgumentTableDescriptor {
+            max_buffer_bind_count: 31,
+            max_texture_bind_count: 16,
+            max_sampler_state_bind_count: 16,
+            initialize_bindings: true,
+            support_attribute_strides: true,
+            label: None,
+        })
+        .unwrap();
+    arg_table.set_address_with_stride(vb0.gpu_address(), 24, 16);
+    arg_table.set_address_with_stride(vb1.gpu_address(), 16, 17);
+
+    cb.begin(&mut alloc);
+    cb.use_residency_set(&res_set);
+    {
+        let rp = RenderPassDesc {
+            color_attachments: vec![ColorAttachmentPassDesc {
+                texture: &rt_tex,
+                level: 0,
+                slice: 0,
+                depth_plane: 0,
+                load_action: Mt4LoadAction::Clear,
+                store_action: Mt4StoreAction::Store,
+                clear_color: [0.0, 0.0, 0.0, 0.0],
+            }],
+            render_target_width: 4,
+            render_target_height: 4,
+            ..Default::default()
+        };
+        let mut ren = cb.render_encoder(&rp).unwrap();
+        ren.set_pipeline_state(&pso);
+        ren.set_viewport(Mt4Viewport {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: 4.0,
+            height: 4.0,
+            z_near: 0.0,
+            z_far: 1.0,
+        });
+        ren.set_scissor_rect(Mt4ScissorRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        });
+        ren.set_argument_table(
+            Some(&arg_table),
+            Mt4RenderStages::VERTEX | Mt4RenderStages::FRAGMENT,
+        );
+        ren.draw_primitives(Mt4PrimitiveType::Triangle, 0, 3, 1, 0);
+        ren.end();
+    }
+    {
+        let mut comp_enc = cb.compute_encoder().unwrap();
+        comp_enc.barrier_after_queue_stages(
+            Mt4Stages::FRAGMENT,
+            Mt4Stages::BLIT,
+            Mt4VisibilityOptions::DEVICE,
+        );
+        comp_enc.copy_texture_to_buffer(
+            &rt_tex,
+            0,
+            0,
+            Mt4Origin { x: 0, y: 0, z: 0 },
+            Mt4Size {
+                width: 4,
+                height: 4,
+                depth: 1,
+            },
+            &readback,
+            0,
+            16,
+            64,
+        );
+        comp_enc.end();
+    }
+    cb.end();
+
+    queue.commit(&[&cb]);
+    queue.signal_event(&ev, 1);
+    assert!(ev.wait_until_signaled(1, 5_000), "GPU timeout");
+
+    let pixels = unsafe { readback.as_slice().unwrap() };
+    for px in pixels.chunks_exact(4) {
+        assert!((px[0] as i32 - 128).abs() <= 2, "R mismatch: {:?}", px);
+        assert!((px[1] as i32 - 191).abs() <= 2, "G mismatch: {:?}", px);
+        assert!((px[2] as i32 - 191).abs() <= 2, "B mismatch: {:?}", px);
+        assert_eq!(px[3], 255, "A mismatch: {:?}", px);
+    }
+
+    queue.remove_residency_set(&res_set);
 }
 
 #[test]
@@ -228,9 +485,9 @@ fn dynamic_dxil_and_dxbc_translation_runs_on_metal4_gpu() {
     let comp = CompositeTranslator::new(DirectMslTranslator::default(), Some(ir_tr.clone()));
     assert!(comp.has_ir_converter());
 
-    // 1) Translate SM5 DXBC -> DXIL -> AIR metallib via libdxilconv + libmetalirconverter
+    // 1) Translate SM5 DXBC -> DXIL -> AIR metallib directly via libdxilconv + libmetalirconverter
     let sm5_dxbc = build_minimal_sm5_cs_dxbc();
-    let sm5_out = comp
+    let sm5_out = ir_tr
         .translate_blob(&sm5_dxbc, &RootSignatureLayout::default())
         .expect("SM5 DXBC -> DXIL -> AIR translation");
     assert!(sm5_out.msl_source.is_none());
@@ -242,7 +499,7 @@ fn dynamic_dxil_and_dxbc_translation_runs_on_metal4_gpu() {
 
     // 1b) Verify `[numthreads(4, 4, 1)]` is extracted from IRShaderReflectionCopyComputeInfo
     let sm5_cs_441 = build_minimal_sm5_cs_dxbc_with_threads(4, 4, 1);
-    let sm5_441_out = comp
+    let sm5_441_out = ir_tr
         .translate_blob(&sm5_cs_441, &RootSignatureLayout::default())
         .expect("SM5 DXBC [numthreads(4,4,1)] translation");
     assert!(sm5_441_out.metallib.starts_with(b"MTLB"));
@@ -523,7 +780,6 @@ fn dxbc_vs_5_0_and_ps_5_0_with_input_layout_runs_on_metal4_gpu() {
 
     let ir_tr = MetalIrConverterTranslator::new(&irconv_path, None)
         .expect("load libmetalirconverter + libdxilconv");
-    let comp = CompositeTranslator::new(DirectMslTranslator::default(), Some(ir_tr));
     let rs = RootSignatureLayout::default();
     let (vs_dxbc, ps_dxbc) = build_sm5_vs_and_ps_input_layout();
 
@@ -557,10 +813,10 @@ fn dxbc_vs_5_0_and_ps_5_0_with_input_layout_runs_on_metal4_gpu() {
         },
     ];
 
-    let vs_tr = comp
+    let vs_tr = ir_tr
         .translate_graphics_vs(&vs_dxbc, &rs, &inputs)
         .expect("translate vs_5_0");
-    let ps_tr = comp.translate_blob(&ps_dxbc, &rs).expect("translate ps_5_0");
+    let ps_tr = ir_tr.translate_blob(&ps_dxbc, &rs).expect("translate ps_5_0");
 
     assert!(vs_tr.metallib.starts_with(b"MTLB"));
     assert!(ps_tr.metallib.starts_with(b"MTLB"));

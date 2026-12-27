@@ -35,9 +35,11 @@ UNIX_SO_DEPS := \
 	$(wildcard ../crates/mt4-wine/src/*.rs) \
 	$(wildcard ../crates/mt4-core/src/*.rs) \
 	$(wildcard ../crates/mt4-hal/src/*.rs) \
+	$(wildcard ../crates/mt4-sys/src/*.rs) \
 	$(wildcard ../crates/mt4-wire/src/*.rs) \
 	$(wildcard ../crates/mt4-ir/src/*.rs) \
-	$(wildcard ../crates/mt4-shader/src/*.rs)
+	$(wildcard ../crates/mt4-shader/src/*.rs) \
+	$(wildcard ../crates/mt4-dxbc/src/*.rs)
 
 $(UNIX_SO): $(UNIX_SO_DEPS) | $(UNIX_DIR)
 	cargo build --manifest-path $(RUST_ROOT)/Cargo.toml -p mt4-wine --release

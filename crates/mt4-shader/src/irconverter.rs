@@ -460,7 +460,7 @@ impl InProcessBackend {
         dxil: &[u8],
         root_sig: &RootSignatureLayout,
         entry_hint: Option<&str>,
-    ) -> Result<(Vec<u8>, String, Vec<StageInAttribute>, [u32; 3]), ShaderError> {
+    ) -> Result<IrCompileOutput, ShaderError> {
         let rs_blob = serialize_dxbc_rts0_if_nonempty(root_sig);
         let c_entry = match entry_hint {
             Some(e) if !e.is_empty() => Some(
@@ -951,7 +951,7 @@ impl X86HelperBackend {
         shader: &[u8],
         root_sig: &RootSignatureLayout,
         entry_hint: Option<&str>,
-    ) -> Result<(Vec<u8>, String, Vec<StageInAttribute>, [u32; 3]), ShaderError> {
+    ) -> Result<IrCompileOutput, ShaderError> {
         // Validate frame sizes in Rust BEFORE locking or writing to the helper process.
         if shader.is_empty() {
             return Err(ShaderError::InvalidBlob("empty shader bytecode".into()));
@@ -1061,6 +1061,8 @@ impl core::fmt::Debug for MetalIrConverterTranslator {
             .finish()
     }
 }
+
+type IrCompileOutput = (Vec<u8>, String, Vec<StageInAttribute>, [u32; 3]);
 
 impl MetalIrConverterTranslator {
     /// Reads `MT4_IRCONVERTER_PATH` and optional `MT4_DXILCONV_PATH` (defaulting to sibling
@@ -1238,12 +1240,42 @@ impl ShaderTranslator for MetalIrConverterTranslator {
     }
 }
 
-/// Composite translator routing `MT4M`/`MT4A`/`MTLB`/MSL to [`crate::DirectMslTranslator`]
-/// and `DXBC`/`DXIL` to [`MetalIrConverterTranslator`] when configured.
+/// Backend routing preference for [`CompositeTranslator`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum ShaderBackendPref {
+    /// Try pure-Rust `mt4-dxbc` first for SM4/SM5 DXBC; fall back to `MetalIrConverterTranslator`
+    /// (when configured) for DXIL or unsupported SM5 features.
+    #[default]
+    Auto,
+    /// Use pure-Rust `mt4-dxbc` exclusively for DXBC (never invoke Apple `libmetalirconverter`).
+    DxbcOnly,
+    /// Prefer Apple `libmetalirconverter` when configured, falling back to `mt4-dxbc`.
+    IrConvFirst,
+}
+
+impl ShaderBackendPref {
+    pub fn from_env() -> Self {
+        match std::env::var("MT4_SHADER_BACKEND")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "dxbc" | "rust" => Self::DxbcOnly,
+            "irconv" | "apple" => Self::IrConvFirst,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Composite translator routing `MT4M`/`MT4A`/`MTLB`/MSL to [`crate::DirectMslTranslator`],
+/// SM4/SM5 `DXBC` to pure-Rust [`crate::DxbcMslTranslator`], and `DXIL` (or fallback) to
+/// [`MetalIrConverterTranslator`] when configured.
 #[derive(Clone, Debug, Default)]
 pub struct CompositeTranslator {
     pub direct: crate::DirectMslTranslator,
+    pub dxbc: crate::DxbcMslTranslator,
     pub ir_converter: Option<MetalIrConverterTranslator>,
+    pub backend: ShaderBackendPref,
 }
 
 impl CompositeTranslator {
@@ -1253,25 +1285,34 @@ impl CompositeTranslator {
     ) -> Self {
         Self {
             direct,
+            dxbc: crate::DxbcMslTranslator,
             ir_converter,
+            backend: ShaderBackendPref::Auto,
         }
     }
 
-    /// Creates a `CompositeTranslator` loading [`MetalIrConverterTranslator`] from environment
-    /// (`MT4_IRCONVERTER_PATH`) if present and valid; otherwise operates in direct-MSL-only mode.
+    /// Creates a `CompositeTranslator` using pure-Rust `mt4-dxbc` for SM4/SM5 DXBC and optionally
+    /// loading [`MetalIrConverterTranslator`] from `MT4_IRCONVERTER_PATH` for DXIL/fallback.
     pub fn from_env() -> Self {
-        let ir_converter = match MetalIrConverterTranslator::from_env() {
-            Ok(ir) => Some(ir),
-            Err(e) => {
-                if std::env::var_os("MT4_LOG_ERRORS").is_some() {
-                    eprintln!("[mt4-shader] MetalIrConverterTranslator::from_env failed: {e}");
+        let backend = ShaderBackendPref::from_env();
+        let ir_converter = if backend == ShaderBackendPref::DxbcOnly {
+            None
+        } else {
+            match MetalIrConverterTranslator::from_env() {
+                Ok(ir) => Some(ir),
+                Err(e) => {
+                    if std::env::var_os("MT4_LOG_ERRORS").is_some() {
+                        eprintln!("[mt4-shader] MetalIrConverterTranslator::from_env failed: {e}");
+                    }
+                    None
                 }
-                None
             }
         };
         Self {
             direct: crate::DirectMslTranslator::default(),
+            dxbc: crate::DxbcMslTranslator,
             ir_converter,
+            backend,
         }
     }
 
@@ -1290,12 +1331,42 @@ impl ShaderTranslator for CompositeTranslator {
             ShaderBytecode::MslSource(_) | ShaderBytecode::PrecompiledAir(_) => {
                 self.direct.translate(input, root_sig)
             }
-            ShaderBytecode::Dxil(_) | ShaderBytecode::Dxbc(_) => {
+            ShaderBytecode::Dxbc(_) => match self.backend {
+                ShaderBackendPref::DxbcOnly => self.dxbc.translate(input, root_sig),
+                ShaderBackendPref::IrConvFirst => {
+                    if let Some(ref ir) = self.ir_converter {
+                        ir.translate(input, root_sig)
+                    } else {
+                        self.dxbc.translate(input, root_sig)
+                    }
+                }
+                ShaderBackendPref::Auto => match self.dxbc.translate(input, root_sig) {
+                    Ok(tr) => Ok(tr),
+                    Err(dxbc_err) => {
+                        if let Some(ref ir) = self.ir_converter {
+                            if std::env::var_os("MT4_LOG_ERRORS").is_some() {
+                                eprintln!(
+                                    "[mt4-shader] mt4-dxbc fallback to irconverter: {dxbc_err}"
+                                );
+                            }
+                            ir.translate(input, root_sig)
+                        } else {
+                            Err(dxbc_err)
+                        }
+                    }
+                },
+            },
+            ShaderBytecode::Dxil(_) => {
+                if self.backend == ShaderBackendPref::DxbcOnly {
+                    return Err(ShaderError::UnsupportedBytecode(
+                        "DXIL (SM6+) is disabled under MT4_SHADER_BACKEND=dxbc",
+                    ));
+                }
                 if let Some(ref ir) = self.ir_converter {
                     ir.translate(input, root_sig)
                 } else {
                     Err(ShaderError::UnsupportedBytecode(
-                        "DXBC/DXIL translation requires MT4_IRCONVERTER_PATH (MetalIrConverterTranslator not configured)",
+                        "DXIL (SM6+) translation requires MT4_IRCONVERTER_PATH (pure-Rust mt4-dxbc handles SM4.0/SM5.0/SM5.1)",
                     ))
                 }
             }
@@ -1336,13 +1407,11 @@ impl ShaderTranslator for CompositeTranslator {
         {
             return self.direct.translate_graphics_vs(bytes, root_sig, input_elements);
         }
-        if is_dxil_container(bytes) || (bytes.len() >= 4 && &bytes[0..4] == b"DXBC") {
-            if let Some(ref ir) = self.ir_converter {
-                return ir.translate_graphics_vs(bytes, root_sig, input_elements);
-            }
-            return Err(ShaderError::UnsupportedBytecode(
-                "DXBC/DXIL translation requires MT4_IRCONVERTER_PATH (MetalIrConverterTranslator not configured)",
-            ));
+        if is_dxil_container(bytes) {
+            return self.translate(ShaderBytecode::Dxil(bytes), root_sig);
+        }
+        if bytes.len() >= 4 && &bytes[0..4] == b"DXBC" {
+            return self.translate(ShaderBytecode::Dxbc(bytes), root_sig);
         }
         self.direct.translate_graphics_vs(bytes, root_sig, input_elements)
     }
@@ -1351,10 +1420,10 @@ impl ShaderTranslator for CompositeTranslator {
 /// Returns `true` if `bytes` is raw LLVM/DXIL bitcode (`BC\xc0\xde` or `0x0b17c0de` wrapper)
 /// or a `DXBC` container holding a `DXIL` chunk.
 pub fn is_dxil_container(bytes: &[u8]) -> bool {
-    if bytes.len() >= 4 {
-        if &bytes[0..4] == b"BC\xc0\xde" || bytes[0..4] == [0xde, 0xc0, 0x17, 0x0b] {
-            return true;
-        }
+    if bytes.len() >= 4
+        && (&bytes[0..4] == b"BC\xc0\xde" || bytes[0..4] == [0xde, 0xc0, 0x17, 0x0b])
+    {
+        return true;
     }
     if bytes.len() >= 32 && &bytes[0..4] == b"DXBC" {
         let chunk_count = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]) as usize;

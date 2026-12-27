@@ -5,6 +5,7 @@ edition.workspace = true
 build = "build.rs"
 
 [dependencies]
+mt4-dxbc = { version = "0.1.0", path = "../mt4-dxbc" }
 
 [dev-dependencies]
 mt4-hal = { path = "../mt4-hal" }

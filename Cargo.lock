@@ -23,7 +23,6 @@ name = "mt4-bench"
 version = "0.1.0"
 dependencies = [
  "cc",
- "mt4-core",
  "mt4-hal",
  "mt4-sys",
 ]
@@ -38,6 +37,10 @@ dependencies = [
  "mt4-sys",
  "mt4-wire",
 ]
+
+[[package]]
+name = "mt4-dxbc"
+version = "0.1.0"
 
 [[package]]
 name = "mt4-hal"
@@ -57,6 +60,7 @@ dependencies = [
 name = "mt4-shader"
 version = "0.1.0"
 dependencies = [
+ "mt4-dxbc",
  "mt4-hal",
 ]
 

@@ -350,6 +350,12 @@ impl Mt4Compiler {
             None => None,
         };
 
+        if desc.color_attachments.len() > 8 {
+            return Err(HalError::InvalidArgument(format!(
+                "render pipeline color attachment count {} exceeds Metal limit 8",
+                desc.color_attachments.len()
+            )));
+        }
         let mut raw_desc = Mt4RenderPipelineDesc {
             vertex_library: desc.vertex_library.raw(),
             vertex_function_name: c_vs.as_ptr(),
@@ -358,7 +364,7 @@ impl Mt4Compiler {
                 .map_or(core::ptr::null_mut(), |l| l.raw()),
             fragment_function_name: c_fs.as_ref().map_or(core::ptr::null(), |s| s.as_ptr()),
             color_attachments: [Mt4RenderColorAttachmentDesc::default(); 8],
-            color_attachment_count: desc.color_attachments.len().min(8) as u32,
+            color_attachment_count: desc.color_attachments.len() as u32,
             raster_sample_count: desc.raster_sample_count,
             rasterization_enabled: desc.rasterization_enabled,
             input_primitive_topology: desc.input_primitive_topology as u32,

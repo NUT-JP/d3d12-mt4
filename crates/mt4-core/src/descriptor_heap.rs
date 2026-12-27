@@ -297,7 +297,7 @@ impl DescriptorHeapState {
             return None;
         }
         let off = cpu_ptr - self.cpu_start;
-        if off % (self.stride as u64) != 0 {
+        if !off.is_multiple_of(self.stride as u64) {
             return None;
         }
         Some((off / (self.stride as u64)) as usize)
@@ -308,7 +308,7 @@ impl DescriptorHeapState {
             return None;
         }
         let off = gpu_ptr - self.gpu_start;
-        if off % (self.stride as u64) != 0 {
+        if !off.is_multiple_of(self.stride as u64) {
             return None;
         }
         Some((off / (self.stride as u64)) as usize)

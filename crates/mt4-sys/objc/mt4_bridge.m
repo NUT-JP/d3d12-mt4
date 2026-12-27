@@ -187,11 +187,14 @@ Mt4Obj mt4_buffer_new_texture_buffer(
                                                  width:(NSUInteger)width
                                        resourceOptions:[buf resourceOptions]
                                                  usage:(MTLTextureUsage)usage];
+            NSUInteger buf_len = [buf length];
+            if (bytes_per_row == 0 || (uint64_t)bytes_per_row > (uint64_t)buf_len) return NULL;
             NSUInteger align = [buf.device minimumLinearTextureAlignmentForPixelFormat:pf];
             if (align == 0) align = 16;
+            if ((uint64_t)bytes_per_row > UINT64_MAX - (uint64_t)(align - 1)) return NULL;
             NSUInteger bpr = ((NSUInteger)bytes_per_row + align - 1) & ~(align - 1);
             if (bpr == 0) bpr = align;
-            if (offset + bpr > [buf length]) return NULL;
+            if ((uint64_t)offset > (uint64_t)buf_len || (uint64_t)bpr > (uint64_t)buf_len - (uint64_t)offset) return NULL;
             id<MTLTexture> tex = [buf newTextureWithDescriptor:td
                                                         offset:(NSUInteger)offset
                                                    bytesPerRow:bpr];
@@ -2040,7 +2043,9 @@ uint64_t mt4_device_size_of_counter_heap_entry(Mt4Obj device, uint32_t type) {
 size_t mt4_counter_heap_resolve_range(Mt4Obj heap, uint32_t start, uint32_t count, void *out_buf, size_t out_cap) {
     @autoreleasepool {
         id<MTL4CounterHeap> ch = (__bridge id<MTL4CounterHeap>)heap;
-        if (!ch) return 0;
+        if (!ch || count == 0) return 0;
+        uint64_t heap_cnt = (uint64_t)[ch count];
+        if ((uint64_t)start > heap_cnt || (uint64_t)count > heap_cnt - (uint64_t)start) return 0;
         NSData *data = [ch resolveCounterRange:NSMakeRange(start, count)];
         if (!data) return 0;
         size_t len = [data length];

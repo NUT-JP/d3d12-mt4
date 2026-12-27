@@ -2072,8 +2072,7 @@ fragment float4 fs_tint(constant Tint &t [[buffer(0)]], texture2d<float> tex [[t
     dev_state.collect_retired();
     assert!(!dev_state.residency.is_resident(temp_raw));
 
-    for wid in 0..WORKERS {
-        let (_, rb_cpu) = worker_rbs[wid];
+    for (wid, &(_, rb_cpu)) in worker_rbs.iter().enumerate().take(WORKERS) {
         let got = unsafe { core::slice::from_raw_parts(rb_cpu as *const u32, 16) };
         for i in 0..16u32 {
             let expected = (wid as u32) * 10 + 5 + i + 100;

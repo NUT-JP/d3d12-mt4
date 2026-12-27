@@ -673,7 +673,6 @@ impl M4Context {
                 &readback_buf,
                 &src_tex,
                 &rt_tex,
-                &transient_tex,
             ]);
 
             lanes_state.push(M4LaneState {
@@ -961,7 +960,7 @@ impl M4Context {
                             &lane.readback_buf,
                             0,
                             bpi as u64,
-                        );
+                        )?;
                     }
                     comp.end();
                 }

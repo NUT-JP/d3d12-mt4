@@ -2,6 +2,12 @@
 name = "mt4-hal"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Safe RAII Rust Metal 4 HAL with compiler-checked Send/Sync contracts for parallel command encoding, unified compute/blit encoders, argument tables, and residency sets"
+readme = "README.md"
+keywords = ["metal", "metal4", "gpu", "graphics", "macos"]
+categories = ["graphics", "rendering::graphics-api", "os::macos-apis"]
 
 [dependencies]
-mt4-sys = { path = "../mt4-sys" }
+mt4-sys = { version = "0.1.0", path = "../mt4-sys" }

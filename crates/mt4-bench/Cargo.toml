@@ -2,12 +2,17 @@
 name = "mt4-bench"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Interleaved Metal 4 vs Metal 3 serial-MTLFence A/B benchmark harness with byte-for-byte parity checks and GPU hardware timestamp breakdowns"
+readme = "README.md"
+keywords = ["metal", "metal4", "benchmark", "gpu", "macos"]
+categories = ["graphics", "development-tools::profiling"]
 build = "build.rs"
 
 [build-dependencies]
 cc = "1"
 
 [dependencies]
-mt4-sys = { path = "../mt4-sys" }
-mt4-hal = { path = "../mt4-hal" }
-mt4-core = { path = "../mt4-core" }
+mt4-sys = { version = "0.1.0", path = "../mt4-sys" }
+mt4-hal = { version = "0.1.0", path = "../mt4-hal" }

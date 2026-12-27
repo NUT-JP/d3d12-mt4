@@ -151,6 +151,8 @@ fn compute_max_mip_levels(dim: u32, width: u32, height: u32, depth: u32, sample_
     }
 }
 
+type ValidatedTextureParams = (u32, u32, u16, u16, u32, Mt4TextureType, u32, u32);
+
 fn validate_texture_params(
     dim: u32,
     width: u64,
@@ -158,7 +160,7 @@ fn validate_texture_params(
     depth_or_array_raw: u16,
     mip_levels_raw: u16,
     sample_count_raw: u32,
-) -> Mt4Result<(u32, u32, u16, u16, u32, Mt4TextureType, u32, u32)> {
+) -> Mt4Result<ValidatedTextureParams> {
     if width == 0 || height == 0 || width > 16384 || height > 16384 {
         return Err(Mt4Error::InvalidArg(format!(
             "invalid texture dimensions width={width} height={height}"
@@ -358,8 +360,8 @@ impl ResourceState {
                 }
                 if args.alignment == 4096 {
                     // D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT: only valid for non-MSAA textures <= 64 KB.
-                    let est_blocks = ((w + bw - 1) / bw) as u64
-                        * ((h + bh - 1) / bh) as u64
+                    let est_blocks = w.div_ceil(bw) as u64
+                        * h.div_ceil(bh) as u64
                         * (depth_or_array as u64);
                     let est_bytes = est_blocks.saturating_mul(bpp as u64);
                     if sample_count > 1 || est_bytes > 65536 {
@@ -484,7 +486,7 @@ impl ResourceState {
                             .into(),
                     ));
                 }
-                if args.heap_offset % 65536 != 0 {
+                if !args.heap_offset.is_multiple_of(65536) {
                     return Err(Mt4Error::InvalidArg(format!(
                         "placed buffer offset {:#x} not 64KB-aligned",
                         args.heap_offset
@@ -505,7 +507,7 @@ impl ResourceState {
                 };
                 let sa = device.heap_buffer_size_and_align(len, opts);
                 let align = sa.align.max(1);
-                if args.heap_offset % align != 0 {
+                if !args.heap_offset.is_multiple_of(align) {
                     return Err(Mt4Error::InvalidArg(format!(
                         "placed buffer offset {:#x} not aligned to {:#x}",
                         args.heap_offset, align
@@ -593,8 +595,8 @@ impl ResourceState {
                 }
                 if args.alignment == 4096 {
                     // D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT: only valid for non-MSAA textures <= 64 KB.
-                    let est_blocks = ((w + bw - 1) / bw) as u64
-                        * ((h + bh - 1) / bh) as u64
+                    let est_blocks = w.div_ceil(bw) as u64
+                        * h.div_ceil(bh) as u64
                         * (depth_or_array as u64);
                     let est_bytes = est_blocks.saturating_mul(bpp as u64);
                     if sample_count > 1 || est_bytes > 65536 {
@@ -654,7 +656,7 @@ impl ResourceState {
                 };
                 let sa = device.heap_texture_size_and_align(&desc);
                 let align = sa.align.max(1);
-                if args.heap_offset % align != 0 {
+                if !args.heap_offset.is_multiple_of(align) {
                     return Err(Mt4Error::InvalidArg(format!(
                         "placed texture offset {:#x} not aligned to {:#x}",
                         args.heap_offset, align

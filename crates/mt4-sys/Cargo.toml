@@ -2,6 +2,12 @@
 name = "mt4-sys"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Low-level Objective-C Metal 4 C-ABI bridge and raw Rust FFI bindings for Apple Silicon (macOS 26+)"
+readme = "README.md"
+keywords = ["metal", "metal4", "gpu", "macos", "ffi"]
+categories = ["external-ffi-bindings", "graphics", "os::macos-apis"]
 build = "build.rs"
 
 [build-dependencies]

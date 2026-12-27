@@ -1,4 +1,65 @@
-//! Safe RAII Metal 4 HAL with explicit `Send + Sync` vs `Send + !Sync` thread-safety contracts.
+//! Safe RAII Rust bindings for Apple Metal 4 (`MTL4*`) on Apple Silicon (macOS 26+).
+//!
+//! `mt4-hal` encodes Metal 4 thread-safety rules in Rust's type system:
+//! - Immutable / thread-safe handles (`Mt4Device`, `Mt4CommandQueue`, `Mt4Buffer`,
+//!   `Mt4Texture`, `Mt4ComputePipeline`, `Mt4RenderPipeline`, `Mt4ResidencySet`,
+//!   `Mt4SharedEvent`) implement `Send + Sync + Clone`.
+//! - Thread-affine recording objects (`Mt4CommandAllocator`, `Mt4CommandBuffer`,
+//!   `Mt4ArgumentTable`) implement `Send + !Sync`, preventing data races while
+//!   enabling lock-free parallel command buffer recording across threads.
+//!
+//! # Quick Start
+//!
+//! ```no_run
+//! use mt4_hal::{
+//!     ArgumentTableDescriptor, Mt4Device, Mt4ResourceOptions, Mt4Size,
+//! };
+//!
+//! let dev = Mt4Device::create_system_default()?;
+//! let queue = dev.new_command_queue(Some("main"))?;
+//! let compiler = dev.new_compiler(None, Some("comp"))?;
+//! let lib = compiler.new_library_with_source(
+//!     "#include <metal_stdlib>\nusing namespace metal;\n\
+//!      kernel void fill(device uint *out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {\n\
+//!          out[gid] = gid * 2u;\n\
+//!      }",
+//!     Some("fill"),
+//! )?;
+//! let pso = compiler.new_compute_pipeline(&lib, "fill", &[])?;
+//!
+//! let buf = dev.new_buffer(64 * 4, Mt4ResourceOptions::STORAGE_MODE_SHARED)?;
+//! let res = dev.new_residency_set(8, Some("res"))?;
+//! res.add_allocations(&[&buf]);
+//! res.commit();
+//! queue.add_residency_set(&res);
+//!
+//! let mut alloc = dev.new_command_allocator(None)?;
+//! let mut cb = dev.new_command_buffer()?;
+//! let mut table = dev.new_argument_table(&ArgumentTableDescriptor {
+//!     max_buffer_bind_count: 4,
+//!     ..Default::default()
+//! })?;
+//! table.set_address(buf.gpu_address(), 0);
+//!
+//! cb.begin(&mut alloc);
+//! {
+//!     let mut enc = cb.compute_encoder()?;
+//!     enc.set_pipeline_state(&pso);
+//!     enc.set_argument_table(Some(&table));
+//!     enc.dispatch_threadgroups(
+//!         Mt4Size { width: 1, height: 1, depth: 1 },
+//!         Mt4Size { width: 64, height: 1, depth: 1 },
+//!     );
+//!     enc.end();
+//! }
+//! cb.end();
+//!
+//! let ev = dev.new_shared_event()?;
+//! queue.commit(&[&cb]);
+//! queue.signal_event(&ev, 1);
+//! assert!(ev.wait_until_signaled(1, 5_000));
+//! # Ok::<(), mt4_hal::HalError>(())
+//! ```
 
 pub mod encoder;
 pub mod layer;
@@ -81,29 +142,76 @@ macro_rules! shared_handle {
         }
 
         impl $name {
-            #[allow(dead_code)]
-            pub(crate) unsafe fn from_raw(raw: NonNull<c_void>) -> Self {
-                Self { raw }
-            }
-
             #[inline]
             pub fn raw(&self) -> Mt4Obj {
                 self.raw.as_ptr()
             }
         }
     };
+    ($name:ident, from_raw) => {
+        shared_handle!($name);
+
+        impl $name {
+            pub(crate) unsafe fn from_raw(raw: NonNull<c_void>) -> Self {
+                Self { raw }
+            }
+        }
+    };
 }
 
 shared_handle!(Mt4Device);
-shared_handle!(Mt4Library);
-shared_handle!(Mt4RenderPipeline);
-shared_handle!(Mt4ComputePipeline);
+shared_handle!(Mt4Library, from_raw);
+shared_handle!(Mt4RenderPipeline, from_raw);
+shared_handle!(Mt4ComputePipeline, from_raw);
 shared_handle!(Mt4SamplerState);
 shared_handle!(Mt4DepthStencilState);
 shared_handle!(Mt4SharedEvent);
 shared_handle!(Mt4Fence);
-shared_handle!(Mt4ResidencySet);
-shared_handle!(Mt4CounterHeap);
+shared_handle!(Mt4ResidencySet, from_raw);
+
+/// Thread-safe Metal 4 counter heap (`Send + Sync`) with cached entry count and stride.
+pub struct Mt4CounterHeap {
+    raw: NonNull<c_void>,
+    count: u32,
+    entry_size: u64,
+}
+
+unsafe impl Send for Mt4CounterHeap {}
+unsafe impl Sync for Mt4CounterHeap {}
+
+impl Clone for Mt4CounterHeap {
+    fn clone(&self) -> Self {
+        let ptr = unsafe { mt4_retain(self.raw.as_ptr()) };
+        Self {
+            raw: NonNull::new(ptr).expect("mt4_retain returned null"),
+            count: self.count,
+            entry_size: self.entry_size,
+        }
+    }
+}
+
+impl Drop for Mt4CounterHeap {
+    fn drop(&mut self) {
+        unsafe { mt4_release(self.raw.as_ptr()) };
+    }
+}
+
+impl Mt4CounterHeap {
+    #[inline]
+    pub fn raw(&self) -> Mt4Obj {
+        self.raw.as_ptr()
+    }
+
+    #[inline]
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    #[inline]
+    pub fn entry_size(&self) -> u64 {
+        self.entry_size
+    }
+}
 
 /// Thread-safe Metal `MTLHeap` (`Send + Sync`).
 pub struct Mt4Heap {
@@ -300,7 +408,7 @@ impl Mt4Buffer {
 
     /// # Safety
     /// Caller must ensure no concurrent GPU reads/writes overlap this range.
-    pub unsafe fn as_mut_slice(&self) -> Option<&mut [u8]> {
+    pub unsafe fn as_mut_slice(&mut self) -> Option<&mut [u8]> {
         let ptr = self.cpu_ptr()?;
         let len = self.len() as usize;
         Some(core::slice::from_raw_parts_mut(ptr, len))
@@ -517,6 +625,9 @@ impl Mt4ResidencySet {
 
 impl Mt4CounterHeap {
     pub fn resolve_range_u64(&self, start: u32, count: u32) -> Vec<u64> {
+        if count == 0 || start.checked_add(count).is_none_or(|end| end > self.count) {
+            return Vec::new();
+        }
         let mut out = vec![0u64; count as usize];
         let byte_cap = out.len() * core::mem::size_of::<u64>();
         let written = unsafe {
@@ -621,9 +732,15 @@ impl Mt4CommandBuffer {
         desc: &RenderPassDesc<'_>,
         options: Mt4RenderEncoderOptions,
     ) -> Result<Mt4RenderEncoder<'_>, HalError> {
+        if desc.color_attachments.len() > 8 {
+            return Err(HalError::InvalidArgument(format!(
+                "render pass color attachment count {} exceeds Metal limit 8",
+                desc.color_attachments.len()
+            )));
+        }
         let mut raw_desc = Mt4RenderPassDesc {
             color_attachments: [Mt4ColorAttachmentDesc::default(); 8],
-            color_attachment_count: desc.color_attachments.len().min(8) as u32,
+            color_attachment_count: desc.color_attachments.len() as u32,
             has_depth_attachment: desc.depth_attachment.is_some(),
             depth_attachment: Mt4DepthAttachmentDesc::default(),
             has_stencil_attachment: desc.stencil_attachment.is_some(),
@@ -716,26 +833,51 @@ impl Mt4CommandBuffer {
     pub fn resolve_counter_heap(
         &mut self,
         counter_heap: &Mt4CounterHeap,
-        start_index: u32,
-        count: u32,
+        range: core::ops::Range<u32>,
         dst_buffer: &Mt4Buffer,
         dst_offset: u64,
         wait_fence: Option<&Mt4Fence>,
         update_fence: Option<&Mt4Fence>,
-    ) {
-        let len = dst_buffer.len().saturating_sub(dst_offset);
+    ) -> Result<(), HalError> {
+        if range.start > range.end || range.end > counter_heap.count() {
+            return Err(HalError::InvalidArgument(format!(
+                "counter heap resolve range {:?} exceeds heap count {}",
+                range,
+                counter_heap.count()
+            )));
+        }
+        let count = range.end - range.start;
+        if count == 0 {
+            return Ok(());
+        }
+        let entry_size = counter_heap.entry_size().max(8);
+        let needed_bytes = (count as u64)
+            .checked_mul(entry_size)
+            .ok_or_else(|| HalError::InvalidArgument("counter heap resolve byte size overflow".into()))?;
+        let dst_len = dst_buffer.len();
+        if dst_offset > dst_len || needed_bytes > dst_len - dst_offset {
+            return Err(HalError::InvalidArgument(format!(
+                "counter heap resolve dst range [{}..+{}) exceeds buffer length {}",
+                dst_offset, needed_bytes, dst_len
+            )));
+        }
+        let dst_va = dst_buffer
+            .gpu_address()
+            .checked_add(dst_offset)
+            .ok_or_else(|| HalError::InvalidArgument("counter heap resolve dst GPU address overflow".into()))?;
         unsafe {
             mt4_command_buffer_resolve_counter_heap(
                 self.raw.as_ptr(),
                 counter_heap.raw(),
-                start_index,
+                range.start,
                 count,
-                dst_buffer.gpu_address() + dst_offset,
-                len,
+                dst_va,
+                dst_len - dst_offset,
                 wait_fence.map_or(core::ptr::null_mut(), |f| f.raw()),
                 update_fence.map_or(core::ptr::null_mut(), |f| f.raw()),
             )
         };
+        Ok(())
     }
 }
 
@@ -1223,8 +1365,13 @@ impl Mt4Device {
                 err_buf.len(),
             )
         };
+        let entry_size = self.size_of_counter_heap_entry(heap_type);
         NonNull::new(ptr)
-            .map(|raw| Mt4CounterHeap { raw })
+            .map(|raw| Mt4CounterHeap {
+                raw,
+                count,
+                entry_size,
+            })
             .ok_or_else(|| HalError::Metal(err_from_buf(&err_buf)))
     }
 

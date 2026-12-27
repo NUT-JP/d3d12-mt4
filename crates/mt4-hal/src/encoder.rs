@@ -5,7 +5,7 @@ use mt4_sys::*;
 
 use crate::types::*;
 use crate::{
-    Mt4ArgumentTable, Mt4Buffer, Mt4CommandBuffer, Mt4ComputePipeline, Mt4CounterHeap,
+    HalError, Mt4ArgumentTable, Mt4Buffer, Mt4CommandBuffer, Mt4ComputePipeline, Mt4CounterHeap,
     Mt4DepthStencilState, Mt4Fence, Mt4RenderPipeline, Mt4Texture,
 };
 
@@ -91,7 +91,22 @@ impl<'a> Mt4ComputeEncoder<'a> {
         dst: &Mt4Buffer,
         dst_offset: u64,
         size: u64,
-    ) {
+    ) -> Result<(), HalError> {
+        let src_len = src.len();
+        let dst_len = dst.len();
+        if src_offset > src_len || size > src_len - src_offset {
+            return Err(HalError::InvalidArgument(format!(
+                "copy_buffer_to_buffer src range [{src_offset}..+{size}) exceeds buffer length {src_len}"
+            )));
+        }
+        if dst_offset > dst_len || size > dst_len - dst_offset {
+            return Err(HalError::InvalidArgument(format!(
+                "copy_buffer_to_buffer dst range [{dst_offset}..+{size}) exceeds buffer length {dst_len}"
+            )));
+        }
+        if size == 0 {
+            return Ok(());
+        }
         unsafe {
             mt4_compute_encoder_copy_buffer_to_buffer(
                 self.raw.as_ptr(),
@@ -102,6 +117,7 @@ impl<'a> Mt4ComputeEncoder<'a> {
                 size,
             )
         };
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -253,7 +269,22 @@ impl<'a> Mt4ComputeEncoder<'a> {
         };
     }
 
-    pub fn fill_buffer(&mut self, buffer: &Mt4Buffer, offset: u64, length: u64, value: u8) {
+    pub fn fill_buffer(
+        &mut self,
+        buffer: &Mt4Buffer,
+        offset: u64,
+        length: u64,
+        value: u8,
+    ) -> Result<(), HalError> {
+        let buf_len = buffer.len();
+        if offset > buf_len || length > buf_len - offset {
+            return Err(HalError::InvalidArgument(format!(
+                "fill_buffer range [{offset}..+{length}) exceeds buffer length {buf_len}"
+            )));
+        }
+        if length == 0 {
+            return Ok(());
+        }
         unsafe {
             mt4_compute_encoder_fill_buffer(
                 self.raw.as_ptr(),
@@ -263,6 +294,7 @@ impl<'a> Mt4ComputeEncoder<'a> {
                 value,
             )
         };
+        Ok(())
     }
 
     pub fn write_timestamp(

@@ -631,7 +631,7 @@ pub fn parse_serialized_root_signature(blob: &[u8]) -> Mt4Result<RootSignatureLa
                 });
             }
             // CBV(2), SRV(3), UAV(4)
-            2 | 3 | 4 => {
+            2..=4 => {
                 let kind = match param_type {
                     2 => RootDescriptorType::Cbv,
                     3 => RootDescriptorType::Srv,

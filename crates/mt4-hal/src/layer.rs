@@ -35,7 +35,7 @@ impl Mt4Drawable {
     }
 }
 
-/// Non-owning handle to a `CAMetalLayer *` owned by `winemac.so`.
+/// Non-owning handle to a caller-managed `CAMetalLayer *`.
 /// Caller must guarantee the underlying `CAMetalLayer` outlives calls on this wrapper.
 #[derive(Copy, Clone)]
 pub struct Mt4MetalLayer {

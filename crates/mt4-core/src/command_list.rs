@@ -371,16 +371,14 @@ impl ArgState {
                                             let reg = r.metal_slot_base + i as u32;
                                             match entry.kind {
                                                 DescriptorKind::SrvTexture
-                                                | DescriptorKind::UavTexture => {
-                                                    if reg < MAX_TEXTURE_SLOTS {
+                                                | DescriptorKind::UavTexture
+                                                    if reg < MAX_TEXTURE_SLOTS => {
                                                         self.set_texture(reg, entry.resource_id);
                                                     }
-                                                }
-                                                DescriptorKind::Sampler => {
-                                                    if reg < MAX_SAMPLER_SLOTS {
+                                                DescriptorKind::Sampler
+                                                    if reg < MAX_SAMPLER_SLOTS => {
                                                         self.set_sampler(reg, entry.resource_id);
                                                     }
-                                                }
                                                 _ => {}
                                             }
                                         }
@@ -1005,7 +1003,7 @@ fn resolve_indirect_clamp(
 
     enc.set_pipeline_state(clamp_pso);
     enc.set_argument_table(Some(table));
-    let groups = ((max_cnt as u64) + 63) / 64;
+    let groups = (max_cnt as u64).div_ceil(64);
     enc.dispatch_threadgroups(
         Mt4Size {
             width: groups.max(1),
@@ -1053,9 +1051,9 @@ fn resolve_indirect_patch_top_abs(
     args: &ArgState,
     rs: Option<&RootSignatureState>,
     sig: &CommandSignatureState,
-    arg_va: u64,
-    max_count: u32,
+    arg_range: (u64, u32),
 ) -> Mt4Result<Option<(u64, u64)>> {
+    let (arg_va, max_count) = arg_range;
     if !args.is_ir_pso || !sig.has_root_state_args() || max_count == 0 {
         return Ok(None);
     }
@@ -1129,7 +1127,7 @@ fn resolve_indirect_patch_top_abs(
 
     enc.set_pipeline_state(patch_pso);
     enc.set_argument_table(Some(table));
-    let groups = ((max_count as u64) + 63) / 64;
+    let groups = (max_count as u64).div_ceil(64);
     enc.dispatch_threadgroups(
         Mt4Size {
             width: groups.max(1),
@@ -1194,13 +1192,12 @@ fn encode_compute_pass(
                     };
                     cmd_buf.resolve_counter_heap(
                         ch,
-                        local_start,
-                        take,
+                        local_start..(local_start + take),
                         dst_buf,
                         dst_off,
                         None,
                         None,
-                    );
+                    )?;
                     cur_idx += take;
                     rem -= take;
                     dst_off = dst_off.saturating_add((take as u64) * 8);
@@ -1390,8 +1387,7 @@ fn encode_compute_pass(
                         &args,
                         cur_rs.as_deref(),
                         &sig,
-                        arg_va,
-                        ind.max_count,
+                        (arg_va, ind.max_count),
                     )?;
                     if patched_top.is_some() {
                         ran_helper = true;
@@ -1478,7 +1474,7 @@ fn encode_compute_pass(
                     let src_buf = src
                         .as_buffer()
                         .ok_or_else(|| Mt4Error::InvalidArg("CopyBufferRegion src not buffer".into()))?;
-                    enc.copy_buffer_to_buffer(src_buf, c.src_off, dst_buf, c.dst_off, c.num_bytes);
+                    enc.copy_buffer_to_buffer(src_buf, c.src_off, dst_buf, c.dst_off, c.num_bytes)?;
                 }
                 ComputeCmd::CopyTextureRegion(c) => {
                     encode_copy_texture_region(device, scratch, &mut enc, c)?;
@@ -1557,12 +1553,12 @@ fn encode_compute_pass(
                                 dst_buf,
                                 r.aligned_dst_offset,
                                 bytes,
-                            );
+                            )?;
                         }
                     } else {
                         let bytes = (r.count as u64).saturating_mul(8);
                         if bytes > 0 {
-                            enc.fill_buffer(dst_buf, r.aligned_dst_offset, bytes, 0);
+                            enc.fill_buffer(dst_buf, r.aligned_dst_offset, bytes, 0)?;
                         }
                     }
                 }
@@ -1696,7 +1692,7 @@ fn encode_clear_uav(
         table.set_address(params_va, 0);
         table.set_address(base_va, 1);
         enc.set_argument_table(Some(table));
-        let groups = ((count as u64) + 63) / 64;
+        let groups = (count as u64).div_ceil(64);
         enc.dispatch_threadgroups(
             Mt4Size {
                 width: groups.max(1),
@@ -2267,7 +2263,7 @@ fn encode_render_pass(
                 .get(Handle::<QueryHeapTag>::from_raw(qh_raw))
             {
                 if let Some(vis_buf) = qh.visibility_buffer() {
-                    pre_enc.fill_buffer(vis_buf, (slot_idx as u64) * 8, 8, 0);
+                    pre_enc.fill_buffer(vis_buf, (slot_idx as u64) * 8, 8, 0)?;
                     need_prepass_blit_barrier = true;
                 }
             }
@@ -2370,8 +2366,7 @@ fn encode_render_pass(
                                 &pre_args,
                                 pre_rs.as_deref(),
                                 &sig,
-                                arg_va,
-                                ind.max_count,
+                                (arg_va, ind.max_count),
                             )? {
                                 prepass_patched_top_abs[cmd_idx] = Some(patched);
                                 need_prepass_dispatch_barrier = true;

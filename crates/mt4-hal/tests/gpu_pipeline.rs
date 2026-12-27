@@ -402,8 +402,56 @@ kernel void noop_add(device uint *buf [[buffer(0)]], uint id [[thread_position_i
     cb.use_residency_set(&res_set);
     cb.write_timestamp(&counter_heap, 0);
     let mut comp = cb.compute_encoder().expect("comp");
-    comp.fill_buffer(&fill_buf, 0, 64, 0xAA);
+    comp.fill_buffer(&fill_buf, 0, 64, 0xAA).expect("fill_buffer");
+    // Out-of-bounds buffer ops and counter heap ranges must fail cleanly without Metal abort.
+    assert!(comp.fill_buffer(&fill_buf, 8, 64, 0xBB).is_err());
+    assert!(comp.copy_buffer_to_buffer(&fill_buf, 0, &fill_buf, 8, 64).is_err());
     comp.end();
+    assert!(cb
+        .resolve_counter_heap(&counter_heap, 0..2, &fill_buf, 1024, None, None)
+        .is_err());
+    assert!(cb
+        .resolve_counter_heap(&counter_heap, 0..10, &fill_buf, 0, None, None)
+        .is_err());
+    assert!(fill_buf
+        .new_texture_buffer(
+            Mt4PixelFormat::RGBA8_UNORM,
+            4,
+            u64::MAX - 15,
+            64,
+            Mt4TextureUsage::SHADER_READ,
+        )
+        .is_err());
+    let tex9 = dev
+        .new_texture(&TextureDescriptor {
+            texture_type: Mt4TextureType::D2,
+            pixel_format: Mt4PixelFormat::RGBA8_UNORM,
+            width: 4,
+            height: 4,
+            storage_mode: Mt4StorageMode::Private,
+            usage: Mt4TextureUsage::RENDER_TARGET,
+            ..Default::default()
+        })
+        .unwrap();
+    let nine_colors = (0..9)
+        .map(|_| ColorAttachmentPassDesc {
+            texture: &tex9,
+            level: 0,
+            slice: 0,
+            depth_plane: 0,
+            load_action: Mt4LoadAction::Load,
+            store_action: Mt4StoreAction::Store,
+            clear_color: [0.0; 4],
+        })
+        .collect();
+    assert!(cb
+        .render_encoder(&RenderPassDesc {
+            color_attachments: nine_colors,
+            render_target_width: 4,
+            render_target_height: 4,
+            ..Default::default()
+        })
+        .is_err());
     cb.write_timestamp(&counter_heap, 1);
     cb.end();
     queue.commit(&[&cb]);
@@ -413,6 +461,7 @@ kernel void noop_add(device uint *buf [[buffer(0)]], uint id [[thread_position_i
 
     let timestamps = counter_heap.resolve_range_u64(0, 2);
     assert_eq!(timestamps.len(), 2);
+    assert!(counter_heap.resolve_range_u64(0, 10).is_empty());
 }
 
 #[test]

@@ -738,14 +738,6 @@ impl PsoCache {
             drop(shard_guard);
 
             let depth_stencil_state = if args.depth_enable != 0 || args.stencil_enable != 0 {
-                let mut dsd = Mt4DepthStencilDesc::default();
-                dsd.depth_compare_function = if args.depth_enable != 0 {
-                    d3d12_cmp_to_mt4(args.depth_func) as u32
-                } else {
-                    mt4_hal::Mt4CompareFunction::Always as u32
-                };
-                dsd.depth_write_enabled = args.depth_enable != 0 && args.depth_write_mask != 0;
-                dsd.stencil_enabled = args.stencil_enable != 0;
                 let op_desc = Mt4StencilOpDesc {
                     stencil_compare_function: mt4_hal::Mt4CompareFunction::Always as u32,
                     stencil_failure_operation: 0,
@@ -754,8 +746,17 @@ impl PsoCache {
                     read_mask: args.stencil_read_mask as u32,
                     write_mask: args.stencil_write_mask as u32,
                 };
-                dsd.front_face = op_desc;
-                dsd.back_face = op_desc;
+                let dsd = Mt4DepthStencilDesc {
+                    depth_compare_function: if args.depth_enable != 0 {
+                        d3d12_cmp_to_mt4(args.depth_func) as u32
+                    } else {
+                        mt4_hal::Mt4CompareFunction::Always as u32
+                    },
+                    depth_write_enabled: args.depth_enable != 0 && args.depth_write_mask != 0,
+                    stencil_enabled: args.stencil_enable != 0,
+                    front_face: op_desc,
+                    back_face: op_desc,
+                };
                 Some(device.new_depth_stencil_state(&dsd)?)
             } else {
                 None

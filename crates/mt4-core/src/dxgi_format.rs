@@ -20,7 +20,7 @@ pub fn dxgi_to_mt4_pixel_format(dxgi: u32) -> Option<Mt4PixelFormat> {
         15 | 16 => Some(Mt4PixelFormat::RG32_FLOAT), // R32G32_TYPELESS / FLOAT
         17 => Some(Mt4PixelFormat::RG32_UINT),       // R32G32_UINT
         18 => Some(Mt4PixelFormat::RG32_SINT),       // R32G32_SINT
-        19 | 20 | 21 => Some(Mt4PixelFormat::DEPTH32_FLOAT_STENCIL8), // R32G8X24_TYPELESS / D32_FLOAT_S8X24_UINT / R32_FLOAT_X8X24_TYPELESS
+        19..=21 => Some(Mt4PixelFormat::DEPTH32_FLOAT_STENCIL8), // R32G8X24_TYPELESS / D32_FLOAT_S8X24_UINT / R32_FLOAT_X8X24_TYPELESS
         22 => Some(Mt4PixelFormat::X32_STENCIL8),    // X32_TYPELESS_G8X24_UINT
         23 | 24 => Some(Mt4PixelFormat::RGB10A2_UNORM), // R10G10B10A2_TYPELESS / UNORM
         25 => Some(Mt4PixelFormat::RGB10A2_UINT),    // R10G10B10A2_UINT
@@ -35,10 +35,10 @@ pub fn dxgi_to_mt4_pixel_format(dxgi: u32) -> Option<Mt4PixelFormat> {
         36 => Some(Mt4PixelFormat::RG16_UINT),       // R16G16_UINT
         37 => Some(Mt4PixelFormat::RG16_SNORM),      // R16G16_SNORM
         38 => Some(Mt4PixelFormat::RG16_SINT),       // R16G16_SINT
-        39 | 40 | 41 => Some(Mt4PixelFormat::DEPTH32_FLOAT), // R32_TYPELESS / D32_FLOAT / R32_FLOAT
+        39..=41 => Some(Mt4PixelFormat::DEPTH32_FLOAT), // R32_TYPELESS / D32_FLOAT / R32_FLOAT
         42 => Some(Mt4PixelFormat::R32_UINT),
         43 => Some(Mt4PixelFormat::R32_SINT),
-        44 | 45 | 46 => Some(Mt4PixelFormat::DEPTH32_FLOAT_STENCIL8), // R24G8_TYPELESS / D24_UNORM_S8_UINT / R24_UNORM_X8_TYPELESS
+        44..=46 => Some(Mt4PixelFormat::DEPTH32_FLOAT_STENCIL8), // R24G8_TYPELESS / D24_UNORM_S8_UINT / R24_UNORM_X8_TYPELESS
         47 => Some(Mt4PixelFormat::X32_STENCIL8),    // X24_TYPELESS_G8_UINT
         48 | 49 => Some(Mt4PixelFormat::RG8_UNORM),  // R8G8_TYPELESS / UNORM
         50 => Some(Mt4PixelFormat::RG8_UINT),        // R8G8_UINT
@@ -85,7 +85,7 @@ pub fn dxgi_to_mt4_color_format(dxgi: u32) -> Option<Mt4PixelFormat> {
 pub fn dxgi_to_mt4_depth_format(dxgi: u32) -> Option<Mt4PixelFormat> {
     match dxgi {
         19 | 20 | 21 | 22 | 44 | 45 | 46 | 47 => Some(Mt4PixelFormat::DEPTH32_FLOAT_STENCIL8),
-        39 | 40 | 41 => Some(Mt4PixelFormat::DEPTH32_FLOAT),
+        39..=41 => Some(Mt4PixelFormat::DEPTH32_FLOAT),
         53 | 55 | 56 => Some(Mt4PixelFormat::DEPTH16_UNORM),
         _ => dxgi_to_mt4_pixel_format(dxgi),
     }

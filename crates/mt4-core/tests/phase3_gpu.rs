@@ -687,7 +687,7 @@ fragment float4 fs_ind(VsOut in [[stage_in]]) {
         let p = disp_args_buf.out_cpu_ptr as *mut u32;
         // 4 dispatch entries at stride=16 (4 u32s each): (4,1,1), (4,1,1), (4,1,1), (4,1,1)
         for i in 0..4usize {
-            *p.add(i * 4 + 0) = 4;
+            *p.add(i * 4) = 4;
             *p.add(i * 4 + 1) = 1;
             *p.add(i * 4 + 2) = 1;
             *p.add(i * 4 + 3) = 0;

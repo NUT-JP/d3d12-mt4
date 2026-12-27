@@ -1,0 +1,11 @@
+[package]
+name = "mt4-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mt4-wire = { path = "../mt4-wire" }
+mt4-sys = { path = "../mt4-sys" }
+mt4-hal = { path = "../mt4-hal" }
+mt4-ir = { path = "../mt4-ir" }
+mt4-shader = { path = "../mt4-shader" }

@@ -1,0 +1,13 @@
+[package]
+name = "mt4-bench"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[build-dependencies]
+cc = "1"
+
+[dependencies]
+mt4-sys = { path = "../mt4-sys" }
+mt4-hal = { path = "../mt4-hal" }
+mt4-core = { path = "../mt4-core" }

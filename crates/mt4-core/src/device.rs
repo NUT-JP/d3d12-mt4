@@ -1,0 +1,421 @@
+//! D3D12 device state and shared object registry tables.
+
+use core::ffi::c_void;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+
+use mt4_hal::{Mt4ComputePipeline, Mt4Device};
+use mt4_ir::{ResourceLayoutInfo, ResourceLayoutLookup};
+use mt4_shader::CompositeTranslator;
+use mt4_wire::{
+    CommandAllocatorTag, CommandListTag, CommandQueueTag, CommandSignatureTag, DescriptorHeapTag,
+    DeviceTag, FenceTag, Handle, HeapTag, PipelineStateTag, QueryHeapTag, ResourceTag,
+    RootSignatureTag, SwapChainTag,
+};
+
+use crate::command_allocator::CommandAllocatorState;
+use crate::command_list::CommandListState;
+use crate::command_queue::CommandQueueState;
+use crate::command_signature::CommandSignatureState;
+use crate::descriptor_heap::{DescriptorEntry, DescriptorHeapState};
+use crate::fence::FenceState;
+use crate::handle_table::HandleTable;
+use crate::heap::HeapState;
+use crate::pso_cache::{PipelineState, PsoCache};
+use crate::query_heap::QueryHeapState;
+use crate::residency::ResidencyManager;
+use crate::resource::ResourceState;
+use crate::retire::{QueueTracker, RetirementQueue};
+use crate::root_signature::RootSignatureState;
+use crate::status::Mt4Result;
+use crate::swapchain::{MetalLayerProvider, SwapChainState};
+
+/// Central handle registry shared by `Mt4Engine` and `DeviceState`.
+pub struct ObjectTables {
+    pub devices: HandleTable<DeviceTag, Arc<DeviceState>>,
+    pub queues: HandleTable<CommandQueueTag, Arc<CommandQueueState>>,
+    pub allocators: HandleTable<CommandAllocatorTag, Arc<CommandAllocatorState>>,
+    pub lists: HandleTable<CommandListTag, Arc<CommandListState>>,
+    pub resources: HandleTable<ResourceTag, Arc<ResourceState>>,
+    pub descriptor_heaps: HandleTable<DescriptorHeapTag, Arc<DescriptorHeapState>>,
+    pub root_signatures: HandleTable<RootSignatureTag, Arc<RootSignatureState>>,
+    pub pipelines: HandleTable<PipelineStateTag, Arc<PipelineState>>,
+    pub fences: HandleTable<FenceTag, Arc<FenceState>>,
+    pub swapchains: HandleTable<SwapChainTag, Arc<SwapChainState>>,
+    pub heaps: HandleTable<HeapTag, Arc<HeapState>>,
+    pub command_signatures: HandleTable<CommandSignatureTag, Arc<CommandSignatureState>>,
+    pub query_heaps: HandleTable<QueryHeapTag, Arc<QueryHeapState>>,
+}
+
+impl Default for ObjectTables {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ObjectTables {
+    pub fn new() -> Self {
+        Self {
+            devices: HandleTable::new(),
+            queues: HandleTable::new(),
+            allocators: HandleTable::new(),
+            lists: HandleTable::new(),
+            resources: HandleTable::new(),
+            descriptor_heaps: HandleTable::new(),
+            root_signatures: HandleTable::new(),
+            pipelines: HandleTable::new(),
+            fences: HandleTable::new(),
+            swapchains: HandleTable::new(),
+            heaps: HandleTable::new(),
+            command_signatures: HandleTable::new(),
+            query_heaps: HandleTable::new(),
+        }
+    }
+}
+
+pub struct DeviceState {
+    pub hal: Mt4Device,
+    pub tables: Arc<ObjectTables>,
+    pub pso_cache: PsoCache,
+    pub residency: ResidencyManager,
+    pub retirement: RetirementQueue,
+    pub layer_provider: Option<Arc<dyn MetalLayerProvider>>,
+    queues: RwLock<Vec<Arc<QueueTracker>>>,
+    cpu_heaps: RwLock<Vec<(u64, u64, Arc<DescriptorHeapState>)>>,
+    gpu_heaps: RwLock<Vec<(u64, u64, Arc<DescriptorHeapState>)>>,
+    gpu_vas: RwLock<Vec<(u64, u64, Arc<ResourceState>)>>,
+    resource_handles: RwLock<HashMap<usize, u64>>,
+    ir_pipelines: RwLock<HashSet<u64>>,
+    indirect_clamp_pso: OnceLock<Mt4ComputePipeline>,
+}
+
+impl DeviceState {
+    pub fn new(
+        hal: Mt4Device,
+        tables: Arc<ObjectTables>,
+        layer_provider: Option<Arc<dyn MetalLayerProvider>>,
+    ) -> Mt4Result<Self> {
+        let cache_dir = std::env::var_os("MT4_PSO_CACHE_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self::with_pso_cache_dir(hal, tables, layer_provider, cache_dir.as_deref())
+    }
+
+    pub fn with_pso_cache_dir(
+        hal: Mt4Device,
+        tables: Arc<ObjectTables>,
+        layer_provider: Option<Arc<dyn MetalLayerProvider>>,
+        cache_dir: Option<&Path>,
+    ) -> Mt4Result<Self> {
+        let pso_cache = PsoCache::with_cache_dir_and_translator(
+            &hal,
+            cache_dir,
+            Arc::new(CompositeTranslator::from_env()),
+        )?;
+        let residency = ResidencyManager::new(&hal, 256)?;
+        Ok(Self {
+            hal,
+            tables,
+            pso_cache,
+            residency,
+            retirement: RetirementQueue::new(),
+            layer_provider,
+            queues: RwLock::new(Vec::new()),
+            cpu_heaps: RwLock::new(Vec::new()),
+            gpu_heaps: RwLock::new(Vec::new()),
+            gpu_vas: RwLock::new(Vec::new()),
+            resource_handles: RwLock::new(HashMap::new()),
+            ir_pipelines: RwLock::new(HashSet::new()),
+            indirect_clamp_pso: OnceLock::new(),
+        })
+    }
+
+    pub fn indirect_clamp_pso(&self) -> Mt4Result<&Mt4ComputePipeline> {
+        if let Some(pso) = self.indirect_clamp_pso.get() {
+            return Ok(pso);
+        }
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct IndirectClampParams {
+    uint max_count;
+    uint byte_stride_u32;
+    uint action_off_u32;
+    uint action_kind;
+};
+kernel void mt4_indirect_clamp(
+    constant IndirectClampParams &p [[buffer(0)]],
+    device const uint *src_args [[buffer(1)]],
+    device const uint *cnt_buf [[buffer(2)]],
+    device uint *dst_args [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.max_count) return;
+    uint actual_count = min(cnt_buf[0], p.max_count);
+    uint src_base = gid * p.byte_stride_u32 + p.action_off_u32;
+    uint dst_base = gid * 8u;
+    if (gid < actual_count) {
+        if (p.action_kind == 0u) {
+            dst_args[dst_base + 0] = src_args[src_base + 0];
+            dst_args[dst_base + 1] = src_args[src_base + 1];
+            dst_args[dst_base + 2] = src_args[src_base + 2];
+            dst_args[dst_base + 3] = src_args[src_base + 3];
+        } else if (p.action_kind == 1u) {
+            dst_args[dst_base + 0] = src_args[src_base + 0];
+            dst_args[dst_base + 1] = src_args[src_base + 1];
+            dst_args[dst_base + 2] = src_args[src_base + 2];
+            dst_args[dst_base + 3] = src_args[src_base + 3];
+            dst_args[dst_base + 4] = src_args[src_base + 4];
+        } else {
+            dst_args[dst_base + 0] = src_args[src_base + 0];
+            dst_args[dst_base + 1] = src_args[src_base + 1];
+            dst_args[dst_base + 2] = src_args[src_base + 2];
+        }
+    } else {
+        dst_args[dst_base + 0] = 0u;
+        dst_args[dst_base + 1] = 0u;
+        dst_args[dst_base + 2] = 0u;
+        dst_args[dst_base + 3] = 0u;
+        dst_args[dst_base + 4] = 0u;
+    }
+}
+"#;
+        let compiler = self.hal.new_compiler(None, Some("mt4_indirect_clamp"))?;
+        let lib = compiler.new_library_with_source(msl, Some("mt4_indirect_clamp"))?;
+        let pso = compiler.new_compute_pipeline(&lib, "mt4_indirect_clamp", &[])?;
+        let _ = self.indirect_clamp_pso.set(pso);
+        Ok(self.indirect_clamp_pso.get().unwrap())
+    }
+
+    pub fn register_queue(&self, tracker: Arc<QueueTracker>) {
+        self.queues.write().unwrap().push(tracker);
+    }
+
+    pub fn unregister_queue(&self, tracker: &Arc<QueueTracker>) {
+        self.queues
+            .write()
+            .unwrap()
+            .retain(|q| q.id != tracker.id);
+    }
+
+    pub fn queue_trackers(&self) -> Vec<Arc<QueueTracker>> {
+        self.queues.read().unwrap().clone()
+    }
+
+    pub fn register_resource_handle(&self, res: &Arc<ResourceState>, handle: u64) {
+        if handle != 0 {
+            self.resource_handles
+                .write()
+                .unwrap()
+                .insert(Arc::as_ptr(res) as usize, handle);
+        }
+    }
+
+    pub fn resolve_resource_handle(&self, res: &Arc<ResourceState>) -> Option<u64> {
+        self.resource_handles
+            .read()
+            .unwrap()
+            .get(&(Arc::as_ptr(res) as usize))
+            .copied()
+    }
+
+    pub fn mark_ir_pipeline(&self, handle: u64) {
+        if handle != 0 {
+            self.ir_pipelines.write().unwrap().insert(handle);
+        }
+    }
+
+    pub fn unmark_ir_pipeline(&self, handle: u64) {
+        if handle != 0 {
+            self.ir_pipelines.write().unwrap().remove(&handle);
+        }
+    }
+
+    pub fn is_ir_pipeline(&self, handle: u64) -> bool {
+        handle != 0 && self.ir_pipelines.read().unwrap().contains(&handle)
+    }
+
+    pub fn register_resource_va(&self, res: &Arc<ResourceState>) {
+        let va = res.gpu_va();
+        if va != 0 {
+            let len = res.as_buffer().map_or(0, |b| b.len());
+            if len > 0 {
+                self.gpu_vas.write().unwrap().push((va, va + len, res.clone()));
+            }
+        }
+        let raw = res.allocation_raw();
+        if raw != 0 {
+            // Queue addition into global residency set
+            self.residency.add_allocation(&RawAllocWrapper(raw));
+        }
+    }
+
+    pub fn unregister_resource_va(&self, res: &Arc<ResourceState>) {
+        self.resource_handles
+            .write()
+            .unwrap()
+            .remove(&(Arc::as_ptr(res) as usize));
+        let va = res.gpu_va();
+        if va != 0 {
+            let mut g = self.gpu_vas.write().unwrap();
+            g.retain(|(start, _, r)| !(*start == va && Arc::ptr_eq(r, res)));
+        }
+    }
+
+    pub fn register_descriptor_heap(&self, heap: &Arc<DescriptorHeapState>) {
+        self.cpu_heaps
+            .write()
+            .unwrap()
+            .push((heap.cpu_start, heap.cpu_end(), heap.clone()));
+        if heap.gpu_start != 0 {
+            self.gpu_heaps
+                .write()
+                .unwrap()
+                .push((heap.gpu_start, heap.gpu_end(), heap.clone()));
+            let raw = heap.allocation_raw();
+            if raw != 0 {
+                self.residency.add_allocation(&RawAllocWrapper(raw));
+            }
+        }
+    }
+
+    pub fn unregister_descriptor_heap(&self, heap: &Arc<DescriptorHeapState>) {
+        self.cpu_heaps
+            .write()
+            .unwrap()
+            .retain(|(_, _, h)| !Arc::ptr_eq(h, heap));
+        if heap.gpu_start != 0 {
+            self.gpu_heaps
+                .write()
+                .unwrap()
+                .retain(|(_, _, h)| !Arc::ptr_eq(h, heap));
+        }
+    }
+
+    pub fn resolve_cpu_heap(&self, cpu_ptr: u64) -> Option<(Arc<DescriptorHeapState>, usize)> {
+        let guard = self.cpu_heaps.read().unwrap();
+        for (start, end, heap) in guard.iter() {
+            if cpu_ptr >= *start && cpu_ptr < *end {
+                if let Some(idx) = heap.cpu_slot_index(cpu_ptr) {
+                    return Some((heap.clone(), idx));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn resolve_gpu_heap(&self, gpu_ptr: u64) -> Option<(Arc<DescriptorHeapState>, usize)> {
+        let guard = self.gpu_heaps.read().unwrap();
+        for (start, end, heap) in guard.iter() {
+            if gpu_ptr >= *start && gpu_ptr < *end {
+                if let Some(idx) = heap.gpu_slot_index(gpu_ptr) {
+                    return Some((heap.clone(), idx));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn resolve_cpu_descriptor(&self, cpu_ptr: u64) -> Option<DescriptorEntry> {
+        let (heap, idx) = self.resolve_cpu_heap(cpu_ptr)?;
+        heap.get_slot(idx)
+    }
+
+    pub fn resolve_gpu_va(&self, va: u64) -> Option<(Arc<ResourceState>, u64)> {
+        let guard = self.gpu_vas.read().unwrap();
+        for (start, end, res) in guard.iter() {
+            if va >= *start && va < *end {
+                return Some((res.clone(), va - *start));
+            }
+        }
+        None
+    }
+
+    pub fn collect_retired(&self) {
+        self.residency.commit_pending();
+        self.retirement.collect();
+    }
+}
+
+struct RawAllocWrapper(usize);
+impl mt4_hal::Mt4Allocation for RawAllocWrapper {
+    fn allocation_raw(&self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+}
+
+impl ResourceLayoutLookup for DeviceState {
+    fn lookup_resource(&self, handle: u64) -> Option<ResourceLayoutInfo> {
+        let res = self.tables.resources.get(Handle::from_raw(handle))?;
+        Some(res.layout_info())
+    }
+
+    fn lookup_rtv_extent(&self, rtv_handle: u64) -> Option<(u32, u32)> {
+        let entry = self.resolve_cpu_descriptor(rtv_handle)?;
+        if entry.width > 0 && entry.height > 0 {
+            Some((entry.width, entry.height))
+        } else {
+            None
+        }
+    }
+
+    fn lookup_dsv_extent(&self, dsv_handle: u64) -> Option<(u32, u32)> {
+        let entry = self.resolve_cpu_descriptor(dsv_handle)?;
+        if entry.width > 0 && entry.height > 0 {
+            Some((entry.width, entry.height))
+        } else {
+            None
+        }
+    }
+
+    fn lookup_rtv_resource(&self, rtv_handle: u64) -> Option<(u64, u32)> {
+        let entry = self.resolve_cpu_descriptor(rtv_handle)?;
+        let res = entry.resource.as_ref()?;
+        let handle = self.resolve_resource_handle(res)?;
+        Some((handle, entry.mip_level))
+    }
+
+    fn lookup_dsv_resource(&self, dsv_handle: u64) -> Option<(u64, u32)> {
+        let entry = self.resolve_cpu_descriptor(dsv_handle)?;
+        let res = entry.resource.as_ref()?;
+        let handle = self.resolve_resource_handle(res)?;
+        Some((handle, entry.mip_level))
+    }
+
+    fn lookup_rtv_subresource(&self, rtv_handle: u64) -> Option<(u64, u32, u32)> {
+        let entry = self.resolve_cpu_descriptor(rtv_handle)?;
+        let res = entry.resource.as_ref()?;
+        let handle = self.resolve_resource_handle(res)?;
+        Some((handle, entry.mip_level, entry.array_slice))
+    }
+
+    fn lookup_dsv_subresource(&self, dsv_handle: u64) -> Option<(u64, u32, u32)> {
+        let entry = self.resolve_cpu_descriptor(dsv_handle)?;
+        let res = entry.resource.as_ref()?;
+        let handle = self.resolve_resource_handle(res)?;
+        Some((handle, entry.mip_level, entry.array_slice))
+    }
+
+    fn lookup_rtv_subresource_range(&self, rtv_handle: u64) -> Option<(u64, u32, u32, u32)> {
+        let entry = self.resolve_cpu_descriptor(rtv_handle)?;
+        let res = entry.resource.as_ref()?;
+        let handle = self.resolve_resource_handle(res)?;
+        Some((handle, entry.mip_level, entry.array_slice, entry.array_size.max(1)))
+    }
+
+    fn lookup_dsv_subresource_range(&self, dsv_handle: u64) -> Option<(u64, u32, u32, u32)> {
+        let entry = self.resolve_cpu_descriptor(dsv_handle)?;
+        let res = entry.resource.as_ref()?;
+        let handle = self.resolve_resource_handle(res)?;
+        Some((handle, entry.mip_level, entry.array_slice, entry.array_size.max(1)))
+    }
+
+    fn lookup_command_signature_is_graphics(&self, cmd_sig_handle: u64) -> Option<bool> {
+        let sig = self
+            .tables
+            .command_signatures
+            .get(Handle::from_raw(cmd_sig_handle))?;
+        Some(sig.is_graphics())
+    }
+}

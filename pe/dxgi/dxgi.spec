@@ -1,0 +1,6 @@
+1 stdcall CreateDXGIFactory(ptr ptr)
+2 stdcall CreateDXGIFactory1(ptr ptr)
+3 stdcall CreateDXGIFactory2(long ptr ptr)
+4 stdcall DXGID3D10CreateDevice(ptr ptr ptr long ptr ptr)
+5 stdcall DXGID3D10RegisterLayers(ptr long)
+6 stdcall DXGIGetDebugInterface1(long ptr ptr)

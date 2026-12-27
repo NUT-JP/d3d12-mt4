@@ -1,0 +1,10 @@
+[package]
+name = "mt4-shader"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+
+[dev-dependencies]
+mt4-hal = { path = "../mt4-hal" }

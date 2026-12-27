@@ -1,0 +1,10 @@
+[package]
+name = "mt4-wire"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "gen-wire-h"
+path = "src/bin/gen_wire_h.rs"
+
+[dependencies]

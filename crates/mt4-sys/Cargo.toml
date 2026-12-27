@@ -1,0 +1,10 @@
+[package]
+name = "mt4-sys"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[build-dependencies]
+cc = "1"
+
+[dependencies]

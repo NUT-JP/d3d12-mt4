@@ -1,0 +1,12 @@
+[package]
+name = "mt4-wine"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mt4-wire = { path = "../mt4-wire" }
+mt4-hal = { path = "../mt4-hal" }
+mt4-core = { path = "../mt4-core" }

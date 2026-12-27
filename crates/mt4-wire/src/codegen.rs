@@ -139,6 +139,8 @@ pub fn generate_c_header() -> String {
         ("MT4_CMD_BEGIN_QUERY", CmdOp::BeginQuery as u16),
         ("MT4_CMD_END_QUERY", CmdOp::EndQuery as u16),
         ("MT4_CMD_RESOLVE_QUERY_DATA", CmdOp::ResolveQueryData as u16),
+        ("MT4_CMD_CLEAR_UNORDERED_ACCESS_VIEW", CmdOp::ClearUnorderedAccessView as u16),
+        ("MT4_CMD_RESOLVE_SUBRESOURCE", CmdOp::ResolveSubresource as u16),
     ] {
         writeln!(s, "    {} = {}u,", name, val).unwrap();
     }
@@ -417,6 +419,21 @@ pub fn generate_c_header() -> String {
              uint64_t dst_resource;\n\
              uint64_t aligned_dst_offset;\n\
          } Mt4CmdResolveQueryData;\n\n\
+         typedef struct Mt4CmdClearUnorderedAccessView {\n\
+             uint64_t resource;\n\
+             uint64_t cpu_handle;\n\
+             uint32_t values[4];\n\
+             uint32_t is_float;\n\
+             uint32_t num_rects;\n\
+         } Mt4CmdClearUnorderedAccessView;\n\n\
+         typedef struct Mt4CmdResolveSubresource {\n\
+             uint64_t dst;\n\
+             uint64_t src;\n\
+             uint32_t dst_subresource;\n\
+             uint32_t src_subresource;\n\
+             uint32_t format;\n\
+             uint32_t _pad;\n\
+         } Mt4CmdResolveSubresource;\n\n\
          typedef struct Mt4UnixInitArgs {\n\
              uint32_t abi_version;\n\
              uint32_t out_metal4_supported;\n\
@@ -637,7 +654,8 @@ pub fn generate_c_header() -> String {
              uint32_t stencil_enable;\n\
              uint8_t stencil_read_mask;\n\
              uint8_t stencil_write_mask;\n\
-             uint8_t _pad_st[2];\n\
+             uint8_t has_stream_output;\n\
+             uint8_t _pad_st[1];\n\
              uint32_t blend_enable[8];\n\
              uint32_t src_blend[8];\n\
              uint32_t dst_blend[8];\n\
@@ -932,6 +950,18 @@ pub fn generate_c_header() -> String {
         CmdEnhancedBarrier,
         [num_groups, _pad]
     );
+    check_struct!(
+        &mut s,
+        "Mt4CmdClearUnorderedAccessView",
+        CmdClearUnorderedAccessView,
+        [resource, cpu_handle, values, is_float, num_rects]
+    );
+    check_struct!(
+        &mut s,
+        "Mt4CmdResolveSubresource",
+        CmdResolveSubresource,
+        [dst, src, dst_subresource, src_subresource, format, _pad]
+    );
 
     check_struct!(
         &mut s,
@@ -1105,9 +1135,9 @@ pub fn generate_c_header() -> String {
             input_elements_ptr, num_input_elements, primitive_topology_type, num_render_targets,
             dsv_format, rtv_formats, sample_count, sample_quality, sample_mask, cull_mode,
             fill_mode, front_counter_clockwise, depth_clip_enable, depth_enable, depth_write_mask,
-            depth_func, stencil_enable, stencil_read_mask, stencil_write_mask, _pad_st,
-            blend_enable, src_blend, dst_blend, blend_op, src_blend_alpha, dst_blend_alpha,
-            blend_op_alpha, render_target_write_mask, out_pso
+            depth_func, stencil_enable, stencil_read_mask, stencil_write_mask, has_stream_output,
+            _pad_st, blend_enable, src_blend, dst_blend, blend_op, src_blend_alpha,
+            dst_blend_alpha, blend_op_alpha, render_target_write_mask, out_pso
         ]
     );
     check_struct!(

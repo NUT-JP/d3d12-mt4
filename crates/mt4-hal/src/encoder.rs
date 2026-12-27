@@ -134,6 +134,37 @@ impl<'a> Mt4ComputeEncoder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn copy_buffer_to_texture_with_options(
+        &mut self,
+        src_buf: &Mt4Buffer,
+        src_offset: u64,
+        src_bytes_per_row: u32,
+        src_bytes_per_image: u32,
+        src_size: Mt4Size,
+        dst_tex: &Mt4Texture,
+        dst_slice: u32,
+        dst_level: u32,
+        dst_origin: Mt4Origin,
+        options: Mt4BlitOption,
+    ) {
+        unsafe {
+            mt4_compute_encoder_copy_buffer_to_texture_options(
+                self.raw.as_ptr(),
+                src_buf.raw(),
+                src_offset,
+                src_bytes_per_row,
+                src_bytes_per_image,
+                src_size,
+                dst_tex.raw(),
+                dst_slice,
+                dst_level,
+                dst_origin,
+                options.0,
+            )
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn copy_texture_to_buffer(
         &mut self,
         src_tex: &Mt4Texture,
@@ -158,6 +189,37 @@ impl<'a> Mt4ComputeEncoder<'a> {
                 dst_offset,
                 dst_bytes_per_row,
                 dst_bytes_per_image,
+            )
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_texture_to_buffer_with_options(
+        &mut self,
+        src_tex: &Mt4Texture,
+        src_slice: u32,
+        src_level: u32,
+        src_origin: Mt4Origin,
+        src_size: Mt4Size,
+        dst_buf: &Mt4Buffer,
+        dst_offset: u64,
+        dst_bytes_per_row: u32,
+        dst_bytes_per_image: u32,
+        options: Mt4BlitOption,
+    ) {
+        unsafe {
+            mt4_compute_encoder_copy_texture_to_buffer_options(
+                self.raw.as_ptr(),
+                src_tex.raw(),
+                src_slice,
+                src_level,
+                src_origin,
+                src_size,
+                dst_buf.raw(),
+                dst_offset,
+                dst_bytes_per_row,
+                dst_bytes_per_image,
+                options.0,
             )
         };
     }

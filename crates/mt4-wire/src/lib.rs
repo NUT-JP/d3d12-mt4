@@ -203,6 +203,8 @@ pub enum CmdOp {
     BeginQuery = 54,
     EndQuery = 55,
     ResolveQueryData = 56,
+    ClearUnorderedAccessView = 57,
+    ResolveSubresource = 58,
 }
 
 impl CmdOp {
@@ -239,6 +241,8 @@ impl CmdOp {
             54 => Some(Self::BeginQuery),
             55 => Some(Self::EndQuery),
             56 => Some(Self::ResolveQueryData),
+            57 => Some(Self::ClearUnorderedAccessView),
+            58 => Some(Self::ResolveSubresource),
             _ => None,
         }
     }
@@ -579,6 +583,28 @@ pub struct CmdResolveQueryData {
     pub aligned_dst_offset: u64,
 }
 
+/// Followed inline by `num_rects` `ScissorWire` entries.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct CmdClearUnorderedAccessView {
+    pub resource: u64,
+    pub cpu_handle: u64,
+    pub values: [u32; 4],
+    pub is_float: u32,
+    pub num_rects: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct CmdResolveSubresource {
+    pub dst: u64,
+    pub src: u64,
+    pub dst_subresource: u32,
+    pub src_subresource: u32,
+    pub format: u32,
+    pub _pad: u32,
+}
+
 // =============================================================================
 // Wine Unixlib ABI (`Mt4UnixOp`)
 // =============================================================================
@@ -913,7 +939,8 @@ pub struct UnixCreateGraphicsPipelineStateArgs {
     pub stencil_enable: u32,
     pub stencil_read_mask: u8,
     pub stencil_write_mask: u8,
-    pub _pad_st: [u8; 2],
+    pub has_stream_output: u8,
+    pub _pad_st: [u8; 1],
     pub blend_enable: [u32; 8],
     pub src_blend: [u32; 8],
     pub dst_blend: [u32; 8],

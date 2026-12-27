@@ -4,11 +4,11 @@ use std::sync::{Arc, Mutex};
 
 use mt4_hal::{
     ArgumentTableDescriptor, ColorAttachmentPassDesc, DepthAttachmentPassDesc, Mt4Allocation,
-    Mt4ArgumentTable, Mt4Buffer, Mt4CommandBuffer, Mt4ComputeEncoder, Mt4ComputePipeline,
-    Mt4IndexType, Mt4LoadAction, Mt4Origin, Mt4PrimitiveType, Mt4RenderEncoder, Mt4RenderStages,
-    Mt4ResourceOptions, Mt4ScissorRect, Mt4Size, Mt4Stages, Mt4StoreAction,
-    Mt4TimestampGranularity, Mt4Viewport, Mt4VisibilityOptions, Mt4VisibilityResultMode,
-    Mt4VisibilityResultType, RenderPassDesc, StencilAttachmentPassDesc,
+    Mt4ArgumentTable, Mt4BlitOption, Mt4Buffer, Mt4CommandBuffer, Mt4ComputeEncoder,
+    Mt4ComputePipeline, Mt4IndexType, Mt4LoadAction, Mt4Origin, Mt4PixelFormat, Mt4PrimitiveType,
+    Mt4RenderEncoder, Mt4RenderStages, Mt4ResourceOptions, Mt4ScissorRect, Mt4Size, Mt4Stages,
+    Mt4StoreAction, Mt4TimestampGranularity, Mt4Viewport, Mt4VisibilityOptions,
+    Mt4VisibilityResultMode, Mt4VisibilityResultType, RenderPassDesc, StencilAttachmentPassDesc,
 };
 use mt4_ir::{
     compile_command_stream, BarrierScope, CompiledComputePass, CompiledPass, CompiledRenderPass,
@@ -24,10 +24,14 @@ use crate::command_allocator::CommandAllocatorState;
 use crate::command_signature::{CommandSignatureState, IndirectActionKind};
 use crate::descriptor_heap::DescriptorKind;
 use crate::device::DeviceState;
-use crate::dxgi_format::d3d12_topology_to_mt4;
+use crate::dxgi_format::{
+    d3d12_topology_to_mt4, mt4_format_has_stencil, mt4_format_integer_clear_bounds,
+    mt4_format_is_depth,
+};
 use crate::pso_cache::PipelineState;
 use crate::query_heap::{
     D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION, D3D12_QUERY_TYPE_TIMESTAMP,
+    MAX_COUNTER_HEAP_CHUNK,
 };
 use crate::resource::ResourceState;
 use crate::retire::QueueTracker;
@@ -166,6 +170,16 @@ impl EncoderScratch {
                 self.scratch_buffers.push(buf);
             }
         }
+    }
+
+    fn alloc_temp_buffer(&mut self, device: &DeviceState, byte_len: u64) -> Mt4Result<Mt4Buffer> {
+        let len = byte_len.max(256);
+        let buf = device
+            .hal
+            .new_buffer(len, Mt4ResourceOptions::STORAGE_MODE_PRIVATE)?;
+        device.residency.add_allocation(&buf);
+        self.scratch_buffers.push(buf.clone());
+        Ok(buf)
     }
 
     fn next_arg_table(&mut self, device: &DeviceState) -> Mt4Result<&mut Mt4ArgumentTable> {
@@ -396,15 +410,7 @@ impl ArgState {
         Ok(())
     }
 
-    fn build_ir_top_level_arg_buffer(
-        &self,
-        device: &DeviceState,
-        scratch: &mut EncoderScratch,
-        rs: &RootSignatureState,
-    ) -> Mt4Result<Option<u64>> {
-        if rs.slot_plan.root_params.is_empty() {
-            return Ok(None);
-        }
+    fn build_ir_top_level_arg_buffer_bytes(&self, rs: &RootSignatureState) -> Vec<u8> {
         let mut buf = Vec::<u8>::new();
         for param in &rs.slot_plan.root_params {
             let slot_idx = param.buffer_slot as usize;
@@ -429,11 +435,104 @@ impl ArgState {
                 }
             }
         }
+        buf
+    }
+
+    fn build_ir_top_level_arg_buffer(
+        &self,
+        device: &DeviceState,
+        scratch: &mut EncoderScratch,
+        rs: &RootSignatureState,
+    ) -> Mt4Result<Option<u64>> {
+        if rs.slot_plan.root_params.is_empty() {
+            return Ok(None);
+        }
+        let buf = self.build_ir_top_level_arg_buffer_bytes(rs);
         if buf.is_empty() {
             return Ok(None);
         }
         let va = scratch.alloc_bytes(device, &buf)?;
         Ok(Some(va))
+    }
+
+    fn populate_argument_table_with_top_va<'a>(
+        &self,
+        device: &DeviceState,
+        scratch: &'a mut EncoderScratch,
+        top_va: u64,
+        include_vbs: bool,
+    ) -> Mt4Result<&'a mut Mt4ArgumentTable> {
+        let table = scratch.next_arg_table(device)?;
+        table.set_address(top_va, 2);
+        if include_vbs {
+            for (i, vb) in self.vb_views.iter().enumerate() {
+                if let Some((addr, stride)) = vb {
+                    let vb_slot = ArgumentTableSlotPlan::vertex_buffer_slot(i as u32)?;
+                    table.set_address_with_stride(*addr, *stride, vb_slot);
+                }
+            }
+        }
+        for (slot, rid) in &self.textures {
+            table.set_texture_id(*rid, *slot);
+        }
+        for (slot, rid) in &self.samplers {
+            table.set_sampler_id(*rid, *slot);
+        }
+        Ok(table)
+    }
+
+    fn clear_indirect_modified_root_state(
+        &mut self,
+        device: &DeviceState,
+        scratch: &mut EncoderScratch,
+        rs: Option<&RootSignatureState>,
+        sig: &CommandSignatureState,
+    ) -> Mt4Result<()> {
+        let mut modified = false;
+        for arg in &sig.arguments {
+            match arg.kind {
+                crate::command_signature::IndirectArgKind::Constant {
+                    root_param,
+                    dest_offset,
+                    num_32bit,
+                } => {
+                    let slot = match rs {
+                        Some(r) => r.slot_plan.root_buffer_slot(root_param)?,
+                        None => root_param,
+                    } as usize;
+                    if slot < 16 {
+                        let slot_words = self.root_constants[slot].get_or_insert_with(Vec::new);
+                        let end = (dest_offset as usize).saturating_add(num_32bit as usize).min(64);
+                        if slot_words.len() < end {
+                            slot_words.resize(end, 0);
+                        }
+                        for w in &mut slot_words[(dest_offset as usize).min(end)..end] {
+                            *w = 0;
+                        }
+                        let va = scratch.alloc_constants(device, slot_words)?;
+                        self.set_buffer(slot as u32, va);
+                        modified = true;
+                    }
+                }
+                crate::command_signature::IndirectArgKind::Cbv { root_param }
+                | crate::command_signature::IndirectArgKind::Srv { root_param }
+                | crate::command_signature::IndirectArgKind::Uav { root_param } => {
+                    let slot = match rs {
+                        Some(r) => r.slot_plan.root_buffer_slot(root_param)?,
+                        None => root_param,
+                    };
+                    if slot < 16 {
+                        self.set_buffer(slot, 0);
+                        modified = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if modified {
+            self.dirty = true;
+        }
+        Ok(())
     }
 
     fn populate_argument_table<'a>(
@@ -539,8 +638,13 @@ impl CommandListState {
         device: Arc<DeviceState>,
         list_type: u32,
         allocator: Arc<CommandAllocatorState>,
-    ) -> Self {
-        Self {
+    ) -> Mt4Result<Self> {
+        if !allocator.try_acquire_open() {
+            return Err(Mt4Error::InvalidArg(
+                "CommandAllocator is already in use by an open recording CommandList".into(),
+            ));
+        }
+        Ok(Self {
             device,
             list_type,
             inner: Mutex::new(CommandListInner {
@@ -550,6 +654,14 @@ impl CommandListState {
                 pool: Vec::new(),
                 compiled_passes: None,
             }),
+        })
+    }
+
+    pub fn mark_destroyed(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        if guard.phase == CmdListPhase::Recording {
+            guard.phase = CmdListPhase::Closed;
+            guard.allocator.dec_open();
         }
     }
 
@@ -562,7 +674,24 @@ impl CommandListState {
     }
 
     pub fn reset(&self, new_allocator: Arc<CommandAllocatorState>) -> Mt4Result<()> {
+        if new_allocator.list_type != self.list_type {
+            return Err(Mt4Error::InvalidArg(format!(
+                "CommandList::reset allocator type {} != list type {}",
+                new_allocator.list_type, self.list_type
+            )));
+        }
         let mut guard = self.inner.lock().unwrap();
+        if guard.phase != CmdListPhase::Closed {
+            return Err(Mt4Error::Fail(
+                "CommandList::reset called while command list is still open/recording".into(),
+            ));
+        }
+        if !new_allocator.try_acquire_open() {
+            return Err(Mt4Error::InvalidArg(
+                "CommandList::reset allocator is already in use by an open recording CommandList"
+                    .into(),
+            ));
+        }
         if let Some(old_bundle) = guard.active_bundle.take() {
             guard.pool.push(old_bundle);
         }
@@ -597,6 +726,7 @@ impl CommandListState {
         guard.compiled_passes = Some(passes);
         guard.active_bundle = Some(bundle);
         guard.phase = CmdListPhase::Closed;
+        guard.allocator.dec_open();
         Ok(())
     }
 
@@ -616,6 +746,16 @@ impl CommandListState {
         }
         guard.active_bundle = Some(bundle);
         Ok(())
+    }
+}
+
+impl Drop for CommandListState {
+    fn drop(&mut self) {
+        if let Ok(guard) = self.inner.get_mut() {
+            if guard.phase == CmdListPhase::Recording {
+                guard.allocator.dec_open();
+            }
+        }
     }
 }
 
@@ -661,10 +801,47 @@ fn encode_passes_into_bundle(
                         .ok_or_else(|| {
                             Mt4Error::InvalidArg("EndQuery invalid QueryHeap".into())
                         })?;
-                    let ch = qh.counter_heap().ok_or_else(|| {
-                        Mt4Error::InvalidArg("TIMESTAMP query requires TIMESTAMP QueryHeap".into())
+                    let (ch, local_idx) = qh.counter_heap_slot(*index).ok_or_else(|| {
+                        Mt4Error::InvalidArg(
+                            "TIMESTAMP query requires valid index in TIMESTAMP QueryHeap".into(),
+                        )
                     })?;
-                    bundle.cmd_buf.write_timestamp(ch, *index);
+                    bundle.cmd_buf.write_timestamp(ch, local_idx);
+                }
+                CompiledPass::ResolveSubresource(r) => {
+                    let src_res = device
+                        .tables
+                        .resources
+                        .get(Handle::<ResourceTag>::from_raw(r.src))
+                        .ok_or_else(|| {
+                            Mt4Error::InvalidArg("ResolveSubresource invalid src".into())
+                        })?;
+                    let dst_res = device
+                        .tables
+                        .resources
+                        .get(Handle::<ResourceTag>::from_raw(r.dst))
+                        .ok_or_else(|| {
+                            Mt4Error::InvalidArg("ResolveSubresource invalid dst".into())
+                        })?;
+                    let src_tex = src_res.as_texture().ok_or_else(|| {
+                        Mt4Error::InvalidArg("ResolveSubresource src not texture".into())
+                    })?;
+                    let dst_tex = dst_res.as_texture().ok_or_else(|| {
+                        Mt4Error::InvalidArg("ResolveSubresource dst not texture".into())
+                    })?;
+                    let src_info = src_res.layout_info();
+                    let dst_info = dst_res.layout_info();
+                    let src_mips = (src_info.mip_levels as u32).max(1);
+                    let dst_mips = (dst_info.mip_levels as u32).max(1);
+                    let src_arr = (src_info.depth_or_array as u32).max(1);
+                    let dst_arr = (dst_info.depth_or_array as u32).max(1);
+                    let src_level = r.src_subresource % src_mips;
+                    let src_slice = (r.src_subresource / src_mips) % src_arr;
+                    let dst_level = r.dst_subresource % dst_mips;
+                    let dst_slice = (r.dst_subresource / dst_mips) % dst_arr;
+                    bundle.cmd_buf.resolve_multisample_texture(
+                        src_tex, src_level, src_slice, dst_tex, dst_level, dst_slice,
+                    )?;
                 }
             }
         }
@@ -844,6 +1021,130 @@ fn resolve_indirect_clamp(
     Ok(dst_va)
 }
 
+fn ir_root_param_byte_offset(rs: &RootSignatureState, target_param: u32) -> Option<usize> {
+    let mut off = 0usize;
+    for param in &rs.slot_plan.root_params {
+        match &param.kind {
+            RootParamSlotKind::Constants32Bit {
+                num_32bit_values, ..
+            } => {
+                off = (off + 3) & !3;
+                if param.param_index == target_param {
+                    return Some(off);
+                }
+                off += (*num_32bit_values as usize) * 4;
+            }
+            RootParamSlotKind::Descriptor { .. } | RootParamSlotKind::DescriptorTable { .. } => {
+                off = (off + 7) & !7;
+                if param.param_index == target_param {
+                    return Some(off);
+                }
+                off += 8;
+            }
+        }
+    }
+    None
+}
+
+fn resolve_indirect_patch_top_abs(
+    device: &DeviceState,
+    scratch: &mut EncoderScratch,
+    enc: &mut Mt4ComputeEncoder<'_>,
+    args: &ArgState,
+    rs: Option<&RootSignatureState>,
+    sig: &CommandSignatureState,
+    arg_va: u64,
+    max_count: u32,
+) -> Mt4Result<Option<(u64, u64)>> {
+    if !args.is_ir_pso || !sig.has_root_state_args() || max_count == 0 {
+        return Ok(None);
+    }
+    let Some(rs_state) = rs else {
+        return Ok(None);
+    };
+    let base_bytes = args.build_ir_top_level_arg_buffer_bytes(rs_state);
+    if base_bytes.is_empty() {
+        return Ok(None);
+    }
+
+    let mut ops_words: Vec<u32> = Vec::new();
+    for a in &sig.arguments {
+        match a.kind {
+            crate::command_signature::IndirectArgKind::Constant {
+                root_param,
+                dest_offset,
+                num_32bit,
+            } => {
+                if let Some(p_off) = ir_root_param_byte_offset(rs_state, root_param) {
+                    let dst_byte = p_off + (dest_offset as usize) * 4;
+                    if dst_byte + (num_32bit as usize) * 4 <= base_bytes.len() {
+                        ops_words.push(a.offset_in_struct / 4);
+                        ops_words.push((dst_byte / 4) as u32);
+                        ops_words.push(num_32bit);
+                        ops_words.push(0);
+                    }
+                }
+            }
+            crate::command_signature::IndirectArgKind::Cbv { root_param }
+            | crate::command_signature::IndirectArgKind::Srv { root_param }
+            | crate::command_signature::IndirectArgKind::Uav { root_param } => {
+                if let Some(p_off) = ir_root_param_byte_offset(rs_state, root_param) {
+                    if p_off + 8 <= base_bytes.len() {
+                        ops_words.push(a.offset_in_struct / 4);
+                        ops_words.push((p_off / 4) as u32);
+                        ops_words.push(2);
+                        ops_words.push(0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let num_ops = (ops_words.len() / 4) as u32;
+    if num_ops == 0 {
+        return Ok(None);
+    }
+
+    let top_stride = (base_bytes.len().max(16) + 15) & !15;
+    let mut init_blob = vec![0u8; top_stride * (max_count as usize)];
+    for i in 0..(max_count as usize) {
+        init_blob[i * top_stride..i * top_stride + base_bytes.len()].copy_from_slice(&base_bytes);
+    }
+    let dst_va = scratch.alloc_bytes(device, &init_blob)?;
+    let ops_va = scratch.alloc_constants(device, &ops_words)?;
+    let hdr = [
+        max_count,
+        sig.byte_stride / 4,
+        (top_stride / 4) as u32,
+        num_ops,
+    ];
+    let hdr_va = scratch.alloc_constants(device, &hdr)?;
+
+    let patch_pso = device.indirect_patch_pso()?;
+    let table = scratch.next_arg_table(device)?;
+    table.set_address(hdr_va, 0);
+    table.set_address(ops_va, 1);
+    table.set_address(arg_va, 2);
+    table.set_address(dst_va, 3);
+
+    enc.set_pipeline_state(patch_pso);
+    enc.set_argument_table(Some(table));
+    let groups = ((max_count as u64) + 63) / 64;
+    enc.dispatch_threadgroups(
+        Mt4Size {
+            width: groups.max(1),
+            height: 1,
+            depth: 1,
+        },
+        Mt4Size {
+            width: 64,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(Some((dst_va, top_stride as u64)))
+}
+
 fn encode_compute_pass(
     device: &DeviceState,
     cmd_buf: &mut Mt4CommandBuffer,
@@ -868,7 +1169,7 @@ fn encode_compute_pass(
                     .ok_or_else(|| {
                         Mt4Error::InvalidArg("ResolveQueryData invalid QueryHeap".into())
                     })?;
-                let counter_heap = qh.counter_heap().ok_or_else(|| {
+                let chunks = qh.counter_heap_chunks().ok_or_else(|| {
                     Mt4Error::InvalidArg("ResolveQueryData TIMESTAMP on non-timestamp heap".into())
                 })?;
                 let dst_res = device
@@ -881,15 +1182,29 @@ fn encode_compute_pass(
                 let dst_buf = dst_res.as_buffer().ok_or_else(|| {
                     Mt4Error::InvalidArg("ResolveQueryData dst not buffer".into())
                 })?;
-                cmd_buf.resolve_counter_heap(
-                    counter_heap,
-                    r.start_index,
-                    r.count,
-                    dst_buf,
-                    r.aligned_dst_offset,
-                    None,
-                    None,
-                );
+                let mut cur_idx = r.start_index;
+                let mut rem = r.count;
+                let mut dst_off = r.aligned_dst_offset;
+                while rem > 0 {
+                    let chunk_idx = (cur_idx / MAX_COUNTER_HEAP_CHUNK) as usize;
+                    let local_start = cur_idx % MAX_COUNTER_HEAP_CHUNK;
+                    let take = rem.min(MAX_COUNTER_HEAP_CHUNK - local_start);
+                    let Some(ch) = chunks.get(chunk_idx) else {
+                        break;
+                    };
+                    cmd_buf.resolve_counter_heap(
+                        ch,
+                        local_start,
+                        take,
+                        dst_buf,
+                        dst_off,
+                        None,
+                        None,
+                    );
+                    cur_idx += take;
+                    rem -= take;
+                    dst_off = dst_off.saturating_add((take as u64) * 8);
+                }
                 need_post_resolve_barrier = true;
                 idx += 1;
                 continue;
@@ -1067,8 +1382,33 @@ fn encode_compute_pass(
                         height: cur_tg[1].max(1) as u64,
                         depth: cur_tg[2].max(1) as u64,
                     };
-                    if ind.count_buf != 0 {
+                    let mut ran_helper = false;
+                    let patched_top = resolve_indirect_patch_top_abs(
+                        device,
+                        scratch,
+                        &mut enc,
+                        &args,
+                        cur_rs.as_deref(),
+                        &sig,
+                        arg_va,
+                        ind.max_count,
+                    )?;
+                    if patched_top.is_some() {
+                        ran_helper = true;
+                    }
+                    let (base_va, stride) = if ind.count_buf != 0 {
                         let clamped_va = resolve_indirect_clamp(device, scratch, &mut enc, &sig, ind)?;
+                        ran_helper = true;
+                        (clamped_va, 32u64)
+                    } else {
+                        let base = arg_va
+                            .checked_add(sig.action_offset as u64)
+                            .ok_or_else(|| {
+                                Mt4Error::InvalidArg("ExecuteIndirect action VA overflow".into())
+                            })?;
+                        (base, sig.byte_stride as u64)
+                    };
+                    if ran_helper {
                         enc.barrier_after_encoder_stages(
                             Mt4Stages::DISPATCH,
                             Mt4Stages::DISPATCH,
@@ -1078,23 +1418,19 @@ fn encode_compute_pass(
                             enc.set_pipeline_state(pso);
                         }
                         args.dirty = true;
-                        args.flush_to_compute(device, scratch, cur_rs.as_deref(), &mut enc)?;
+                    }
+                    if let Some((top_abs_va, top_stride)) = patched_top {
                         for i in 0..ind.max_count {
-                            enc.dispatch_threadgroups_indirect(
-                                clamped_va + (i as u64) * 32,
-                                tg_size,
-                            );
-                        }
-                    } else {
-                        args.flush_to_compute(device, scratch, cur_rs.as_deref(), &mut enc)?;
-                        let base = arg_va
-                            .checked_add(sig.action_offset as u64)
-                            .ok_or_else(|| {
-                                Mt4Error::InvalidArg("ExecuteIndirect action VA overflow".into())
-                            })?;
-                        for i in 0..ind.max_count {
-                            let addr = base
-                                .checked_add((i as u64) * (sig.byte_stride as u64))
+                            let entry_top_va = top_abs_va + (i as u64) * top_stride;
+                            let table = args.populate_argument_table_with_top_va(
+                                device,
+                                scratch,
+                                entry_top_va,
+                                false,
+                            )?;
+                            enc.set_argument_table(Some(table));
+                            let addr = base_va
+                                .checked_add((i as u64) * stride)
                                 .ok_or_else(|| {
                                     Mt4Error::InvalidArg(
                                         "ExecuteIndirect entry VA overflow".into(),
@@ -1102,6 +1438,27 @@ fn encode_compute_pass(
                                 })?;
                             enc.dispatch_threadgroups_indirect(addr, tg_size);
                         }
+                        args.dirty = true;
+                    } else {
+                        args.flush_to_compute(device, scratch, cur_rs.as_deref(), &mut enc)?;
+                        for i in 0..ind.max_count {
+                            let addr = base_va
+                                .checked_add((i as u64) * stride)
+                                .ok_or_else(|| {
+                                    Mt4Error::InvalidArg(
+                                        "ExecuteIndirect entry VA overflow".into(),
+                                    )
+                                })?;
+                            enc.dispatch_threadgroups_indirect(addr, tg_size);
+                        }
+                    }
+                    if sig.has_root_state_args() {
+                        args.clear_indirect_modified_root_state(
+                            device,
+                            scratch,
+                            cur_rs.as_deref(),
+                            &sig,
+                        )?;
                     }
                 }
                 ComputeCmd::CopyBufferRegion(c) => {
@@ -1124,7 +1481,28 @@ fn encode_compute_pass(
                     enc.copy_buffer_to_buffer(src_buf, c.src_off, dst_buf, c.dst_off, c.num_bytes);
                 }
                 ComputeCmd::CopyTextureRegion(c) => {
-                    encode_copy_texture_region(device, &mut enc, c)?;
+                    encode_copy_texture_region(device, scratch, &mut enc, c)?;
+                }
+                ComputeCmd::ClearUnorderedAccessView {
+                    resource,
+                    cpu_handle,
+                    values,
+                    is_float: _,
+                    rects,
+                } => {
+                    encode_clear_uav(
+                        device,
+                        scratch,
+                        &mut enc,
+                        *resource,
+                        *cpu_handle,
+                        *values,
+                        rects,
+                    )?;
+                    if let Some(pso) = &cur_pso {
+                        enc.set_pipeline_state(pso);
+                    }
+                    args.dirty = true;
                 }
                 ComputeCmd::WriteTimestamp { query_heap, index } => {
                     let qh = device
@@ -1134,10 +1512,12 @@ fn encode_compute_pass(
                         .ok_or_else(|| {
                             Mt4Error::InvalidArg("EndQuery invalid QueryHeap".into())
                         })?;
-                    let ch = qh.counter_heap().ok_or_else(|| {
-                        Mt4Error::InvalidArg("TIMESTAMP query requires TIMESTAMP QueryHeap".into())
+                    let (ch, local_idx) = qh.counter_heap_slot(*index).ok_or_else(|| {
+                        Mt4Error::InvalidArg(
+                            "TIMESTAMP query requires valid index in TIMESTAMP QueryHeap".into(),
+                        )
                     })?;
-                    enc.write_timestamp(Mt4TimestampGranularity::Precise, ch, *index);
+                    enc.write_timestamp(Mt4TimestampGranularity::Precise, ch, local_idx);
                 }
                 ComputeCmd::ResolveQueryData(r) => {
                     let qh = device
@@ -1166,6 +1546,11 @@ fn encode_compute_pass(
                         let src_off = (r.start_index as u64).saturating_mul(8);
                         let bytes = (r.count as u64).saturating_mul(8);
                         if bytes > 0 {
+                            enc.barrier_after_queue_stages(
+                                Mt4Stages::FRAGMENT,
+                                Mt4Stages::BLIT,
+                                Mt4VisibilityOptions::DEVICE,
+                            );
                             enc.copy_buffer_to_buffer(
                                 vis_buf,
                                 src_off,
@@ -1220,8 +1605,117 @@ fn apply_compute_snapshot(
     Ok(())
 }
 
+fn encode_clear_uav(
+    device: &DeviceState,
+    scratch: &mut EncoderScratch,
+    enc: &mut Mt4ComputeEncoder<'_>,
+    resource_handle: u64,
+    cpu_handle: u64,
+    values: [u32; 4],
+    rects: &[ScissorWire],
+) -> Mt4Result<()> {
+    let res = device
+        .tables
+        .resources
+        .get(Handle::<ResourceTag>::from_raw(resource_handle))
+        .ok_or_else(|| Mt4Error::InvalidArg("ClearUnorderedAccessView invalid resource".into()))?;
+    let Some(buf) = res.as_buffer() else {
+        // Texture UAV clear: no-op fallback if not a buffer for now.
+        return Ok(());
+    };
+    let desc_entry = device.resolve_cpu_descriptor(cpu_handle);
+    let (base_va, fmt, total_elems, elem_stride) = if let Some(entry) = desc_entry {
+        let va = if entry.gpu_va != 0 {
+            entry.gpu_va
+        } else {
+            res.gpu_va()
+        };
+        let stride = entry.height.max(4);
+        let elems = if entry.width > 0 {
+            entry.width
+        } else {
+            (buf.len() / (stride as u64)).min(u32::MAX as u64) as u32
+        };
+        (va, entry.format, elems, stride)
+    } else {
+        let elems = (buf.len() / 4).min(u32::MAX as u64) as u32;
+        (res.gpu_va(), 0, elems, 4)
+    };
+    if base_va == 0 || total_elems == 0 {
+        return Ok(());
+    }
+
+    let (stride_u32, num_comps, packed_vals) = match fmt {
+        1..=4 => (4u32, 4u32, values),
+        15..=18 => (2u32, 2u32, [values[0], values[1], 0, 0]),
+        27..=32 => {
+            let p = (values[0] & 0xff)
+                | ((values[1] & 0xff) << 8)
+                | ((values[2] & 0xff) << 16)
+                | ((values[3] & 0xff) << 24);
+            (1u32, 1u32, [p, 0, 0, 0])
+        }
+        _ => {
+            let su32 = (elem_stride / 4).max(1);
+            (su32, su32.min(4), values)
+        }
+    };
+
+    let clear_pso = device.clear_uav_buf_pso()?;
+    enc.set_pipeline_state(clear_pso);
+
+    let ranges: Vec<(u32, u32)> = if rects.is_empty() {
+        vec![(0, total_elems)]
+    } else {
+        rects
+            .iter()
+            .filter_map(|r| {
+                let s = r.left.max(0) as u32;
+                let e = (r.right.max(0) as u32).min(total_elems);
+                (e > s).then_some((s, e - s))
+            })
+            .collect()
+    };
+
+    for (start_elem, count) in ranges {
+        if count == 0 {
+            continue;
+        }
+        let params: [u32; 8] = [
+            start_elem,
+            count,
+            stride_u32,
+            num_comps,
+            packed_vals[0],
+            packed_vals[1],
+            packed_vals[2],
+            packed_vals[3],
+        ];
+        let params_va = scratch.alloc_constants(device, &params)?;
+        let table = scratch.next_arg_table(device)?;
+        table.set_address(params_va, 0);
+        table.set_address(base_va, 1);
+        enc.set_argument_table(Some(table));
+        let groups = ((count as u64) + 63) / 64;
+        enc.dispatch_threadgroups(
+            Mt4Size {
+                width: groups.max(1),
+                height: 1,
+                depth: 1,
+            },
+            Mt4Size {
+                width: 64,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+    Ok(())
+}
+
 fn encode_copy_texture_region(
     device: &DeviceState,
+    scratch: &mut EncoderScratch,
     enc: &mut Mt4ComputeEncoder<'_>,
     c: &mt4_wire::CmdCopyTextureRegion,
 ) -> Mt4Result<()> {
@@ -1236,10 +1730,40 @@ fn encode_copy_texture_region(
         .get(Handle::<ResourceTag>::from_raw(c.src))
         .ok_or_else(|| Mt4Error::InvalidArg("CopyTextureRegion invalid src".into()))?;
 
-    let decompose_subresource = |res: &ResourceState, sub: u32| -> (u32, u32) {
+    let decompose_subresource = |res: &ResourceState, tex: &mt4_hal::Mt4Texture, sub: u32| -> (u32, u32, u32) {
         let info = res.layout_info();
         let mips = (info.mip_levels as u32).max(1);
-        (sub % mips, sub / mips)
+        let slices = if info.kind == mt4_ir::ResourceKind::Texture3D {
+            1
+        } else {
+            (info.depth_or_array as u32).max(1)
+        };
+        let subs_per_plane = mips.saturating_mul(slices).max(1);
+        let has_two_planes = mt4_format_has_stencil(tex.pixel_format())
+            && mt4_format_is_depth(tex.pixel_format());
+        let plane = if has_two_planes {
+            sub / subs_per_plane
+        } else {
+            0
+        };
+        let in_plane = if has_two_planes {
+            sub % subs_per_plane
+        } else {
+            sub
+        };
+        (plane, in_plane % mips, in_plane / mips)
+    };
+
+    let blit_option_for_plane = |fmt: Mt4PixelFormat, plane: u32| -> Mt4BlitOption {
+        if mt4_format_is_depth(fmt) && mt4_format_has_stencil(fmt) {
+            if plane == 1 {
+                Mt4BlitOption::STENCIL_FROM_DEPTH_STENCIL
+            } else {
+                Mt4BlitOption::DEPTH_FROM_DEPTH_STENCIL
+            }
+        } else {
+            Mt4BlitOption::NONE
+        }
     };
 
     match (c.src_kind, c.dst_kind) {
@@ -1250,32 +1774,57 @@ fn encode_copy_texture_region(
             let dst_tex = dst_res
                 .as_texture()
                 .ok_or_else(|| Mt4Error::InvalidArg("CopyTextureRegion dst not texture".into()))?;
-            let (dst_level, dst_slice) = decompose_subresource(&dst_res, c.dst_subresource);
+            let (dst_plane, dst_level, dst_slice) =
+                decompose_subresource(&dst_res, dst_tex, c.dst_subresource);
             let copy_w = if c.has_src_box != 0 { c.width } else { c.footprint_width }.max(1);
             let copy_h = if c.has_src_box != 0 { c.height } else { c.footprint_height }.max(1);
             let copy_d = if c.has_src_box != 0 { c.depth } else { c.footprint_depth }.max(1);
             let bytes_per_image = c
                 .footprint_row_pitch
                 .saturating_mul(copy_h.max(c.footprint_height));
-            enc.copy_buffer_to_texture(
-                src_buf,
-                c.footprint_offset,
-                c.footprint_row_pitch,
-                bytes_per_image,
-                Mt4Size {
-                    width: copy_w as u64,
-                    height: copy_h as u64,
-                    depth: copy_d as u64,
-                },
-                dst_tex,
-                dst_slice,
-                dst_level,
-                Mt4Origin {
-                    x: c.dst_x as u64,
-                    y: c.dst_y as u64,
-                    z: c.dst_z as u64,
-                },
-            );
+            let opt = blit_option_for_plane(dst_tex.pixel_format(), dst_plane);
+            if opt != Mt4BlitOption::NONE {
+                enc.copy_buffer_to_texture_with_options(
+                    src_buf,
+                    c.footprint_offset,
+                    c.footprint_row_pitch,
+                    bytes_per_image,
+                    Mt4Size {
+                        width: copy_w as u64,
+                        height: copy_h as u64,
+                        depth: copy_d as u64,
+                    },
+                    dst_tex,
+                    dst_slice,
+                    dst_level,
+                    Mt4Origin {
+                        x: c.dst_x as u64,
+                        y: c.dst_y as u64,
+                        z: c.dst_z as u64,
+                    },
+                    opt,
+                );
+            } else {
+                enc.copy_buffer_to_texture(
+                    src_buf,
+                    c.footprint_offset,
+                    c.footprint_row_pitch,
+                    bytes_per_image,
+                    Mt4Size {
+                        width: copy_w as u64,
+                        height: copy_h as u64,
+                        depth: copy_d as u64,
+                    },
+                    dst_tex,
+                    dst_slice,
+                    dst_level,
+                    Mt4Origin {
+                        x: c.dst_x as u64,
+                        y: c.dst_y as u64,
+                        z: c.dst_z as u64,
+                    },
+                );
+            }
         }
         (TEXTURE_COPY_SUBRESOURCE_INDEX, TEXTURE_COPY_PLACED_FOOTPRINT) => {
             let src_tex = src_res
@@ -1284,7 +1833,8 @@ fn encode_copy_texture_region(
             let dst_buf = dst_res
                 .as_buffer()
                 .ok_or_else(|| Mt4Error::InvalidArg("CopyTextureRegion dst not buffer".into()))?;
-            let (src_level, src_slice) = decompose_subresource(&src_res, c.src_subresource);
+            let (src_plane, src_level, src_slice) =
+                decompose_subresource(&src_res, src_tex, c.src_subresource);
             let copy_w = if c.has_src_box != 0 {
                 c.width
             } else if c.footprint_width > 0 {
@@ -1309,25 +1859,49 @@ fn encode_copy_texture_region(
             let bytes_per_image = c
                 .footprint_row_pitch
                 .saturating_mul(copy_h.max(c.footprint_height));
-            enc.copy_texture_to_buffer(
-                src_tex,
-                src_slice,
-                src_level,
-                Mt4Origin {
-                    x: c.src_x as u64,
-                    y: c.src_y as u64,
-                    z: c.src_z as u64,
-                },
-                Mt4Size {
-                    width: copy_w as u64,
-                    height: copy_h as u64,
-                    depth: copy_d as u64,
-                },
-                dst_buf,
-                c.footprint_offset,
-                c.footprint_row_pitch,
-                bytes_per_image,
-            );
+            let opt = blit_option_for_plane(src_tex.pixel_format(), src_plane);
+            if opt != Mt4BlitOption::NONE {
+                enc.copy_texture_to_buffer_with_options(
+                    src_tex,
+                    src_slice,
+                    src_level,
+                    Mt4Origin {
+                        x: c.src_x as u64,
+                        y: c.src_y as u64,
+                        z: c.src_z as u64,
+                    },
+                    Mt4Size {
+                        width: copy_w as u64,
+                        height: copy_h as u64,
+                        depth: copy_d as u64,
+                    },
+                    dst_buf,
+                    c.footprint_offset,
+                    c.footprint_row_pitch,
+                    bytes_per_image,
+                    opt,
+                );
+            } else {
+                enc.copy_texture_to_buffer(
+                    src_tex,
+                    src_slice,
+                    src_level,
+                    Mt4Origin {
+                        x: c.src_x as u64,
+                        y: c.src_y as u64,
+                        z: c.src_z as u64,
+                    },
+                    Mt4Size {
+                        width: copy_w as u64,
+                        height: copy_h as u64,
+                        depth: copy_d as u64,
+                    },
+                    dst_buf,
+                    c.footprint_offset,
+                    c.footprint_row_pitch,
+                    bytes_per_image,
+                );
+            }
         }
         (TEXTURE_COPY_SUBRESOURCE_INDEX, TEXTURE_COPY_SUBRESOURCE_INDEX) => {
             let src_tex = src_res
@@ -1336,8 +1910,10 @@ fn encode_copy_texture_region(
             let dst_tex = dst_res
                 .as_texture()
                 .ok_or_else(|| Mt4Error::InvalidArg("CopyTextureRegion dst not texture".into()))?;
-            let (src_level, src_slice) = decompose_subresource(&src_res, c.src_subresource);
-            let (dst_level, dst_slice) = decompose_subresource(&dst_res, c.dst_subresource);
+            let (src_plane, src_level, src_slice) =
+                decompose_subresource(&src_res, src_tex, c.src_subresource);
+            let (dst_plane, dst_level, dst_slice) =
+                decompose_subresource(&dst_res, dst_tex, c.dst_subresource);
             let copy_w = if c.has_src_box != 0 {
                 c.width
             } else {
@@ -1353,29 +1929,98 @@ fn encode_copy_texture_region(
             } else {
                 (src_tex.depth() >> src_level).max(1)
             };
-            enc.copy_texture_to_texture(
-                src_tex,
-                src_slice,
-                src_level,
-                Mt4Origin {
-                    x: c.src_x as u64,
-                    y: c.src_y as u64,
-                    z: c.src_z as u64,
-                },
-                Mt4Size {
-                    width: copy_w as u64,
-                    height: copy_h as u64,
-                    depth: copy_d as u64,
-                },
-                dst_tex,
-                dst_slice,
-                dst_level,
-                Mt4Origin {
-                    x: c.dst_x as u64,
-                    y: c.dst_y as u64,
-                    z: c.dst_z as u64,
-                },
-            );
+            let src_fmt = src_tex.pixel_format();
+            let dst_fmt = dst_tex.pixel_format();
+            if src_fmt != dst_fmt
+                && (mt4_format_is_depth(src_fmt) || mt4_format_is_depth(dst_fmt))
+            {
+                let src_opt = blit_option_for_plane(src_fmt, src_plane);
+                let dst_opt = blit_option_for_plane(dst_fmt, dst_plane);
+                let bpp: u32 = if src_opt == Mt4BlitOption::STENCIL_FROM_DEPTH_STENCIL
+                    || dst_opt == Mt4BlitOption::STENCIL_FROM_DEPTH_STENCIL
+                {
+                    1
+                } else if src_fmt == Mt4PixelFormat::DEPTH16_UNORM
+                    || dst_fmt == Mt4PixelFormat::DEPTH16_UNORM
+                {
+                    2
+                } else {
+                    4
+                };
+                let row_pitch = (copy_w.saturating_mul(bpp) + 255) & !255;
+                let bytes_per_image = row_pitch.saturating_mul(copy_h);
+                let total_bytes = (bytes_per_image as u64).saturating_mul(copy_d as u64);
+                let tmp_buf = scratch.alloc_temp_buffer(device, total_bytes)?;
+                enc.copy_texture_to_buffer_with_options(
+                    src_tex,
+                    src_slice,
+                    src_level,
+                    Mt4Origin {
+                        x: c.src_x as u64,
+                        y: c.src_y as u64,
+                        z: c.src_z as u64,
+                    },
+                    Mt4Size {
+                        width: copy_w as u64,
+                        height: copy_h as u64,
+                        depth: copy_d as u64,
+                    },
+                    &tmp_buf,
+                    0,
+                    row_pitch,
+                    bytes_per_image,
+                    src_opt,
+                );
+                enc.barrier_after_encoder_stages(
+                    Mt4Stages::BLIT,
+                    Mt4Stages::BLIT,
+                    Mt4VisibilityOptions::NONE,
+                );
+                enc.copy_buffer_to_texture_with_options(
+                    &tmp_buf,
+                    0,
+                    row_pitch,
+                    bytes_per_image,
+                    Mt4Size {
+                        width: copy_w as u64,
+                        height: copy_h as u64,
+                        depth: copy_d as u64,
+                    },
+                    dst_tex,
+                    dst_slice,
+                    dst_level,
+                    Mt4Origin {
+                        x: c.dst_x as u64,
+                        y: c.dst_y as u64,
+                        z: c.dst_z as u64,
+                    },
+                    dst_opt,
+                );
+            } else {
+                enc.copy_texture_to_texture(
+                    src_tex,
+                    src_slice,
+                    src_level,
+                    Mt4Origin {
+                        x: c.src_x as u64,
+                        y: c.src_y as u64,
+                        z: c.src_z as u64,
+                    },
+                    Mt4Size {
+                        width: copy_w as u64,
+                        height: copy_h as u64,
+                        depth: copy_d as u64,
+                    },
+                    dst_tex,
+                    dst_slice,
+                    dst_level,
+                    Mt4Origin {
+                        x: c.dst_x as u64,
+                        y: c.dst_y as u64,
+                        z: c.dst_z as u64,
+                    },
+                );
+            }
         }
         _ => {
             return Err(Mt4Error::InvalidArg(
@@ -1407,15 +2052,48 @@ fn encode_render_pass(
     scratch: &mut EncoderScratch,
     rp: &CompiledRenderPass,
 ) -> Mt4Result<()> {
+    let resolve_view_slices = |entry: &crate::descriptor_heap::DescriptorEntry| -> u32 {
+        let is_3d = entry
+            .resource
+            .as_ref()
+            .is_some_and(|r| r.layout_info().kind == mt4_ir::ResourceKind::Texture3D);
+        if entry.array_size == u32::MAX {
+            entry.resource.as_ref().map_or(1, |r| {
+                let total = if is_3d {
+                    ((r.layout_info().depth_or_array as u32) >> entry.mip_level).max(1)
+                } else {
+                    r.layout_info().depth_or_array as u32
+                };
+                total.saturating_sub(entry.array_slice).max(1)
+            })
+        } else {
+            entry.array_size.max(1)
+        }
+    };
+
+    let mut max_array_len: u32 = 1;
     let mut color_textures = Vec::with_capacity(rp.color_attachments.len());
+    let mut has_3d_rtv_offset_or_multi = false;
     for ca in &rp.color_attachments {
         let entry = device
             .resolve_cpu_descriptor(ca.rtv_handle)
             .ok_or_else(|| Mt4Error::InvalidArg("invalid RTV descriptor handle".into()))?;
+        let is_3d = entry
+            .resource
+            .as_ref()
+            .is_some_and(|r| r.layout_info().kind == mt4_ir::ResourceKind::Texture3D);
+        let slices = resolve_view_slices(&entry);
+        if is_3d {
+            if entry.array_slice > 0 || slices > 1 {
+                has_3d_rtv_offset_or_multi = true;
+            }
+        } else {
+            max_array_len = max_array_len.max(slices);
+        }
         let tex = entry
             .texture
             .ok_or_else(|| Mt4Error::InvalidArg("RTV descriptor has no texture".into()))?;
-        color_textures.push((tex, ca));
+        color_textures.push((tex, ca, is_3d, entry.array_slice, slices));
     }
 
     let depth_tex = match &rp.depth_attachment {
@@ -1423,35 +2101,135 @@ fn encode_render_pass(
             let entry = device
                 .resolve_cpu_descriptor(da.dsv_handle)
                 .ok_or_else(|| Mt4Error::InvalidArg("invalid DSV descriptor handle".into()))?;
+            let slices = resolve_view_slices(&entry);
+            max_array_len = max_array_len.max(slices);
             let tex = entry
                 .texture
                 .ok_or_else(|| Mt4Error::InvalidArg("DSV descriptor has no texture".into()))?;
-            Some((tex, da, entry.mip_level, entry.array_slice))
+            Some((tex, da))
+        }
+        None => None,
+    };
+
+    let stencil_tex = match &rp.stencil_attachment {
+        Some(sa) => {
+            let entry = device
+                .resolve_cpu_descriptor(sa.dsv_handle)
+                .ok_or_else(|| Mt4Error::InvalidArg("invalid DSV descriptor handle".into()))?;
+            let slices = resolve_view_slices(&entry);
+            max_array_len = max_array_len.max(slices);
+            let tex = entry
+                .texture
+                .ok_or_else(|| Mt4Error::InvalidArg("DSV descriptor has no texture".into()))?;
+            if mt4_format_has_stencil(tex.pixel_format()) {
+                Some((tex, sa))
+            } else {
+                None
+            }
         }
         None => None,
     };
 
     let rt_w = if rp.render_target_width > 0 {
         rp.render_target_width
-    } else if let Some((tex, _)) = color_textures.first() {
+    } else if let Some((tex, _, _, _, _)) = color_textures.first() {
         tex.width()
-    } else if let Some((tex, _, _, _)) = &depth_tex {
+    } else if let Some((tex, _)) = &depth_tex {
+        tex.width()
+    } else if let Some((tex, _)) = &stencil_tex {
         tex.width()
     } else {
         1
     };
     let rt_h = if rp.render_target_height > 0 {
         rp.render_target_height
-    } else if let Some((tex, _)) = color_textures.first() {
+    } else if let Some((tex, _, _, _, _)) = color_textures.first() {
         tex.height()
-    } else if let Some((tex, _, _, _)) = &depth_tex {
+    } else if let Some((tex, _)) = &depth_tex {
+        tex.height()
+    } else if let Some((tex, _)) = &stencil_tex {
         tex.height()
     } else {
         1
     };
 
-    // Pre-pass: zero any occlusion visibility slots and clamp any ExecuteIndirect count_bufs.
+    // Fast path for clear-only 3D RTVs with FirstWSlice > 0 or WSize > 1:
+    // Metal cannot combine depthPlane > 0 with renderTargetArrayLength, so issue
+    // one zero-draw clear pass per requested W slice (preserving any pass barriers).
+    if rp.commands.iter().all(|c| matches!(c, RenderCmd::Barrier(_)))
+        && has_3d_rtv_offset_or_multi
+        && depth_tex.is_none()
+        && stencil_tex.is_none()
+        && color_textures.len() == 1
+    {
+        let (tex, ca, _is_3d, first_w, w_size) = &color_textures[0];
+        let clear_color = if let Some((min_v, max_v)) =
+            mt4_format_integer_clear_bounds(tex.pixel_format())
+        {
+            [
+                (ca.clear_color[0] as f64).trunc().clamp(min_v, max_v),
+                (ca.clear_color[1] as f64).trunc().clamp(min_v, max_v),
+                (ca.clear_color[2] as f64).trunc().clamp(min_v, max_v),
+                (ca.clear_color[3] as f64).trunc().clamp(min_v, max_v),
+            ]
+        } else {
+            [
+                ca.clear_color[0] as f64,
+                ca.clear_color[1] as f64,
+                ca.clear_color[2] as f64,
+                ca.clear_color[3] as f64,
+            ]
+        };
+        let total = *w_size;
+        for (idx, z) in (*first_w..(*first_w + total)).enumerate() {
+            let slice_pass = RenderPassDesc {
+                color_attachments: vec![ColorAttachmentPassDesc {
+                    texture: tex,
+                    level: 0,
+                    slice: 0,
+                    depth_plane: z,
+                    load_action: to_hal_load(ca.load_action),
+                    store_action: to_hal_store(ca.store_action),
+                    clear_color,
+                }],
+                depth_attachment: None,
+                stencil_attachment: None,
+                render_target_width: rt_w,
+                render_target_height: rt_h,
+                render_target_array_length: 0,
+                default_raster_sample_count: 0,
+                visibility_result_buffer: None,
+                visibility_result_type: Mt4VisibilityResultType::Accumulate,
+                support_color_attachment_mapping: false,
+            };
+            let mut enc = cmd_buf.render_encoder(&slice_pass)?;
+            if idx == 0 {
+                for cmd in &rp.commands {
+                    if let RenderCmd::Barrier(b) = cmd {
+                        if matches!(b.scope, mt4_ir::BarrierScope::AfterQueue) {
+                            emit_render_barrier(&mut enc, b);
+                        }
+                    }
+                }
+            }
+            if idx + 1 == total as usize {
+                for cmd in &rp.commands {
+                    if let RenderCmd::Barrier(b) = cmd {
+                        if !matches!(b.scope, mt4_ir::BarrierScope::AfterQueue) {
+                            emit_render_barrier(&mut enc, b);
+                        }
+                    }
+                }
+            }
+            enc.end();
+        }
+        return Ok(());
+    }
+
+    // Pre-pass: zero any occlusion visibility slots, clamp ExecuteIndirect count_bufs,
+    // and patch per-entry IR top-level arg buffers for indirect root constants/descriptors.
     let mut prepass_clamped_vas: Vec<Option<u64>> = vec![None; rp.commands.len()];
+    let mut prepass_patched_top_abs: Vec<Option<(u64, u64)>> = vec![None; rp.commands.len()];
     let mut need_prepass_blit_barrier = false;
     let mut need_prepass_dispatch_barrier = false;
 
@@ -1466,11 +2244,21 @@ fn encode_render_pass(
         None => None,
     };
 
-    let has_count_indirect = rp.commands.iter().any(|c| {
-        matches!(c, RenderCmd::ExecuteIndirect(ind) if ind.count_buf != 0 && ind.max_count > 0)
+    let has_indirect_prepass = rp.commands.iter().any(|c| match c {
+        RenderCmd::ExecuteIndirect(ind) if ind.max_count > 0 => {
+            if ind.count_buf != 0 {
+                return true;
+            }
+            device
+                .tables
+                .command_signatures
+                .get(Handle::<CommandSignatureTag>::from_raw(ind.cmd_sig_handle))
+                .is_some_and(|s| s.has_root_state_args())
+        }
+        _ => false,
     });
 
-    if !rp.visibility_zero_slots.is_empty() || has_count_indirect {
+    if !rp.visibility_zero_slots.is_empty() || has_indirect_prepass {
         let mut pre_enc = cmd_buf.compute_encoder()?;
         for &(qh_raw, slot_idx) in &rp.visibility_zero_slots {
             if let Some(qh) = device
@@ -1484,19 +2272,125 @@ fn encode_render_pass(
                 }
             }
         }
-        for (cmd_idx, cmd) in rp.commands.iter().enumerate() {
-            if let RenderCmd::ExecuteIndirect(ind) = cmd {
-                if ind.count_buf != 0 && ind.max_count > 0 {
-                    let sig = device
+        if has_indirect_prepass {
+            // Lightweight mirror of graphics root state to seed indirect top-level arg buffers.
+            let mut pre_args = ArgState::default();
+            let mut pre_rs: Option<Arc<RootSignatureState>> = rp
+                .initial_state
+                .root_signature
+                .and_then(|h| {
+                    device
                         .tables
-                        .command_signatures
-                        .get(Handle::<CommandSignatureTag>::from_raw(ind.cmd_sig_handle))
-                        .ok_or_else(|| {
-                            Mt4Error::InvalidArg("ExecuteIndirect invalid CommandSignature".into())
-                        })?;
-                    let clamped_va = resolve_indirect_clamp(device, scratch, &mut pre_enc, &sig, ind)?;
-                    prepass_clamped_vas[cmd_idx] = Some(clamped_va);
-                    need_prepass_dispatch_barrier = true;
+                        .root_signatures
+                        .get(Handle::<RootSignatureTag>::from_raw(h))
+                });
+            if let Some(rs) = pre_rs.as_ref() {
+                pre_args.apply_root_signature(rs);
+            }
+            if let Some(h) = rp.initial_state.pipeline {
+                pre_args.set_ir_pso(device.is_ir_pipeline(h));
+            }
+            for (param, val) in &rp.initial_state.root_bindings {
+                let _ = pre_args.apply_root_binding(device, scratch, pre_rs.as_deref(), *param, val);
+            }
+            for (cmd_idx, cmd) in rp.commands.iter().enumerate() {
+                match cmd {
+                    RenderCmd::SetPipelineState(h) => {
+                        pre_args.set_ir_pso(device.is_ir_pipeline(*h));
+                    }
+                    RenderCmd::SetRootSignature(h) => {
+                        pre_rs = device
+                            .tables
+                            .root_signatures
+                            .get(Handle::<RootSignatureTag>::from_raw(*h));
+                        if let Some(rs) = pre_rs.as_ref() {
+                            pre_args.apply_root_signature(rs);
+                        }
+                    }
+                    RenderCmd::SetRoot32BitConstants {
+                        root_param,
+                        dest_offset,
+                        words,
+                    } => {
+                        let _ = pre_args.apply_root_binding(
+                            device,
+                            scratch,
+                            pre_rs.as_deref(),
+                            *root_param,
+                            &RootBindingValue::Constants {
+                                dest_offset: *dest_offset,
+                                words: words.clone(),
+                            },
+                        );
+                    }
+                    RenderCmd::SetRootDescriptorTable {
+                        root_param,
+                        base_gpu_ptr,
+                    } => {
+                        let _ = pre_args.apply_root_binding(
+                            device,
+                            scratch,
+                            pre_rs.as_deref(),
+                            *root_param,
+                            &RootBindingValue::DescriptorTable {
+                                base_gpu_ptr: *base_gpu_ptr,
+                            },
+                        );
+                    }
+                    RenderCmd::SetRootCbvSrvUav {
+                        root_param,
+                        kind,
+                        gpu_va,
+                    } => {
+                        let _ = pre_args.apply_root_binding(
+                            device,
+                            scratch,
+                            pre_rs.as_deref(),
+                            *root_param,
+                            &RootBindingValue::CbvSrvUav {
+                                kind: *kind,
+                                gpu_va: *gpu_va,
+                            },
+                        );
+                    }
+                    RenderCmd::ExecuteIndirect(ind) if ind.max_count > 0 => {
+                        let sig = device
+                            .tables
+                            .command_signatures
+                            .get(Handle::<CommandSignatureTag>::from_raw(ind.cmd_sig_handle))
+                            .ok_or_else(|| {
+                                Mt4Error::InvalidArg("ExecuteIndirect invalid CommandSignature".into())
+                            })?;
+                        if sig.has_root_state_args() && ind.max_count <= 256 {
+                            let arg_va = validate_indirect_arg_buffer(device, &sig, ind)?;
+                            if let Some(patched) = resolve_indirect_patch_top_abs(
+                                device,
+                                scratch,
+                                &mut pre_enc,
+                                &pre_args,
+                                pre_rs.as_deref(),
+                                &sig,
+                                arg_va,
+                                ind.max_count,
+                            )? {
+                                prepass_patched_top_abs[cmd_idx] = Some(patched);
+                                need_prepass_dispatch_barrier = true;
+                            }
+                            let _ = pre_args.clear_indirect_modified_root_state(
+                                device,
+                                scratch,
+                                pre_rs.as_deref(),
+                                &sig,
+                            );
+                        }
+                        if ind.count_buf != 0 {
+                            let clamped_va =
+                                resolve_indirect_clamp(device, scratch, &mut pre_enc, &sig, ind)?;
+                            prepass_clamped_vas[cmd_idx] = Some(clamped_va);
+                            need_prepass_dispatch_barrier = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1505,25 +2399,39 @@ fn encode_render_pass(
 
     let vis_buf_ref = vis_qh.as_ref().and_then(|qh| qh.visibility_buffer());
 
-    let mut pass_desc = RenderPassDesc {
+    let pass_desc = RenderPassDesc {
         color_attachments: color_textures
             .iter()
-            .map(|(tex, ca)| ColorAttachmentPassDesc {
-                texture: tex,
-                level: 0,
-                slice: 0,
-                depth_plane: 0,
-                load_action: to_hal_load(ca.load_action),
-                store_action: to_hal_store(ca.store_action),
-                clear_color: [
-                    ca.clear_color[0] as f64,
-                    ca.clear_color[1] as f64,
-                    ca.clear_color[2] as f64,
-                    ca.clear_color[3] as f64,
-                ],
+            .map(|(tex, ca, is_3d, first_slice, _slices)| {
+                let clear_color = if let Some((min_v, max_v)) =
+                    mt4_format_integer_clear_bounds(tex.pixel_format())
+                {
+                    [
+                        (ca.clear_color[0] as f64).trunc().clamp(min_v, max_v),
+                        (ca.clear_color[1] as f64).trunc().clamp(min_v, max_v),
+                        (ca.clear_color[2] as f64).trunc().clamp(min_v, max_v),
+                        (ca.clear_color[3] as f64).trunc().clamp(min_v, max_v),
+                    ]
+                } else {
+                    [
+                        ca.clear_color[0] as f64,
+                        ca.clear_color[1] as f64,
+                        ca.clear_color[2] as f64,
+                        ca.clear_color[3] as f64,
+                    ]
+                };
+                ColorAttachmentPassDesc {
+                    texture: tex,
+                    level: 0,
+                    slice: 0,
+                    depth_plane: if *is_3d { *first_slice } else { 0 },
+                    load_action: to_hal_load(ca.load_action),
+                    store_action: to_hal_store(ca.store_action),
+                    clear_color,
+                }
             })
             .collect(),
-        depth_attachment: depth_tex.as_ref().map(|(tex, da, _mip, _slice)| DepthAttachmentPassDesc {
+        depth_attachment: depth_tex.as_ref().map(|(tex, da)| DepthAttachmentPassDesc {
             texture: tex,
             level: 0,
             slice: 0,
@@ -1532,28 +2440,30 @@ fn encode_render_pass(
             store_action: to_hal_store(da.store_action),
             clear_depth: da.clear_depth as f64,
         }),
-        stencil_attachment: None,
+        stencil_attachment: stencil_tex.as_ref().map(|(tex, sa)| StencilAttachmentPassDesc {
+            texture: tex,
+            level: 0,
+            slice: 0,
+            depth_plane: 0,
+            load_action: to_hal_load(sa.load_action),
+            store_action: to_hal_store(sa.store_action),
+            clear_stencil: sa.clear_stencil,
+        }),
         render_target_width: rt_w,
         render_target_height: rt_h,
-        default_raster_sample_count: 1,
+        render_target_array_length: if max_array_len > 1 { max_array_len } else { 0 },
+        default_raster_sample_count: if color_textures.is_empty()
+            && depth_tex.is_none()
+            && stencil_tex.is_none()
+        {
+            1
+        } else {
+            0
+        },
         visibility_result_buffer: vis_buf_ref,
         visibility_result_type: Mt4VisibilityResultType::Accumulate,
         support_color_attachment_mapping: false,
     };
-
-    if let (Some(sa), Some((tex, _, _mip, _slice))) = (&rp.stencil_attachment, &depth_tex) {
-        if tex.pixel_format() == mt4_hal::Mt4PixelFormat::DEPTH32_FLOAT_STENCIL8 {
-            pass_desc.stencil_attachment = Some(StencilAttachmentPassDesc {
-                texture: tex,
-                level: 0,
-                slice: 0,
-                depth_plane: 0,
-                load_action: to_hal_load(sa.load_action),
-                store_action: to_hal_store(sa.store_action),
-                clear_stencil: sa.clear_stencil,
-            });
-        }
-    }
 
     let mut enc = cmd_buf.render_encoder(&pass_desc)?;
     if need_prepass_blit_barrier || need_prepass_dispatch_barrier {
@@ -1573,8 +2483,16 @@ fn encode_render_pass(
     let mut cur_rs: Option<Arc<RootSignatureState>> = None;
     let mut prim_type = Mt4PrimitiveType::Triangle;
     let mut index_buf: Option<(u64, u32, u32)> = None;
-    let mut has_pso = false;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BoundGfxPso {
+        None,
+        Graphics,
+        WrongKind,
+    }
+    let mut pso_state = BoundGfxPso::None;
 
+    let mut has_pso = false;
+    let mut wrong_pso_kind = false;
     apply_graphics_snapshot(
         device,
         scratch,
@@ -1584,10 +2502,16 @@ fn encode_render_pass(
         &mut prim_type,
         &mut index_buf,
         &mut has_pso,
+        &mut wrong_pso_kind,
         rt_w,
         rt_h,
         &rp.initial_state,
     )?;
+    if has_pso {
+        pso_state = BoundGfxPso::Graphics;
+    } else if wrong_pso_kind {
+        pso_state = BoundGfxPso::WrongKind;
+    }
 
     for (cmd_idx, cmd) in rp.commands.iter().enumerate() {
         match cmd {
@@ -1604,12 +2528,12 @@ fn encode_render_pass(
                         enc.set_depth_clip_mode(g.depth_clip);
                         enc.set_depth_stencil_state(g.depth_stencil_state.as_ref());
                         args.set_ir_pso(device.is_ir_pipeline(*h));
-                        has_pso = true;
+                        pso_state = BoundGfxPso::Graphics;
                     } else {
-                        has_pso = false;
+                        pso_state = BoundGfxPso::WrongKind;
                     }
                 } else {
-                    has_pso = false;
+                    pso_state = BoundGfxPso::None;
                 }
             }
             RenderCmd::SetRootSignature(h) => {
@@ -1711,25 +2635,33 @@ fn encode_render_pass(
                 enc.set_stencil_reference_value(*v);
             }
             RenderCmd::DrawInstanced(d) => {
-                if !has_pso {
+                if pso_state == BoundGfxPso::WrongKind {
                     return Err(Mt4Error::InvalidArg(
-                        "DrawInstanced called without bound graphics PSO".into(),
+                        "DrawInstanced requires a graphics pipeline state".into(),
                     ));
+                }
+                if pso_state != BoundGfxPso::Graphics || d.vertex_count == 0 || d.instance_count == 0
+                {
+                    continue;
                 }
                 args.flush_to_render(device, scratch, cur_rs.as_deref(), &mut enc)?;
                 enc.draw_primitives(
                     prim_type,
                     d.start_vertex,
                     d.vertex_count,
-                    d.instance_count.max(1),
+                    d.instance_count,
                     d.start_instance,
                 );
             }
             RenderCmd::DrawIndexedInstanced(d) => {
-                if !has_pso {
+                if pso_state == BoundGfxPso::WrongKind {
                     return Err(Mt4Error::InvalidArg(
-                        "DrawIndexedInstanced called without bound graphics PSO".into(),
+                        "DrawIndexedInstanced requires a graphics pipeline state".into(),
                     ));
+                }
+                if pso_state != BoundGfxPso::Graphics || d.index_count == 0 || d.instance_count == 0
+                {
+                    continue;
                 }
                 let (ib_va, ib_len, ib_fmt) = index_buf.ok_or_else(|| {
                     Mt4Error::InvalidArg("DrawIndexedInstanced without index buffer".into())
@@ -1749,13 +2681,13 @@ fn encode_render_pass(
                     idx_type,
                     addr,
                     rem_len,
-                    d.instance_count.max(1),
+                    d.instance_count,
                     d.base_vertex,
                     d.start_instance,
                 );
             }
             RenderCmd::ExecuteIndirect(ind) => {
-                if !has_pso {
+                if pso_state != BoundGfxPso::Graphics {
                     return Err(Mt4Error::InvalidArg(
                         "ExecuteIndirect (render) called without bound graphics PSO".into(),
                     ));
@@ -1776,7 +2708,10 @@ fn encode_render_pass(
                 if ind.max_count == 0 {
                     continue;
                 }
-                args.flush_to_render(device, scratch, cur_rs.as_deref(), &mut enc)?;
+                let patched_top = prepass_patched_top_abs[cmd_idx];
+                if patched_top.is_none() {
+                    args.flush_to_render(device, scratch, cur_rs.as_deref(), &mut enc)?;
+                }
                 let (base_va, stride) = if let Some(clamped_va) = prepass_clamped_vas[cmd_idx] {
                     (clamped_va, 32u64)
                 } else {
@@ -1791,6 +2726,15 @@ fn encode_render_pass(
                 match sig.action {
                     IndirectActionKind::Draw => {
                         for i in 0..ind.max_count {
+                            if let Some((top_abs_va, top_stride)) = patched_top {
+                                let table = args.populate_argument_table_with_top_va(
+                                    device,
+                                    scratch,
+                                    top_abs_va + (i as u64) * top_stride,
+                                    true,
+                                )?;
+                                enc.set_argument_table(Some(table), Mt4RenderStages::VERTEX | Mt4RenderStages::FRAGMENT);
+                            }
                             let addr = base_va
                                 .checked_add((i as u64) * stride)
                                 .ok_or_else(|| {
@@ -1813,6 +2757,15 @@ fn encode_render_pass(
                             Mt4IndexType::UInt32
                         };
                         for i in 0..ind.max_count {
+                            if let Some((top_abs_va, top_stride)) = patched_top {
+                                let table = args.populate_argument_table_with_top_va(
+                                    device,
+                                    scratch,
+                                    top_abs_va + (i as u64) * top_stride,
+                                    true,
+                                )?;
+                                enc.set_argument_table(Some(table), Mt4RenderStages::VERTEX | Mt4RenderStages::FRAGMENT);
+                            }
                             let addr = base_va
                                 .checked_add((i as u64) * stride)
                                 .ok_or_else(|| {
@@ -1826,6 +2779,17 @@ fn encode_render_pass(
                         }
                     }
                     IndirectActionKind::Dispatch => unreachable!(),
+                }
+                if patched_top.is_some() {
+                    args.dirty = true;
+                }
+                if sig.has_root_state_args() {
+                    args.clear_indirect_modified_root_state(
+                        device,
+                        scratch,
+                        cur_rs.as_deref(),
+                        &sig,
+                    )?;
                 }
             }
             RenderCmd::BeginVisibilityQuery {
@@ -1851,14 +2815,16 @@ fn encode_render_pass(
                     .ok_or_else(|| {
                         Mt4Error::InvalidArg("EndQuery invalid QueryHeap".into())
                     })?;
-                let ch = qh.counter_heap().ok_or_else(|| {
-                    Mt4Error::InvalidArg("TIMESTAMP query requires TIMESTAMP QueryHeap".into())
+                let (ch, local_idx) = qh.counter_heap_slot(*index).ok_or_else(|| {
+                    Mt4Error::InvalidArg(
+                        "TIMESTAMP query requires valid index in TIMESTAMP QueryHeap".into(),
+                    )
                 })?;
                 enc.write_timestamp(
                     Mt4TimestampGranularity::Precise,
                     Mt4RenderStages::ALL_GRAPHICS,
                     ch,
-                    *index,
+                    local_idx,
                 );
             }
         }
@@ -1901,6 +2867,7 @@ fn apply_graphics_snapshot(
     prim_type: &mut Mt4PrimitiveType,
     index_buf: &mut Option<(u64, u32, u32)>,
     has_pso: &mut bool,
+    wrong_pso_kind: &mut bool,
     rt_w: u32,
     rt_h: u32,
     snap: &GraphicsStateSnapshot,
@@ -1925,6 +2892,8 @@ fn apply_graphics_snapshot(
                 enc.set_depth_stencil_state(g.depth_stencil_state.as_ref());
                 args.set_ir_pso(device.is_ir_pipeline(h));
                 *has_pso = true;
+            } else {
+                *wrong_pso_kind = true;
             }
         }
     }
@@ -2145,7 +3114,7 @@ mod tests {
         let tables = Arc::new(ObjectTables::new());
         let device = Arc::new(DeviceState::new(hal, tables.clone(), None).unwrap());
         let queue = Arc::new(CommandQueueState::new(device.clone(), 0, 0, 0).unwrap());
-        let fence = FenceState::new(&device.hal, 0, 0).unwrap();
+        let fence = Arc::new(FenceState::new(&device.hal, 0, 0).unwrap());
 
         // Compute pipeline using root constants (allocates from EncoderScratch!) + root UAV
         let cs_rs_layout = RootSignatureLayout {
@@ -2272,7 +3241,8 @@ fragment float4 fs_solid(constant ColorConst &c [[buffer(0)]]) {
             stencil_enable: 0,
             stencil_read_mask: 0xff,
             stencil_write_mask: 0xff,
-            _pad_st: [0; 2],
+            has_stream_output: 0,
+            _pad_st: [0; 1],
             blend_enable: [0; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -2312,7 +3282,7 @@ fragment float4 fs_solid(constant ColorConst &c [[buffer(0)]]) {
         let mut workers = Vec::with_capacity(N);
         for i in 0..N {
             let alloc = Arc::new(CommandAllocatorState::new(device.clone(), 0).unwrap());
-            let list = Arc::new(CommandListState::new(device.clone(), 0, alloc.clone()));
+            let list = Arc::new(CommandListState::new(device.clone(), 0, alloc.clone()).unwrap());
             let (uav_h, uav_res) = make_buffer(
                 &device,
                 D3D12_HEAP_TYPE_DEFAULT,

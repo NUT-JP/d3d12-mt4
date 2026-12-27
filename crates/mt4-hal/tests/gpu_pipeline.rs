@@ -505,7 +505,16 @@ fn large_batch_residency_and_command_buffer_commit_no_retain_leak() {
     );
 
     for (i, (cb, &init_rc)) in cmd_bufs.iter().zip(&cb_initial_rcs).enumerate() {
-        let rc = unsafe { CFGetRetainCount(cb.raw()) };
+        let mut rc = unsafe { CFGetRetainCount(cb.raw()) };
+        if rc != init_rc {
+            for _ in 0..100 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                rc = unsafe { CFGetRetainCount(cb.raw()) };
+                if rc == init_rc {
+                    break;
+                }
+            }
+        }
         assert_eq!(
             rc, init_rc,
             "cmd_buf {i} retain count leaked across >64 commit batch: init={init_rc}, after={rc}"

@@ -170,8 +170,20 @@ impl ArgumentTableSlotPlan {
 
                     let mut planned_ranges = Vec::with_capacity(ranges.len());
                     let mut running_offset: u32 = 0;
+                    let mut saw_sampler = false;
+                    let mut saw_non_sampler = false;
 
                     for r in ranges {
+                        if r.range_type == RootDescriptorType::Sampler {
+                            saw_sampler = true;
+                        } else {
+                            saw_non_sampler = true;
+                        }
+                        if saw_sampler && saw_non_sampler {
+                            return Err(Mt4Error::InvalidArg(
+                                "descriptor table cannot mix SAMPLER and CBV/SRV/UAV ranges".into(),
+                            ));
+                        }
                         if r.num_descriptors == 0 {
                             return Err(Mt4Error::InvalidArg(
                                 "descriptor table range num_descriptors must be > 0".into(),
@@ -915,15 +927,18 @@ mod tests {
                             offset_in_descriptors_from_table_start: 0,
                             flags: 0,
                         },
-                        RootDescriptorRange {
-                            range_type: RootDescriptorType::Sampler,
-                            num_descriptors: 16,
-                            base_shader_register: 0,
-                            register_space: 0,
-                            offset_in_descriptors_from_table_start: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
-                            flags: 0,
-                        },
                     ],
+                    visibility: 0,
+                },
+                RootParameter::DescriptorTable {
+                    ranges: vec![RootDescriptorRange {
+                        range_type: RootDescriptorType::Sampler,
+                        num_descriptors: 16,
+                        base_shader_register: 0,
+                        register_space: 0,
+                        offset_in_descriptors_from_table_start: 0,
+                        flags: 0,
+                    }],
                     visibility: 0,
                 },
             ],
@@ -935,11 +950,44 @@ mod tests {
         assert_eq!(plan.root_buffer_slot(0).unwrap(), 0);
         assert_eq!(plan.root_buffer_slot(1).unwrap(), 1);
         assert_eq!(plan.root_buffer_slot(2).unwrap(), 2);
-        assert_eq!(plan.top_level_arg_buffer_slot, Some(3));
-        assert_eq!(plan.total_dword_cost, 7);
+        assert_eq!(plan.root_buffer_slot(3).unwrap(), 3);
+        assert_eq!(plan.top_level_arg_buffer_slot, Some(4));
+        assert_eq!(plan.total_dword_cost, 8);
         let ranges = plan.descriptor_table_ranges(2).unwrap();
         assert_eq!(ranges[0].offset_in_descriptors, 0);
-        assert_eq!(ranges[1].offset_in_descriptors, 128);
+        let samp_ranges = plan.descriptor_table_ranges(3).unwrap();
+        assert_eq!(samp_ranges[0].offset_in_descriptors, 0);
+
+        // Mixing Sampler and SRV in the same descriptor table violates D3D12 spec -> rejected
+        let mixed_table = RootSignatureLayout {
+            params: vec![RootParameter::DescriptorTable {
+                ranges: vec![
+                    RootDescriptorRange {
+                        range_type: RootDescriptorType::Srv,
+                        num_descriptors: 1,
+                        base_shader_register: 0,
+                        register_space: 0,
+                        offset_in_descriptors_from_table_start: 0,
+                        flags: 0,
+                    },
+                    RootDescriptorRange {
+                        range_type: RootDescriptorType::Sampler,
+                        num_descriptors: 1,
+                        base_shader_register: 0,
+                        register_space: 0,
+                        offset_in_descriptors_from_table_start: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
+                        flags: 0,
+                    },
+                ],
+                visibility: 0,
+            }],
+            static_samplers: Vec::new(),
+            flags: 0,
+        };
+        assert!(matches!(
+            ArgumentTableSlotPlan::from_layout(&mixed_table),
+            Err(Mt4Error::InvalidArg(_))
+        ));
 
         assert_eq!(ArgumentTableSlotPlan::vertex_buffer_slot(0).unwrap(), 16);
         assert_eq!(ArgumentTableSlotPlan::vertex_buffer_slot(14).unwrap(), 30);

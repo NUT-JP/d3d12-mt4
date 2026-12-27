@@ -5,14 +5,14 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use mt4_hal::{
-    Mt4Allocation, Mt4Buffer, Mt4Device, Mt4ResourceOptions, Mt4SamplerState, Mt4Texture,
-    Mt4TextureType, SamplerDescriptor,
+    Mt4Allocation, Mt4Buffer, Mt4Device, Mt4PixelFormat, Mt4ResourceOptions, Mt4SamplerState,
+    Mt4Texture, Mt4TextureType, Mt4TextureUsage, SamplerDescriptor,
 };
 use mt4_wire::UnixCreateViewArgs;
 
 use crate::dxgi_format::{
     d3d12_address_mode_to_mt4, d3d12_cmp_to_mt4, d3d12_filter_to_mt4, dxgi_bytes_per_pixel,
-    dxgi_to_mt4_color_format, dxgi_to_mt4_pixel_format,
+    dxgi_to_mt4_color_format, dxgi_to_mt4_depth_format, dxgi_to_mt4_pixel_format,
 };
 use crate::resource::{
     ResourceBacking, ResourceState, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
@@ -121,7 +121,7 @@ impl IrDescriptorTableEntry {
                 metadata: entry.metadata,
             },
             DescriptorKind::Rtv | DescriptorKind::Dsv => Self {
-                gpu_va: 0,
+                gpu_va: entry.snapshot_id,
                 texture_view_id: entry.resource_id,
                 metadata: entry.metadata,
             },
@@ -158,6 +158,7 @@ pub struct DescriptorEntry {
     pub width: u32,
     pub height: u32,
     pub metadata: u64,
+    pub snapshot_id: u64,
 }
 
 impl Default for DescriptorEntry {
@@ -176,6 +177,7 @@ impl Default for DescriptorEntry {
             width: 0,
             height: 0,
             metadata: 0,
+            snapshot_id: 0,
         }
     }
 }
@@ -207,13 +209,30 @@ impl DescriptorHeapState {
                 "invalid descriptor heap type {heap_type}"
             )));
         }
-        let count = num_descriptors.max(1);
+        if num_descriptors == 0 {
+            return Err(Mt4Error::InvalidArg(
+                "CreateDescriptorHeap NumDescriptors must be > 0".into(),
+            ));
+        }
+        if (flags & !D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0 {
+            return Err(Mt4Error::InvalidArg(format!(
+                "CreateDescriptorHeap invalid flags {flags:#x}"
+            )));
+        }
+        let is_shader_visible_req = (flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0;
+        if is_shader_visible_req
+            && (heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV
+                || heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
+        {
+            return Err(Mt4Error::InvalidArg(
+                "RTV and DSV descriptor heaps cannot be SHADER_VISIBLE".into(),
+            ));
+        }
+        let count = num_descriptors;
         let byte_len = (count as u64)
             .checked_mul(DESCRIPTOR_STRIDE as u64)
             .ok_or_else(|| Mt4Error::InvalidArg("descriptor heap size overflow".into()))?;
-        let shader_visible = (flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0
-            && (heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
-                || heap_type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        let shader_visible = is_shader_visible_req;
 
         let (gpu_buffer, cpu_backing, cpu_start, gpu_start) = if shader_visible {
             let buf = device.new_buffer(byte_len, Mt4ResourceOptions::STORAGE_MODE_SHARED)?;
@@ -343,13 +362,33 @@ impl DescriptorHeapState {
     }
 
     pub fn write_slot(&self, index: usize, entry: DescriptorEntry) -> Mt4Result<()> {
+        let _ = self.swap_slot(index, entry)?;
+        Ok(())
+    }
+
+    pub fn swap_slot(
+        &self,
+        index: usize,
+        entry: DescriptorEntry,
+    ) -> Mt4Result<Option<DescriptorEntry>> {
         let mut entries = self.entries.write().unwrap();
         if index >= entries.len() {
             return Err(Mt4Error::InvalidArg("descriptor index out of range".into()));
         }
         self.write_raw_slot(index, &entry);
-        entries[index] = entry;
-        Ok(())
+        let prev = core::mem::replace(&mut entries[index], entry);
+        Ok(Some(prev))
+    }
+
+    pub fn drain_textures(&self) -> Vec<Mt4Texture> {
+        let mut entries = self.entries.write().unwrap();
+        let mut out = Vec::new();
+        for e in entries.iter_mut() {
+            if let Some(t) = e.texture.take() {
+                out.push(t);
+            }
+        }
+        out
     }
 
     pub fn get_slot(&self, index: usize) -> Option<DescriptorEntry> {
@@ -447,7 +486,11 @@ pub fn copy_descriptors_simple(
     dst_heap.copy_from(dst_start, src_heap, src_start, num)
 }
 
-fn resolve_base_texture_type(dimension: u32, depth_or_array: u16) -> Mt4TextureType {
+fn resolve_base_texture_type(
+    dimension: u32,
+    depth_or_array: u16,
+    sample_count: u32,
+) -> Mt4TextureType {
     match dimension {
         D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
             if depth_or_array > 1 {
@@ -457,7 +500,13 @@ fn resolve_base_texture_type(dimension: u32, depth_or_array: u16) -> Mt4TextureT
             }
         }
         D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
-            if depth_or_array > 1 {
+            if sample_count > 1 {
+                if depth_or_array > 1 {
+                    Mt4TextureType::D2MultisampleArray
+                } else {
+                    Mt4TextureType::D2Multisample
+                }
+            } else if depth_or_array > 1 {
                 Mt4TextureType::D2Array
             } else {
                 Mt4TextureType::D2
@@ -472,14 +521,16 @@ fn srv_dimension_to_mt4(
     view_dimension: u32,
     res_dimension: u32,
     depth_or_array: u16,
+    sample_count: u32,
 ) -> Mt4Result<Mt4TextureType> {
     match view_dimension {
-        0 => Ok(resolve_base_texture_type(res_dimension, depth_or_array)),
+        0 => Ok(resolve_base_texture_type(res_dimension, depth_or_array, sample_count)),
         2 => Ok(Mt4TextureType::D1),
         3 => Ok(Mt4TextureType::D1Array),
         4 => Ok(Mt4TextureType::D2),
         5 => Ok(Mt4TextureType::D2Array),
-        6 | 7 => Ok(Mt4TextureType::D2Multisample),
+        6 => Ok(Mt4TextureType::D2Multisample),
+        7 => Ok(Mt4TextureType::D2MultisampleArray),
         8 => Ok(Mt4TextureType::D3),
         9 => Ok(Mt4TextureType::Cube),
         10 => Ok(Mt4TextureType::CubeArray),
@@ -493,9 +544,10 @@ fn uav_dimension_to_mt4(
     view_dimension: u32,
     res_dimension: u32,
     depth_or_array: u16,
+    sample_count: u32,
 ) -> Mt4Result<Mt4TextureType> {
     match view_dimension {
-        0 => Ok(resolve_base_texture_type(res_dimension, depth_or_array)),
+        0 => Ok(resolve_base_texture_type(res_dimension, depth_or_array, sample_count)),
         2 => Ok(Mt4TextureType::D1),
         3 => Ok(Mt4TextureType::D1Array),
         4 => Ok(Mt4TextureType::D2),
@@ -511,14 +563,16 @@ fn rtv_dimension_to_mt4(
     view_dimension: u32,
     res_dimension: u32,
     depth_or_array: u16,
+    sample_count: u32,
 ) -> Mt4Result<Mt4TextureType> {
     match view_dimension {
-        0 => Ok(resolve_base_texture_type(res_dimension, depth_or_array)),
+        0 => Ok(resolve_base_texture_type(res_dimension, depth_or_array, sample_count)),
         2 => Ok(Mt4TextureType::D1),
         3 => Ok(Mt4TextureType::D1Array),
         4 => Ok(Mt4TextureType::D2),
         5 => Ok(Mt4TextureType::D2Array),
-        6 | 7 => Ok(Mt4TextureType::D2Multisample),
+        6 => Ok(Mt4TextureType::D2Multisample),
+        7 => Ok(Mt4TextureType::D2MultisampleArray),
         8 => Ok(Mt4TextureType::D3),
         other => Err(Mt4Error::InvalidArg(format!(
             "invalid RTV view_dimension {other}"
@@ -530,14 +584,16 @@ fn dsv_dimension_to_mt4(
     view_dimension: u32,
     res_dimension: u32,
     depth_or_array: u16,
+    sample_count: u32,
 ) -> Mt4Result<Mt4TextureType> {
     match view_dimension {
-        0 => Ok(resolve_base_texture_type(res_dimension, depth_or_array)),
+        0 => Ok(resolve_base_texture_type(res_dimension, depth_or_array, sample_count)),
         1 => Ok(Mt4TextureType::D1),
         2 => Ok(Mt4TextureType::D1Array),
         3 => Ok(Mt4TextureType::D2),
         4 => Ok(Mt4TextureType::D2Array),
-        5 | 6 => Ok(Mt4TextureType::D2Multisample),
+        5 => Ok(Mt4TextureType::D2Multisample),
+        6 => Ok(Mt4TextureType::D2MultisampleArray),
         other => Err(Mt4Error::InvalidArg(format!(
             "invalid DSV view_dimension {other}"
         ))),
@@ -591,6 +647,7 @@ pub fn build_descriptor_entry(
                 width: 0,
                 height: 0,
                 metadata,
+                snapshot_id: 0,
             })
         }
         VIEW_KIND_CBV => {
@@ -620,14 +677,25 @@ pub fn build_descriptor_entry(
                 width: args.cbv_size_bytes,
                 height: 1,
                 metadata: args.cbv_size_bytes as u64,
+                snapshot_id: 0,
             })
         }
         VIEW_KIND_SRV | VIEW_KIND_UAV => {
-            let res = resource.ok_or_else(|| {
-                Mt4Error::InvalidArg("SRV/UAV requires a valid resource handle".into())
-            })?;
+            let Some(res) = resource else {
+                // D3D12 null descriptor (pResource == NULL): write zeroed valid slot.
+                let kind = match (args.kind, args.view_dimension) {
+                    (VIEW_KIND_SRV, 1) => DescriptorKind::SrvBuffer,
+                    (VIEW_KIND_SRV, _) => DescriptorKind::SrvTexture,
+                    (_, 1) => DescriptorKind::UavBuffer,
+                    _ => DescriptorKind::UavTexture,
+                };
+                return Ok(DescriptorEntry {
+                    kind,
+                    ..Default::default()
+                });
+            };
             match &res.backing {
-                ResourceBacking::Buffer { gpu_va, len, .. } => {
+                ResourceBacking::Buffer { buffer, gpu_va, len, .. } => {
                     if args.view_dimension > 1 {
                         return Err(Mt4Error::InvalidArg(format!(
                             "buffer SRV/UAV has incompatible texture view_dimension {}",
@@ -662,7 +730,59 @@ pub fn build_descriptor_entry(
                     } else {
                         rem_bytes
                     };
-                    let metadata = req_bytes.min(u32::MAX as u64);
+
+                    // Typed buffer SRV/UAV (Buffer<T> / RWBuffer<T>): create a Metal TextureBuffer
+                    // so `libmetalirconverter` shaders access it via `texture_view_id`.
+                    let is_typed = args.format != 0 && !is_raw && args.buffer_stride == 0;
+                    let (tex_buf, resource_id, metadata) = if is_typed {
+                        if let Some(mt4_fmt) = dxgi_to_mt4_color_format(args.format)
+                            .filter(|&f| f != Mt4PixelFormat::INVALID)
+                        {
+                            let elem_count = if args.buffer_num_elems > 0 {
+                                args.buffer_num_elems
+                            } else {
+                                (rem_bytes / (elem_stride.max(1) as u64))
+                                    .min(u32::MAX as u64) as u32
+                            };
+                            let aligned_off = byte_offset & !15u64;
+                            let pad_bytes = byte_offset - aligned_off;
+                            let pad_elems = (pad_bytes / (elem_stride.max(1) as u64)) as u32;
+                            let tex_width = elem_count.saturating_add(pad_elems).max(1);
+                            let mut usage = Mt4TextureUsage::SHADER_READ;
+                            if args.kind == VIEW_KIND_UAV {
+                                usage = usage | Mt4TextureUsage::SHADER_WRITE;
+                                if matches!(mt4_fmt.0, 53 | 54) {
+                                    usage = usage | Mt4TextureUsage::SHADER_ATOMIC;
+                                }
+                            }
+                            let bpr = tex_width
+                                .saturating_mul(elem_stride.max(1))
+                                .max(16);
+                            if let Ok(tb) = buffer.new_texture_buffer(
+                                mt4_fmt,
+                                tex_width,
+                                aligned_off,
+                                bpr,
+                                usage,
+                            ) {
+                                let rid = tb.gpu_resource_id();
+                                // Apple Metal Shader Converter IRDescriptorTableSetBufferView:
+                                // bits [31:0] = byte size, bits [47:32] = typed buffer padding elems,
+                                // bit [63] = 1 (typed buffer flag).
+                                let meta = (1u64 << 63)
+                                    | (((pad_elems as u64) & 0xFFFF) << 32)
+                                    | req_bytes.min(u32::MAX as u64);
+                                (Some(tb), rid, meta)
+                            } else {
+                                (None, 0, req_bytes.min(u32::MAX as u64))
+                            }
+                        } else {
+                            (None, 0, req_bytes.min(u32::MAX as u64))
+                        }
+                    } else {
+                        (None, 0, req_bytes.min(u32::MAX as u64))
+                    };
+
                     let kind = if args.kind == VIEW_KIND_SRV {
                         DescriptorKind::SrvBuffer
                     } else {
@@ -671,10 +791,10 @@ pub fn build_descriptor_entry(
                     Ok(DescriptorEntry {
                         kind,
                         resource: Some(res.clone()),
-                        texture: None,
+                        texture: tex_buf,
                         sampler: None,
                         gpu_va: va,
-                        resource_id: 0,
+                        resource_id,
                         format: args.format,
                         mip_level: 0,
                         array_slice: 0,
@@ -682,6 +802,7 @@ pub fn build_descriptor_entry(
                         width: args.buffer_num_elems,
                         height: elem_stride,
                         metadata,
+                        snapshot_id: 0,
                     })
                 }
                 ResourceBacking::Texture {
@@ -692,6 +813,7 @@ pub fn build_descriptor_entry(
                     mt4_format,
                     mip_levels,
                     depth_or_array,
+                    sample_count,
                     dimension,
                 } => {
                     if args.view_dimension == 1 {
@@ -700,16 +822,45 @@ pub fn build_descriptor_entry(
                         ));
                     }
                     let target_tex_type = if args.kind == VIEW_KIND_SRV {
-                        srv_dimension_to_mt4(args.view_dimension, *dimension, *depth_or_array)?
+                        srv_dimension_to_mt4(
+                            args.view_dimension,
+                            *dimension,
+                            *depth_or_array,
+                            *sample_count,
+                        )?
                     } else {
-                        uav_dimension_to_mt4(args.view_dimension, *dimension, *depth_or_array)?
+                        uav_dimension_to_mt4(
+                            args.view_dimension,
+                            *dimension,
+                            *depth_or_array,
+                            *sample_count,
+                        )?
                     };
-                    let base_tex_type = resolve_base_texture_type(*dimension, *depth_or_array);
+                    let base_tex_type =
+                        resolve_base_texture_type(*dimension, *depth_or_array, *sample_count);
 
                     let target_fmt = if args.format != 0 && args.format != *dxgi_format {
-                        dxgi_to_mt4_color_format(args.format)
-                            .or_else(|| dxgi_to_mt4_pixel_format(args.format))
-                            .unwrap_or(*mt4_format)
+                        if *mt4_format == Mt4PixelFormat::DEPTH16_UNORM
+                            && matches!(args.format, 55 | 56)
+                        {
+                            Mt4PixelFormat::DEPTH16_UNORM
+                        } else if *mt4_format == Mt4PixelFormat::DEPTH32_FLOAT
+                            && matches!(args.format, 40 | 41)
+                        {
+                            Mt4PixelFormat::DEPTH32_FLOAT
+                        } else if *mt4_format == Mt4PixelFormat::DEPTH32_FLOAT_STENCIL8 {
+                            match args.format {
+                                20 | 21 | 45 | 46 => Mt4PixelFormat::DEPTH32_FLOAT_STENCIL8,
+                                22 | 47 => Mt4PixelFormat::X32_STENCIL8,
+                                _ => dxgi_to_mt4_color_format(args.format)
+                                    .or_else(|| dxgi_to_mt4_pixel_format(args.format))
+                                    .unwrap_or(*mt4_format),
+                            }
+                        } else {
+                            dxgi_to_mt4_color_format(args.format)
+                                .or_else(|| dxgi_to_mt4_pixel_format(args.format))
+                                .unwrap_or(*mt4_format)
+                        }
                     } else {
                         *mt4_format
                     };
@@ -786,6 +937,7 @@ pub fn build_descriptor_entry(
                         width: (*width >> mip_start).max(1),
                         height: (*height >> mip_start).max(1),
                         metadata,
+                        snapshot_id: 0,
                     })
                 }
             }
@@ -803,14 +955,26 @@ pub fn build_descriptor_entry(
                     mt4_format,
                     mip_levels,
                     depth_or_array,
+                    sample_count,
                     dimension,
                 } => {
                     let target_tex_type = if args.kind == VIEW_KIND_RTV {
-                        rtv_dimension_to_mt4(args.view_dimension, *dimension, *depth_or_array)?
+                        rtv_dimension_to_mt4(
+                            args.view_dimension,
+                            *dimension,
+                            *depth_or_array,
+                            *sample_count,
+                        )?
                     } else {
-                        dsv_dimension_to_mt4(args.view_dimension, *dimension, *depth_or_array)?
+                        dsv_dimension_to_mt4(
+                            args.view_dimension,
+                            *dimension,
+                            *depth_or_array,
+                            *sample_count,
+                        )?
                     };
-                    let base_tex_type = resolve_base_texture_type(*dimension, *depth_or_array);
+                    let base_tex_type =
+                        resolve_base_texture_type(*dimension, *depth_or_array, *sample_count);
 
                     let mip = args.tex_most_detailed_mip;
                     if mip >= (*mip_levels as u32).max(1) {
@@ -818,15 +982,24 @@ pub fn build_descriptor_entry(
                             "RTV/DSV mip_slice {mip} >= mip_levels {mip_levels}"
                         )));
                     }
+                    let is_3d = target_tex_type == Mt4TextureType::D3;
+                    let max_slices = if is_3d {
+                        ((*depth_or_array as u32) >> mip).max(1)
+                    } else {
+                        (*depth_or_array as u32).max(1)
+                    };
                     let slice = args.tex_first_array_slice;
-                    if slice >= (*depth_or_array as u32).max(1) {
+                    if slice >= max_slices {
                         return Err(Mt4Error::InvalidArg(format!(
-                            "RTV/DSV array_slice {slice} >= array_size {depth_or_array}"
+                            "RTV/DSV array_slice {slice} >= max_slices {max_slices}"
                         )));
                     }
                     let is_array_view = matches!(
                         target_tex_type,
-                        Mt4TextureType::D1Array | Mt4TextureType::D2Array
+                        Mt4TextureType::D1Array
+                            | Mt4TextureType::D2Array
+                            | Mt4TextureType::D2MultisampleArray
+                            | Mt4TextureType::D3
                     );
                     let array_size = if is_array_view {
                         if args.tex_array_size == u32::MAX {
@@ -837,7 +1010,10 @@ pub fn build_descriptor_entry(
                     } else {
                         1
                     };
-                    let slice_count = if is_array_view {
+                    let view_slice_start = if is_3d { 0 } else { slice };
+                    let view_slice_count = if is_3d {
+                        1
+                    } else if is_array_view {
                         if args.tex_array_size == u32::MAX {
                             (*depth_or_array as u32).saturating_sub(slice).max(1)
                         } else {
@@ -849,26 +1025,28 @@ pub fn build_descriptor_entry(
 
                     let target_fmt = if args.format != 0 && args.format != *dxgi_format {
                         if args.kind == VIEW_KIND_DSV {
-                            dxgi_to_mt4_pixel_format(args.format).unwrap_or(*mt4_format)
+                            dxgi_to_mt4_depth_format(args.format).unwrap_or(*mt4_format)
                         } else {
                             dxgi_to_mt4_color_format(args.format).unwrap_or(*mt4_format)
                         }
                     } else {
                         *mt4_format
                     };
-                    let view_tex = if target_fmt != *mt4_format
+                    let need_view = target_fmt != *mt4_format
                         || target_tex_type != base_tex_type
                         || mip != 0
-                        || slice != 0
-                        || slice_count != *depth_or_array as u32
-                    {
+                        || (is_3d && *mip_levels > 1)
+                        || (!is_3d
+                            && (view_slice_start != 0
+                                || view_slice_count != *depth_or_array as u32));
+                    let view_tex = if need_view {
                         texture.new_view(
                             target_fmt,
                             target_tex_type,
                             mip,
                             1,
-                            slice,
-                            slice_count,
+                            view_slice_start,
+                            view_slice_count,
                         )?
                     } else {
                         texture.clone()
@@ -892,6 +1070,7 @@ pub fn build_descriptor_entry(
                         width: (*width >> mip).max(1),
                         height: (*height >> mip).max(1),
                         metadata: 0,
+                        snapshot_id: 0,
                     })
                 }
                 ResourceBacking::Buffer { .. } => Err(Mt4Error::InvalidArg(
@@ -910,9 +1089,10 @@ mod tests {
 
     use super::*;
     use crate::resource::{
-        D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DIMENSION_BUFFER,
-        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     };
 
     fn empty_view_args(kind: u32) -> UnixCreateViewArgs {
@@ -952,7 +1132,11 @@ mod tests {
     fn make_buffer_res(dev: &Mt4Device, size: u64, uav: bool) -> Arc<ResourceState> {
         let args = UnixCreateCommittedResourceArgs {
             device: 0,
-            heap_type: D3D12_HEAP_TYPE_UPLOAD,
+            heap_type: if uav {
+                D3D12_HEAP_TYPE_CUSTOM
+            } else {
+                D3D12_HEAP_TYPE_UPLOAD
+            },
             heap_flags: 0,
             dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             resource_flags: if uav {

@@ -6,8 +6,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mt4_core::{
     parse_serialized_root_signature, serialize_v1_rts0, Mt4Engine,
     D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
-    D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     E_INVALIDARG, STATUS_SUCCESS, VIEW_KIND_CBV, VIEW_KIND_RTV, VIEW_KIND_SRV,
 };
@@ -499,7 +499,8 @@ fragment float4 fs_copy_tint(VsOut in [[stage_in]], texture2d<float> src_tex [[t
         stencil_enable: 0,
         stencil_read_mask: 0xff,
         stencil_write_mask: 0xff,
-        _pad_st: [0; 2],
+        has_stream_output: 0,
+        _pad_st: [0; 1],
         blend_enable: [0; 8],
         src_blend: [2; 8],
         dst_blend: [1; 8],
@@ -1628,7 +1629,8 @@ fragment float4 fs_tint(constant Tint &t [[buffer(0)]], texture2d<float> tex [[t
                 stencil_enable: 0,
                 stencil_read_mask: 0xff,
                 stencil_write_mask: 0xff,
-                _pad_st: [0; 2],
+                has_stream_output: 0,
+                _pad_st: [0; 1],
                 blend_enable: [0; 8],
                 src_blend: [2; 8],
                 dst_blend: [1; 8],
@@ -2142,7 +2144,7 @@ fragment float4 fs_tint(constant Tint &t [[buffer(0)]], texture2d<float> tex [[t
     let (rb2, _, rb2_cpu) = engine2
         .create_committed_resource(&UnixCreateCommittedResourceArgs {
             device: dev2.raw(),
-            heap_type: D3D12_HEAP_TYPE_READBACK,
+            heap_type: D3D12_HEAP_TYPE_CUSTOM,
             heap_flags: 0,
             dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             resource_flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -2252,10 +2254,8 @@ fn phase2_dxil_via_engine_uses_ir_top_level_arg_buffer_at_buffer2() {
         } else {
             None
         }
-    } else if let Some(home) = std::env::var_os("HOME") {
-        let zip_path = std::path::PathBuf::from(home).join(
-            "Library/Application Support/Yaagl ZZZ OS/d3dmetal-native-cache/D3DMetal.framework-4.0b2.zip",
-        );
+    } else if let Some(zip_env) = std::env::var_os("MT4_D3DMETAL_ZIP") {
+        let zip_path = std::path::PathBuf::from(zip_env);
         if zip_path.exists() {
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -2338,7 +2338,7 @@ fn phase2_dxil_via_engine_uses_ir_top_level_arg_buffer_at_buffer2() {
     let (rb, rb_va, rb_cpu) = engine
         .create_committed_resource(&UnixCreateCommittedResourceArgs {
             device: dev.raw(),
-            heap_type: D3D12_HEAP_TYPE_READBACK,
+            heap_type: D3D12_HEAP_TYPE_CUSTOM,
             heap_flags: 0,
             dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             resource_flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,

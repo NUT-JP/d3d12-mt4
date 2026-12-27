@@ -24,7 +24,7 @@ use mt4_wire::{
 use crate::dxgi_format::{
     d3d12_blend_op_to_mt4, d3d12_blend_to_mt4, d3d12_cmp_to_mt4, d3d12_cull_to_mt4,
     d3d12_fill_to_mt4, d3d12_topology_type_to_mt4, dxgi_to_mt4_color_format,
-    dxgi_to_mt4_vertex_format,
+    dxgi_to_mt4_vertex_format, mt4_format_is_integer, mt4_integer_to_same_width_float,
 };
 use crate::root_signature::RootSignatureState;
 use crate::status::{Mt4Error, Mt4Result};
@@ -440,6 +440,12 @@ impl PsoCache {
         input_elements: &[InputElementWire],
         args: &UnixCreateGraphicsPipelineStateArgs,
     ) -> Mt4Result<Arc<PipelineState>> {
+        // D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT = 0x40
+        if args.has_stream_output != 0 && (root_sig.layout.flags & 0x40) == 0 {
+            return Err(Mt4Error::InvalidArg(
+                "StreamOutput requires D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT".into(),
+            ));
+        }
         let vi_descs: Vec<VertexInputDesc> = input_elements
             .iter()
             .map(|el| VertexInputDesc {
@@ -514,12 +520,24 @@ impl PsoCache {
                 None => None,
             };
 
-            let rt_count = args.num_render_targets.min(8) as usize;
+            if args.num_render_targets > 8 {
+                return Err(Mt4Error::InvalidArg(format!(
+                    "NumRenderTargets {} exceeds 8",
+                    args.num_render_targets
+                )));
+            }
+            let rt_count = args.num_render_targets as usize;
             let mut color_attachments = Vec::with_capacity(rt_count);
             for i in 0..rt_count {
                 let fmt = dxgi_to_mt4_color_format(args.rtv_formats[i]).ok_or_else(|| {
                     Mt4Error::InvalidArg(format!("unsupported RTV format {}", args.rtv_formats[i]))
                 })?;
+                if args.blend_enable[i] != 0 && mt4_format_is_integer(fmt) {
+                    return Err(Mt4Error::InvalidArg(format!(
+                        "blending enabled on non-blendable integer format {:?}",
+                        fmt
+                    )));
+                }
                 let mask = if args.render_target_write_mask[i] == 0 && args.blend_enable[i] == 0 {
                     0
                 } else {
@@ -683,9 +701,34 @@ impl PsoCache {
             let shard_guard = self.active.read().unwrap();
             let archives = self.snapshot_archives();
             let archive_refs: Vec<&Mt4Archive> = archives.iter().collect();
-            let pso = shard_guard
+            let pso = match shard_guard
                 .compiler
-                .new_render_pipeline(&rp_desc, &archive_refs)?;
+                .new_render_pipeline(&rp_desc, &archive_refs)
+            {
+                Ok(p) => p,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let has_masked_int = rp_desc
+                        .color_attachments
+                        .iter()
+                        .any(|ca| ca.write_mask == 0 && mt4_format_is_integer(ca.pixel_format));
+                    if has_masked_int && msg.contains("not compatible with a MTLPixelFormat") {
+                        let mut compat_desc = rp_desc;
+                        for ca in &mut compat_desc.color_attachments {
+                            if ca.write_mask == 0 {
+                                if let Some(fl) = mt4_integer_to_same_width_float(ca.pixel_format) {
+                                    ca.pixel_format = fl;
+                                }
+                            }
+                        }
+                        shard_guard
+                            .compiler
+                            .new_render_pipeline(&compat_desc, &archive_refs)?
+                    } else {
+                        return Err(err.into());
+                    }
+                }
+            };
             if self.cache_dir.is_some() {
                 let count = shard_guard.pending.fetch_add(1, Ordering::AcqRel) + 1;
                 if count >= SHARD_MAX_PSOS {
@@ -1138,7 +1181,8 @@ kernel void sf_kernel(device uint *buf [[buffer(0)]], uint id [[thread_position_
             stencil_enable: 0,
             stencil_read_mask: 0xff,
             stencil_write_mask: 0xff,
-            _pad_st: [0; 2],
+            has_stream_output: 0,
+            _pad_st: [0; 1],
             blend_enable: [0; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -1317,15 +1361,12 @@ fragment float4 ps_ovf() { return float4(1.0); }
             }
             temp_extract_dir = None;
             pb
-        } else {
-            let Some(home) = std::env::var_os("HOME") else {
-                return;
-            };
-            let zip_path = PathBuf::from(home).join(
-                "Library/Application Support/Yaagl ZZZ OS/d3dmetal-native-cache/D3DMetal.framework-4.0b2.zip",
-            );
+        } else if let Some(zip_env) = std::env::var_os("MT4_D3DMETAL_ZIP") {
+            let zip_path = PathBuf::from(zip_env);
             if !zip_path.exists() {
-                eprintln!("skipping DXBC graphics PSO test: D3DMetal.framework-4.0b2.zip not found");
+                eprintln!(
+                    "skipping DXBC graphics PSO test: MT4_D3DMETAL_ZIP not found (set MT4_IRCONVERTER_PATH)"
+                );
                 return;
             }
             let nonce = SystemTime::now()
@@ -1350,6 +1391,9 @@ fragment float4 ps_ovf() { return float4(1.0); }
             }
             temp_extract_dir = Some(dir.clone());
             dir.join("D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib")
+        } else {
+            eprintln!("skipping DXBC graphics PSO test: set MT4_IRCONVERTER_PATH or MT4_D3DMETAL_ZIP");
+            return;
         };
 
         let op = |code: u32, len: u32| -> u32 { (len << 24) | code };

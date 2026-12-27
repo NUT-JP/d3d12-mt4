@@ -13,6 +13,7 @@ use crate::resource::{
 use crate::status::{Mt4Error, Mt4Result};
 
 pub const D3D12_HEAP_FLAG_DENY_BUFFERS: u32 = 0x4;
+pub const D3D12_HEAP_FLAG_ALLOW_DISPLAY: u32 = 0x8;
 pub const D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES: u32 = 0x40;
 pub const D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES: u32 = 0x80;
 
@@ -38,11 +39,53 @@ impl HeapState {
         if args.size_in_bytes == 0 {
             return Err(Mt4Error::InvalidArg("CreateHeap size_in_bytes must be > 0".into()));
         }
+        if args.alignment != 0 && args.alignment != 65536 && args.alignment != 4_194_304 {
+            return Err(Mt4Error::InvalidArg(format!(
+                "CreateHeap invalid alignment {}",
+                args.alignment
+            )));
+        }
+        if (args.heap_flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY) != 0 {
+            return Err(Mt4Error::InvalidArg(
+                "CreateHeap does not support D3D12_HEAP_FLAG_ALLOW_DISPLAY".into(),
+            ));
+        }
+        let all_deny = D3D12_HEAP_FLAG_DENY_BUFFERS
+            | D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES
+            | D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES;
+        if (args.heap_flags & all_deny) == all_deny {
+            return Err(Mt4Error::InvalidArg(
+                "CreateHeap cannot deny all resource classes".into(),
+            ));
+        }
 
         let storage_mode = match args.heap_type {
-            D3D12_HEAP_TYPE_DEFAULT => Mt4StorageMode::Private,
-            D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK => Mt4StorageMode::Shared,
+            D3D12_HEAP_TYPE_DEFAULT => {
+                if args.cpu_page_property != D3D12_CPU_PAGE_PROPERTY_UNKNOWN || args.memory_pool != 0 {
+                    return Err(Mt4Error::InvalidArg(
+                        "non-CUSTOM heap requires UNKNOWN CPUPageProperty and MemoryPool".into(),
+                    ));
+                }
+                Mt4StorageMode::Private
+            }
+            D3D12_HEAP_TYPE_UPLOAD | D3D12_HEAP_TYPE_READBACK => {
+                if args.cpu_page_property != D3D12_CPU_PAGE_PROPERTY_UNKNOWN || args.memory_pool != 0 {
+                    return Err(Mt4Error::InvalidArg(
+                        "non-CUSTOM heap requires UNKNOWN CPUPageProperty and MemoryPool".into(),
+                    ));
+                }
+                Mt4StorageMode::Shared
+            }
             D3D12_HEAP_TYPE_CUSTOM => {
+                // Apple Silicon is a UMA architecture: only D3D12_MEMORY_POOL_L0 (1) is supported.
+                if args.cpu_page_property == D3D12_CPU_PAGE_PROPERTY_UNKNOWN
+                    || args.cpu_page_property > D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+                    || args.memory_pool != 1
+                {
+                    return Err(Mt4Error::InvalidArg(
+                        "CUSTOM heap requires valid CPUPageProperty (1..=3) and MemoryPool L0 (1) on UMA".into(),
+                    ));
+                }
                 if args.cpu_page_property == D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE {
                     Mt4StorageMode::Private
                 } else {

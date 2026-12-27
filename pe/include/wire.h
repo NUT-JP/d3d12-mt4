@@ -67,6 +67,8 @@ typedef enum Mt4CmdOp {
     MT4_CMD_BEGIN_QUERY = 54u,
     MT4_CMD_END_QUERY = 55u,
     MT4_CMD_RESOLVE_QUERY_DATA = 56u,
+    MT4_CMD_CLEAR_UNORDERED_ACCESS_VIEW = 57u,
+    MT4_CMD_RESOLVE_SUBRESOURCE = 58u,
 } Mt4CmdOp;
 
 typedef enum Mt4UnixOp {
@@ -369,6 +371,23 @@ uint64_t dst_resource;
 uint64_t aligned_dst_offset;
 } Mt4CmdResolveQueryData;
 
+typedef struct Mt4CmdClearUnorderedAccessView {
+uint64_t resource;
+uint64_t cpu_handle;
+uint32_t values[4];
+uint32_t is_float;
+uint32_t num_rects;
+} Mt4CmdClearUnorderedAccessView;
+
+typedef struct Mt4CmdResolveSubresource {
+uint64_t dst;
+uint64_t src;
+uint32_t dst_subresource;
+uint32_t src_subresource;
+uint32_t format;
+uint32_t _pad;
+} Mt4CmdResolveSubresource;
+
 typedef struct Mt4UnixInitArgs {
 uint32_t abi_version;
 uint32_t out_metal4_supported;
@@ -612,7 +631,8 @@ uint32_t depth_func;
 uint32_t stencil_enable;
 uint8_t stencil_read_mask;
 uint8_t stencil_write_mask;
-uint8_t _pad_st[2];
+uint8_t has_stream_output;
+uint8_t _pad_st[1];
 uint32_t blend_enable[8];
 uint32_t src_blend[8];
 uint32_t dst_blend[8];
@@ -921,6 +941,19 @@ _Static_assert(offsetof(Mt4TextureBarrierWire, _pad) == 60, "offset mismatch: Mt
 _Static_assert(sizeof(Mt4CmdEnhancedBarrier) == 8, "size mismatch: Mt4CmdEnhancedBarrier");
 _Static_assert(offsetof(Mt4CmdEnhancedBarrier, num_groups) == 0, "offset mismatch: Mt4CmdEnhancedBarrier.num_groups");
 _Static_assert(offsetof(Mt4CmdEnhancedBarrier, _pad) == 4, "offset mismatch: Mt4CmdEnhancedBarrier._pad");
+_Static_assert(sizeof(Mt4CmdClearUnorderedAccessView) == 40, "size mismatch: Mt4CmdClearUnorderedAccessView");
+_Static_assert(offsetof(Mt4CmdClearUnorderedAccessView, resource) == 0, "offset mismatch: Mt4CmdClearUnorderedAccessView.resource");
+_Static_assert(offsetof(Mt4CmdClearUnorderedAccessView, cpu_handle) == 8, "offset mismatch: Mt4CmdClearUnorderedAccessView.cpu_handle");
+_Static_assert(offsetof(Mt4CmdClearUnorderedAccessView, values) == 16, "offset mismatch: Mt4CmdClearUnorderedAccessView.values");
+_Static_assert(offsetof(Mt4CmdClearUnorderedAccessView, is_float) == 32, "offset mismatch: Mt4CmdClearUnorderedAccessView.is_float");
+_Static_assert(offsetof(Mt4CmdClearUnorderedAccessView, num_rects) == 36, "offset mismatch: Mt4CmdClearUnorderedAccessView.num_rects");
+_Static_assert(sizeof(Mt4CmdResolveSubresource) == 32, "size mismatch: Mt4CmdResolveSubresource");
+_Static_assert(offsetof(Mt4CmdResolveSubresource, dst) == 0, "offset mismatch: Mt4CmdResolveSubresource.dst");
+_Static_assert(offsetof(Mt4CmdResolveSubresource, src) == 8, "offset mismatch: Mt4CmdResolveSubresource.src");
+_Static_assert(offsetof(Mt4CmdResolveSubresource, dst_subresource) == 16, "offset mismatch: Mt4CmdResolveSubresource.dst_subresource");
+_Static_assert(offsetof(Mt4CmdResolveSubresource, src_subresource) == 20, "offset mismatch: Mt4CmdResolveSubresource.src_subresource");
+_Static_assert(offsetof(Mt4CmdResolveSubresource, format) == 24, "offset mismatch: Mt4CmdResolveSubresource.format");
+_Static_assert(offsetof(Mt4CmdResolveSubresource, _pad) == 28, "offset mismatch: Mt4CmdResolveSubresource._pad");
 _Static_assert(sizeof(Mt4UnixInitArgs) == 152, "size mismatch: Mt4UnixInitArgs");
 _Static_assert(offsetof(Mt4UnixInitArgs, abi_version) == 0, "offset mismatch: Mt4UnixInitArgs.abi_version");
 _Static_assert(offsetof(Mt4UnixInitArgs, out_metal4_supported) == 4, "offset mismatch: Mt4UnixInitArgs.out_metal4_supported");
@@ -1118,7 +1151,8 @@ _Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, depth_func) == 1
 _Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, stencil_enable) == 144, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.stencil_enable");
 _Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, stencil_read_mask) == 148, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.stencil_read_mask");
 _Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, stencil_write_mask) == 149, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.stencil_write_mask");
-_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, _pad_st) == 150, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs._pad_st");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, has_stream_output) == 150, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.has_stream_output");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, _pad_st) == 151, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs._pad_st");
 _Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, blend_enable) == 152, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.blend_enable");
 _Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, src_blend) == 184, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.src_blend");
 _Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, dst_blend) == 216, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.dst_blend");

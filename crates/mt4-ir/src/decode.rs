@@ -4,13 +4,14 @@ use core::fmt;
 use core::mem::size_of;
 
 use mt4_wire::{
-    BufferBarrierWire, CmdClearDepthStencilView, CmdClearRenderTargetView, CmdCopyBufferRegion,
-    CmdCopyTextureRegion, CmdDispatch, CmdDrawIndexedInstanced, CmdDrawInstanced,
-    CmdEnhancedBarrier, CmdExecuteIndirect, CmdHeader, CmdIaSetIndexBuffer,
-    CmdIaSetPrimitiveTopology, CmdIaSetVertexBuffers, CmdOmSetBlendFactor, CmdOmSetRenderTargets,
-    CmdOmSetStencilRef, CmdOp, CmdQueryOp, CmdResolveQueryData, CmdResourceBarrier,
-    CmdRsSetScissorRects, CmdRsSetViewports, CmdSetDescriptorHeaps, CmdSetHandle,
-    CmdSetRoot32BitConstants, CmdSetRootCbvSrvUav, CmdSetRootDescriptorTable,
+    BufferBarrierWire, CmdClearDepthStencilView, CmdClearRenderTargetView,
+    CmdClearUnorderedAccessView, CmdCopyBufferRegion, CmdCopyTextureRegion, CmdDispatch,
+    CmdDrawIndexedInstanced, CmdDrawInstanced, CmdEnhancedBarrier, CmdExecuteIndirect, CmdHeader,
+    CmdIaSetIndexBuffer, CmdIaSetPrimitiveTopology, CmdIaSetVertexBuffers, CmdOmSetBlendFactor,
+    CmdOmSetRenderTargets, CmdOmSetStencilRef, CmdOp, CmdQueryOp, CmdResolveQueryData,
+    CmdResolveSubresource, CmdResourceBarrier, CmdRsSetScissorRects, CmdRsSetViewports,
+    CmdSetDescriptorHeaps,
+    CmdSetHandle, CmdSetRoot32BitConstants, CmdSetRootCbvSrvUav, CmdSetRootDescriptorTable,
     EnhancedBarrierGroupWire, GlobalBarrierWire, LegacyBarrierWire, ScissorWire,
     TextureBarrierWire, VertexBufferViewWire, ViewportWire, ENHANCED_BARRIER_BUFFER,
     ENHANCED_BARRIER_GLOBAL, ENHANCED_BARRIER_TEXTURE,
@@ -137,6 +138,14 @@ pub enum DecodedCmd {
     BeginQuery(CmdQueryOp),
     EndQuery(CmdQueryOp),
     ResolveQueryData(CmdResolveQueryData),
+    ClearUnorderedAccessView {
+        resource: u64,
+        cpu_handle: u64,
+        values: [u32; 4],
+        is_float: bool,
+        rects: Vec<ScissorWire>,
+    },
+    ResolveSubresource(CmdResolveSubresource),
 }
 
 struct Cursor<'a> {
@@ -818,6 +827,61 @@ fn decode_single(op: CmdOp, cur: &mut Cursor<'_>) -> Result<DecodedCmd, DecodeEr
                 _pad: cur.read_u32()?,
                 dst_resource: cur.read_u64()?,
                 aligned_dst_offset: cur.read_u64()?,
+            }))
+        }
+        CmdOp::ClearUnorderedAccessView => {
+            let _ = size_of::<CmdClearUnorderedAccessView>();
+            let resource = cur.read_u64()?;
+            let cpu_handle = cur.read_u64()?;
+            let values = [
+                cur.read_u32()?,
+                cur.read_u32()?,
+                cur.read_u32()?,
+                cur.read_u32()?,
+            ];
+            let is_float = cur.read_u32()? != 0;
+            let num_rects = cur.read_u32()?;
+            let need = (num_rects as usize)
+                .checked_mul(size_of::<ScissorWire>())
+                .ok_or(DecodeError::InvalidCount {
+                    chunk,
+                    offset,
+                    detail: "ClearUnorderedAccessView rect count overflow",
+                })?;
+            if need > cur.remaining() {
+                return Err(DecodeError::TruncatedPayload {
+                    chunk,
+                    offset,
+                    expected: need,
+                    available: cur.remaining(),
+                });
+            }
+            let mut rects = Vec::with_capacity(num_rects as usize);
+            for _ in 0..num_rects {
+                rects.push(ScissorWire {
+                    left: cur.read_i32()?,
+                    top: cur.read_i32()?,
+                    right: cur.read_i32()?,
+                    bottom: cur.read_i32()?,
+                });
+            }
+            Ok(DecodedCmd::ClearUnorderedAccessView {
+                resource,
+                cpu_handle,
+                values,
+                is_float,
+                rects,
+            })
+        }
+        CmdOp::ResolveSubresource => {
+            let _ = size_of::<CmdResolveSubresource>();
+            Ok(DecodedCmd::ResolveSubresource(CmdResolveSubresource {
+                dst: cur.read_u64()?,
+                src: cur.read_u64()?,
+                dst_subresource: cur.read_u32()?,
+                src_subresource: cur.read_u32()?,
+                format: cur.read_u32()?,
+                _pad: cur.read_u32()?,
             }))
         }
     }

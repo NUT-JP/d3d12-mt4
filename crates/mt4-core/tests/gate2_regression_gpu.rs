@@ -9,7 +9,8 @@ use mt4_core::{
     serialize_v1_rts0, CommandAllocatorState, CommandListState, CommandQueueState, DeviceState,
     FenceState, Mt4Engine, ObjectTables, ResourceState, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
+    D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+    D3D12_HEAP_TYPE_UPLOAD,
     D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, DESCRIPTOR_STRIDE, E_INVALIDARG, STATUS_SUCCESS,
@@ -227,10 +228,8 @@ fn draw_without_pso() {
             start_instance: 0,
         },
     );
-    assert!(matches!(
-        engine.close_command_list(list_draw, &[&pod_draw]),
-        Err(mt4_core::Mt4Error::InvalidArg(_))
-    ));
+    // D3D12 allows DrawInstanced without a bound PSO as a silent no-op (verified by vkd3d-proton test_draw_instanced).
+    engine.close_command_list(list_draw, &[&pod_draw]).unwrap();
 
     // 2. Compute Dispatch without bound PSO -> InvalidArg
     let list_disp = engine
@@ -251,6 +250,9 @@ fn draw_without_pso() {
         engine.close_command_list(list_disp, &[&pod_disp]),
         Err(mt4_core::Mt4Error::InvalidArg(_))
     ));
+    engine
+        .destroy_object(list_disp.raw(), Mt4ObjectKind::CommandList as u32)
+        .unwrap();
 
     // 3. ExecuteIndirect without bound PSO -> InvalidArg
     let list_ind = engine
@@ -297,6 +299,9 @@ fn draw_without_pso() {
         engine.close_command_list(list_ind, &[&pod_ind]),
         Err(mt4_core::Mt4Error::InvalidArg(_))
     ));
+    engine
+        .destroy_object(list_ind.raw(), Mt4ObjectKind::CommandList as u32)
+        .unwrap();
 
     // 4. Graphics Draw with a Compute PSO bound -> InvalidArg
     let rs_blob = serialize_v1_rts0(&RootSignatureLayout::default());
@@ -407,7 +412,7 @@ kernel void bump_once(device atomic_uint *buf [[buffer(0)]], uint gid [[thread_p
     let (_uav_buf, uav_va, uav_cpu) = engine
         .create_committed_resource(&make_buffer_args(
             dev.raw(),
-            D3D12_HEAP_TYPE_READBACK,
+            D3D12_HEAP_TYPE_CUSTOM,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             64,
         ))
@@ -473,8 +478,8 @@ fn execute_command_lists_ab_ba_no_deadlock() {
 
     let alloc1 = Arc::new(CommandAllocatorState::new(dev.clone(), 0).unwrap());
     let alloc2 = Arc::new(CommandAllocatorState::new(dev.clone(), 0).unwrap());
-    let list_a = Arc::new(CommandListState::new(dev.clone(), 0, alloc1));
-    let list_b = Arc::new(CommandListState::new(dev.clone(), 0, alloc2));
+    let list_a = Arc::new(CommandListState::new(dev.clone(), 0, alloc1).unwrap());
+    let list_b = Arc::new(CommandListState::new(dev.clone(), 0, alloc2).unwrap());
 
     list_a.close(&[&[]]).unwrap();
     list_b.close(&[&[]]).unwrap();
@@ -505,8 +510,8 @@ fn execute_command_lists_ab_ba_no_deadlock() {
         });
     });
 
-    let f1 = FenceState::new(&dev.hal, 0, 0).unwrap();
-    let f2 = FenceState::new(&dev.hal, 0, 0).unwrap();
+    let f1 = Arc::new(FenceState::new(&dev.hal, 0, 0).unwrap());
+    let f2 = Arc::new(FenceState::new(&dev.hal, 0, 0).unwrap());
     q1.signal(&f1, 1);
     q2.signal(&f2, 1);
     assert!(f1.wait(1, 5_000));
@@ -605,6 +610,9 @@ fn scissor_overflow() {
             ),
             "expected InvalidArg for scissor {bad_rect:?}"
         );
+        engine
+            .destroy_object(list.raw(), Mt4ObjectKind::CommandList as u32)
+            .unwrap();
     }
 }
 
@@ -697,6 +705,9 @@ fn indirect_arg_off_overflow() {
             ),
             "expected InvalidArg for arg_off={arg_off} count_off={count_off}"
         );
+        engine
+            .destroy_object(list.raw(), Mt4ObjectKind::CommandList as u32)
+            .unwrap();
     }
 }
 
@@ -861,6 +872,9 @@ fn root_const_dest_offset_oob() {
             ),
             "expected E_INVALIDARG for dest_offset={dest_offset}, got {res:?}"
         );
+        engine
+            .destroy_object(list.raw(), Mt4ObjectKind::CommandList as u32)
+            .unwrap();
     }
 }
 
@@ -904,8 +918,8 @@ fn width_zero_and_u32_overflow_rejected() {
         alignment: 65536,
         heap_type: D3D12_HEAP_TYPE_DEFAULT,
         heap_flags: 0,
-        cpu_page_property: 1,
-        memory_pool: 1,
+        cpu_page_property: 0,
+        memory_pool: 0,
         out_heap: 0,
     };
     assert_eq!(
@@ -984,8 +998,8 @@ fn rgba8_uav_texture_allowed() {
         alignment: 65536,
         heap_type: D3D12_HEAP_TYPE_DEFAULT,
         heap_flags: 0,
-        cpu_page_property: 1,
-        memory_pool: 1,
+        cpu_page_property: 0,
+        memory_pool: 0,
         out_heap: 0,
     };
     assert_eq!(
@@ -1280,7 +1294,8 @@ fragment float4 fs_col(constant Color &c [[buffer(0)]]) { return c.rgba; }
                 stencil_enable: 0,
                 stencil_read_mask: 0xff,
                 stencil_write_mask: 0xff,
-                _pad_st: [0; 2],
+                has_stream_output: 0,
+                _pad_st: [0; 1],
                 blend_enable: [0; 8],
                 src_blend: [2; 8],
                 dst_blend: [1; 8],
@@ -1671,21 +1686,9 @@ fn dxbc_descriptor_table_srv_uav_24b() {
     let irconv_path = if let Some(p) = std::env::var_os("MT4_IRCONVERTER_PATH") {
         let pb = std::path::PathBuf::from(p);
         if pb.exists() { Some(pb) } else { None }
-    } else {
-        let candidates = [
-            std::env::var_os("HOME").map(std::path::PathBuf::from),
-            Some(std::path::PathBuf::from("/Users/asakura")),
-        ];
-        let zip_path = candidates
-            .into_iter()
-            .flatten()
-            .map(|h| {
-                h.join(
-                    "Library/Application Support/Yaagl ZZZ OS/d3dmetal-native-cache/D3DMetal.framework-4.0b2.zip",
-                )
-            })
-            .find(|p| p.exists());
-        if let Some(zip_path) = zip_path {
+    } else if let Some(zip_env) = std::env::var_os("MT4_D3DMETAL_ZIP") {
+        let zip_path = std::path::PathBuf::from(zip_env);
+        if zip_path.exists() {
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -1708,6 +1711,8 @@ fn dxbc_descriptor_table_srv_uav_24b() {
         } else {
             None
         }
+    } else {
+        None
     };
 
     let Some(irconv_path) = irconv_path else {
@@ -2306,21 +2311,9 @@ fn dxbc_numthreads_4x4x1_dispatch_1x1x1() {
     let irconv_path = if let Some(p) = std::env::var_os("MT4_IRCONVERTER_PATH") {
         let pb = std::path::PathBuf::from(p);
         if pb.exists() { Some(pb) } else { None }
-    } else {
-        let candidates = [
-            std::env::var_os("HOME").map(std::path::PathBuf::from),
-            Some(std::path::PathBuf::from("/Users/asakura")),
-        ];
-        let zip_path = candidates
-            .into_iter()
-            .flatten()
-            .map(|h| {
-                h.join(
-                    "Library/Application Support/Yaagl ZZZ OS/d3dmetal-native-cache/D3DMetal.framework-4.0b2.zip",
-                )
-            })
-            .find(|p| p.exists());
-        if let Some(zip_path) = zip_path {
+    } else if let Some(zip_env) = std::env::var_os("MT4_D3DMETAL_ZIP") {
+        let zip_path = std::path::PathBuf::from(zip_env);
+        if zip_path.exists() {
             let nonce = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
@@ -2343,6 +2336,8 @@ fn dxbc_numthreads_4x4x1_dispatch_1x1x1() {
         } else {
             None
         }
+    } else {
+        None
     };
 
     let Some(irconv_path) = irconv_path else {
@@ -2596,7 +2591,8 @@ fragment float4 fs_col(constant Color &c [[buffer(0)]]) { return c.rgba; }
                 stencil_enable: 0,
                 stencil_read_mask: 0xff,
                 stencil_write_mask: 0xff,
-                _pad_st: [0; 2],
+                has_stream_output: 0,
+                _pad_st: [0; 1],
                 blend_enable: [0; 8],
                 src_blend: [2; 8],
                 dst_blend: [1; 8],

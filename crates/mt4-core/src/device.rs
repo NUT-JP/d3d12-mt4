@@ -1,6 +1,7 @@
 //! D3D12 device state and shared object registry tables.
 
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -74,6 +75,10 @@ impl ObjectTables {
     }
 }
 
+/// High-bit tag identifying an immutable CPU descriptor snapshot ID recorded at
+/// `CreateRenderTargetView` / `CreateDepthStencilView` time.
+pub const DESCRIPTOR_SNAPSHOT_TAG: u64 = 1u64 << 63;
+
 pub struct DeviceState {
     pub hal: Mt4Device,
     pub tables: Arc<ObjectTables>,
@@ -87,7 +92,11 @@ pub struct DeviceState {
     gpu_vas: RwLock<Vec<(u64, u64, Arc<ResourceState>)>>,
     resource_handles: RwLock<HashMap<usize, u64>>,
     ir_pipelines: RwLock<HashSet<u64>>,
+    next_view_snapshot_id: AtomicU64,
+    view_snapshots: RwLock<HashMap<u64, DescriptorEntry>>,
     indirect_clamp_pso: OnceLock<Mt4ComputePipeline>,
+    indirect_patch_pso: OnceLock<Mt4ComputePipeline>,
+    clear_uav_buf_pso: OnceLock<Mt4ComputePipeline>,
 }
 
 impl DeviceState {
@@ -127,7 +136,11 @@ impl DeviceState {
             gpu_vas: RwLock::new(Vec::new()),
             resource_handles: RwLock::new(HashMap::new()),
             ir_pipelines: RwLock::new(HashSet::new()),
+            next_view_snapshot_id: AtomicU64::new(1),
+            view_snapshots: RwLock::new(HashMap::new()),
             indirect_clamp_pso: OnceLock::new(),
+            indirect_patch_pso: OnceLock::new(),
+            clear_uav_buf_pso: OnceLock::new(),
         })
     }
 
@@ -186,6 +199,87 @@ kernel void mt4_indirect_clamp(
         let pso = compiler.new_compute_pipeline(&lib, "mt4_indirect_clamp", &[])?;
         let _ = self.indirect_clamp_pso.set(pso);
         Ok(self.indirect_clamp_pso.get().unwrap())
+    }
+
+    pub fn indirect_patch_pso(&self) -> Mt4Result<&Mt4ComputePipeline> {
+        if let Some(pso) = self.indirect_patch_pso.get() {
+            return Ok(pso);
+        }
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct IndirectPatchHeader {
+    uint max_count;
+    uint src_stride_u32;
+    uint dst_stride_u32;
+    uint num_ops;
+};
+struct IndirectPatchOp {
+    uint src_off_u32;
+    uint dst_off_u32;
+    uint count_u32;
+    uint _pad;
+};
+kernel void mt4_indirect_patch_top_ab(
+    constant IndirectPatchHeader &h [[buffer(0)]],
+    device const IndirectPatchOp *ops [[buffer(1)]],
+    device const uint *src_args [[buffer(2)]],
+    device uint *dst_top_abs [[buffer(3)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= h.max_count) return;
+    uint sbase = gid * h.src_stride_u32;
+    uint dbase = gid * h.dst_stride_u32;
+    for (uint o = 0; o < h.num_ops; ++o) {
+        IndirectPatchOp op = ops[o];
+        for (uint k = 0; k < op.count_u32; ++k) {
+            dst_top_abs[dbase + op.dst_off_u32 + k] = src_args[sbase + op.src_off_u32 + k];
+        }
+    }
+}
+"#;
+        let compiler = self.hal.new_compiler(None, Some("mt4_indirect_patch"))?;
+        let lib = compiler.new_library_with_source(msl, Some("mt4_indirect_patch"))?;
+        let pso = compiler.new_compute_pipeline(&lib, "mt4_indirect_patch_top_ab", &[])?;
+        let _ = self.indirect_patch_pso.set(pso);
+        Ok(self.indirect_patch_pso.get().unwrap())
+    }
+
+    pub fn clear_uav_buf_pso(&self) -> Mt4Result<&Mt4ComputePipeline> {
+        if let Some(pso) = self.clear_uav_buf_pso.get() {
+            return Ok(pso);
+        }
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct ClearUavBufParams {
+    uint start_elem;
+    uint num_elems;
+    uint stride_u32;
+    uint num_comps;
+    uint v0;
+    uint v1;
+    uint v2;
+    uint v3;
+};
+kernel void mt4_clear_uav_buf_u32(
+    constant ClearUavBufParams &p [[buffer(0)]],
+    device uint *dst [[buffer(1)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.num_elems) return;
+    uint vals[4] = { p.v0, p.v1, p.v2, p.v3 };
+    uint base = (p.start_elem + gid) * p.stride_u32;
+    for (uint c = 0; c < p.num_comps; ++c) {
+        dst[base + c] = vals[c];
+    }
+}
+"#;
+        let compiler = self.hal.new_compiler(None, Some("mt4_clear_uav_buf"))?;
+        let lib = compiler.new_library_with_source(msl, Some("mt4_clear_uav_buf"))?;
+        let pso = compiler.new_compute_pipeline(&lib, "mt4_clear_uav_buf_u32", &[])?;
+        let _ = self.clear_uav_buf_pso.set(pso);
+        Ok(self.clear_uav_buf_pso.get().unwrap())
     }
 
     pub fn register_queue(&self, tracker: Arc<QueueTracker>) {
@@ -317,7 +411,17 @@ kernel void mt4_indirect_clamp(
         None
     }
 
+    pub fn record_view_snapshot(&self, mut entry: DescriptorEntry) -> u64 {
+        let id = DESCRIPTOR_SNAPSHOT_TAG | self.next_view_snapshot_id.fetch_add(1, Ordering::Relaxed);
+        entry.snapshot_id = id;
+        self.view_snapshots.write().unwrap().insert(id, entry);
+        id
+    }
+
     pub fn resolve_cpu_descriptor(&self, cpu_ptr: u64) -> Option<DescriptorEntry> {
+        if (cpu_ptr & DESCRIPTOR_SNAPSHOT_TAG) != 0 {
+            return self.view_snapshots.read().unwrap().get(&cpu_ptr).cloned();
+        }
         let (heap, idx) = self.resolve_cpu_heap(cpu_ptr)?;
         heap.get_slot(idx)
     }

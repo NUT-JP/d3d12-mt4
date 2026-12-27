@@ -529,13 +529,18 @@ static HRESULT STDMETHODCALLTYPE res_map(
     ID3D12Resource *iface, UINT subresource, const D3D12_RANGE *read_range, void **data) {
     Mt4D3D12Resource *self = (Mt4D3D12Resource *)iface;
     (void)read_range;
-    if (!data) return E_INVALIDARG;
     if (self->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && subresource != 0) {
-        *data = NULL;
+        return E_INVALIDARG;
+    }
+    if (self->heap_type == D3D12_HEAP_TYPE_DEFAULT) {
+        return E_INVALIDARG;
+    }
+    if (self->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+        self->desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN) {
         return E_INVALIDARG;
     }
     if (self->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && self->cpu_ptr != 0) {
-        *data = (void *)(uintptr_t)self->cpu_ptr;
+        if (data) *data = (void *)(uintptr_t)self->cpu_ptr;
         return S_OK;
     }
     Mt4UnixMapResourceArgs args;
@@ -545,11 +550,10 @@ static HRESULT STDMETHODCALLTYPE res_map(
     args.out_cpu_ptr = 0;
     HRESULT hr = mt4_call_unix(MT4_UNIX_MAP_RESOURCE, &args);
     if (FAILED(hr)) {
-        *data = NULL;
         return hr;
     }
     self->cpu_ptr = args.out_cpu_ptr;
-    *data = (void *)(uintptr_t)args.out_cpu_ptr;
+    if (data) *data = (void *)(uintptr_t)args.out_cpu_ptr;
     return S_OK;
 }
 
@@ -647,6 +651,36 @@ static Mt4FenceWaitQueue g_fence_wait_q = {
     .init_once = INIT_ONCE_STATIC_INIT,
 };
 
+static UINT64 STDMETHODCALLTYPE fence_get_completed(ID3D12Fence1 *iface);
+
+static void fence_flush_satisfied_waiters(void) {
+    if (!g_fence_wait_q.init_ok) return;
+    Mt4FenceWaitEntry satisfied[64];
+    size_t sat_count = 0;
+    EnterCriticalSection(&g_fence_wait_q.cs);
+    size_t i = 0;
+    while (i < g_fence_wait_q.count && sat_count < 64) {
+        Mt4FenceWaitEntry *e = &g_fence_wait_q.items[i];
+        Mt4UnixFenceGetCompletedValueArgs gargs;
+        gargs.fence = e->fence_handle;
+        gargs.out_value = 0;
+        HRESULT ghr = mt4_call_unix(MT4_UNIX_FENCE_GET_COMPLETED_VALUE, &gargs);
+        if (FAILED(ghr) || gargs.out_value >= e->value) {
+            satisfied[sat_count++] = *e;
+            SetEvent(e->hEvent);
+            g_fence_wait_q.items[i] = g_fence_wait_q.items[g_fence_wait_q.count - 1];
+            g_fence_wait_q.count -= 1;
+        } else {
+            ++i;
+        }
+    }
+    LeaveCriticalSection(&g_fence_wait_q.cs);
+    for (size_t s = 0; s < sat_count; ++s) {
+        ((ID3D12Fence1 *)satisfied[s].fence)->lpVtbl->Release(
+            (ID3D12Fence1 *)satisfied[s].fence);
+    }
+}
+
 static DWORD WINAPI fence_wait_worker_proc(LPVOID param) {
     (void)param;
     for (;;) {
@@ -658,20 +692,64 @@ static DWORD WINAPI fence_wait_worker_proc(LPVOID param) {
             LeaveCriticalSection(&g_fence_wait_q.cs);
             break;
         }
-        Mt4FenceWaitEntry entry = g_fence_wait_q.items[g_fence_wait_q.head];
-        g_fence_wait_q.head = (g_fence_wait_q.head + 1) % g_fence_wait_q.cap;
-        g_fence_wait_q.count -= 1;
+        /* Two-pass scan without head-of-line blocking: if a later waiter (such as
+         * wait_queue_idle's temporary fence) finishes during pass 1, pass 2 catches
+         * any earlier-ordered fence on the same queue that completed by the same GPU
+         * point, and then we call SetEvent() on all of them while holding cs. */
+        Mt4FenceWaitEntry satisfied[64];
+        size_t sat_count = 0;
+        for (int pass = 0; pass < 2; ++pass) {
+            size_t before = sat_count;
+            size_t i = 0;
+            while (i < g_fence_wait_q.count && sat_count < 64) {
+                Mt4FenceWaitEntry *e = &g_fence_wait_q.items[i];
+                Mt4UnixFenceGetCompletedValueArgs gargs;
+                gargs.fence = e->fence_handle;
+                gargs.out_value = 0;
+                HRESULT ghr = mt4_call_unix(MT4_UNIX_FENCE_GET_COMPLETED_VALUE, &gargs);
+                if (FAILED(ghr) || gargs.out_value >= e->value) {
+                    satisfied[sat_count++] = *e;
+                    g_fence_wait_q.items[i] = g_fence_wait_q.items[g_fence_wait_q.count - 1];
+                    g_fence_wait_q.count -= 1;
+                } else {
+                    ++i;
+                }
+            }
+            if (sat_count == before) break;
+        }
+        if (sat_count > 0) {
+            /* Signal events in reverse-of-discovery or all before unlocking so any
+             * earlier-queued fence event is already signaled when a later wait wakes. */
+            for (size_t s = sat_count; s > 0; --s) {
+                SetEvent(satisfied[s - 1].hEvent);
+            }
+            LeaveCriticalSection(&g_fence_wait_q.cs);
+            for (size_t s = 0; s < sat_count; ++s) {
+                ((ID3D12Fence1 *)satisfied[s].fence)->lpVtbl->Release(
+                    (ID3D12Fence1 *)satisfied[s].fence);
+            }
+            continue;
+        }
+        /* Fast-path single active waiter with short 2ms Metal SharedEvent wait so
+         * GPU completions wake in microseconds without blocking subsequent waiters. */
+        if (g_fence_wait_q.count == 1) {
+            uint64_t fh = g_fence_wait_q.items[0].fence_handle;
+            UINT64 val = g_fence_wait_q.items[0].value;
+            Mt4D3D12Fence *f = g_fence_wait_q.items[0].fence;
+            ((ID3D12Fence1 *)f)->lpVtbl->AddRef((ID3D12Fence1 *)f);
+            LeaveCriticalSection(&g_fence_wait_q.cs);
+            Mt4UnixWaitForFenceArgs wargs;
+            wargs.fence = fh;
+            wargs.value = val;
+            wargs.timeout_ms = 2u;
+            wargs.out_timed_out = 0;
+            wargs._pad = 0;
+            (void)mt4_call_unix(MT4_UNIX_WAIT_FOR_FENCE, &wargs);
+            ((ID3D12Fence1 *)f)->lpVtbl->Release((ID3D12Fence1 *)f);
+            continue;
+        }
+        SleepConditionVariableCS(&g_fence_wait_q.cv, &g_fence_wait_q.cs, 1);
         LeaveCriticalSection(&g_fence_wait_q.cs);
-
-        Mt4UnixWaitForFenceArgs args;
-        args.fence = entry.fence_handle;
-        args.value = entry.value;
-        args.timeout_ms = 60000u;
-        args.out_timed_out = 0;
-        args._pad = 0;
-        (void)mt4_call_unix(MT4_UNIX_WAIT_FOR_FENCE, &args);
-        SetEvent(entry.hEvent);
-        ((ID3D12Fence1 *)entry.fence)->lpVtbl->Release((ID3D12Fence1 *)entry.fence);
     }
     return 0;
 }
@@ -794,6 +872,9 @@ static UINT64 STDMETHODCALLTYPE fence_get_completed(ID3D12Fence1 *iface) {
     if (FAILED(mt4_call_unix(MT4_UNIX_FENCE_GET_COMPLETED_VALUE, &args))) {
         return UINT64_MAX;
     }
+    if (g_fence_wait_q.init_ok) {
+        fence_flush_satisfied_waiters();
+    }
     return args.out_value;
 }
 
@@ -807,9 +888,20 @@ static HRESULT STDMETHODCALLTYPE fence_set_event_on_completion(
         args.timeout_ms = 60000u;
         args.out_timed_out = 0;
         args._pad = 0;
-        return mt4_call_unix(MT4_UNIX_WAIT_FOR_FENCE, &args);
+        HRESULT hr = mt4_call_unix(MT4_UNIX_WAIT_FOR_FENCE, &args);
+        if (SUCCEEDED(hr) && g_fence_wait_q.init_ok) {
+            fence_flush_satisfied_waiters();
+        }
+        return hr;
     }
-    if (fence_get_completed(iface) >= value) {
+    Mt4UnixFenceGetCompletedValueArgs cargs;
+    cargs.fence = self->handle;
+    cargs.out_value = 0;
+    if (SUCCEEDED(mt4_call_unix(MT4_UNIX_FENCE_GET_COMPLETED_VALUE, &cargs)) &&
+        cargs.out_value >= value) {
+        if (g_fence_wait_q.init_ok) {
+            fence_flush_satisfied_waiters();
+        }
         SetEvent(hEvent);
         return S_OK;
     }
@@ -831,29 +923,33 @@ static HRESULT STDMETHODCALLTYPE fence_set_event_on_completion(
         LeaveCriticalSection(&g_fence_wait_q.cs);
         return E_FAIL;
     }
+    /* Re-check under lock to avoid race with concurrent Signal(). */
+    cargs.fence = self->handle;
+    cargs.out_value = 0;
+    if (SUCCEEDED(mt4_call_unix(MT4_UNIX_FENCE_GET_COMPLETED_VALUE, &cargs)) &&
+        cargs.out_value >= value) {
+        LeaveCriticalSection(&g_fence_wait_q.cs);
+        fence_flush_satisfied_waiters();
+        SetEvent(hEvent);
+        return S_OK;
+    }
     if (g_fence_wait_q.count == g_fence_wait_q.cap) {
         size_t new_cap = g_fence_wait_q.cap ? g_fence_wait_q.cap * 2 : 64;
-        Mt4FenceWaitEntry *new_items = (Mt4FenceWaitEntry *)calloc(
-            new_cap, sizeof(Mt4FenceWaitEntry));
+        Mt4FenceWaitEntry *new_items = (Mt4FenceWaitEntry *)realloc(
+            g_fence_wait_q.items, new_cap * sizeof(Mt4FenceWaitEntry));
         if (!new_items) {
             LeaveCriticalSection(&g_fence_wait_q.cs);
             return E_OUTOFMEMORY;
         }
-        for (size_t i = 0; i < g_fence_wait_q.count; ++i) {
-            new_items[i] = g_fence_wait_q.items[(g_fence_wait_q.head + i) % g_fence_wait_q.cap];
-        }
-        free(g_fence_wait_q.items);
         g_fence_wait_q.items = new_items;
-        g_fence_wait_q.head = 0;
         g_fence_wait_q.cap = new_cap;
     }
     iface->lpVtbl->AddRef(iface);
-    size_t tail = (g_fence_wait_q.head + g_fence_wait_q.count) % g_fence_wait_q.cap;
-    g_fence_wait_q.items[tail].fence = self;
-    g_fence_wait_q.items[tail].fence_handle = self->handle;
-    g_fence_wait_q.items[tail].value = value;
-    g_fence_wait_q.items[tail].hEvent = hEvent;
-    g_fence_wait_q.count += 1;
+    size_t idx = g_fence_wait_q.count++;
+    g_fence_wait_q.items[idx].fence = self;
+    g_fence_wait_q.items[idx].fence_handle = self->handle;
+    g_fence_wait_q.items[idx].value = value;
+    g_fence_wait_q.items[idx].hEvent = hEvent;
     WakeConditionVariable(&g_fence_wait_q.cv);
     LeaveCriticalSection(&g_fence_wait_q.cs);
     return S_OK;
@@ -864,7 +960,34 @@ static HRESULT STDMETHODCALLTYPE fence_signal(ID3D12Fence1 *iface, UINT64 value)
     Mt4UnixFenceSignalCpuArgs args;
     args.fence = self->handle;
     args.value = value;
-    return mt4_call_unix(MT4_UNIX_FENCE_SIGNAL_CPU, &args);
+    HRESULT hr = mt4_call_unix(MT4_UNIX_FENCE_SIGNAL_CPU, &args);
+    if (SUCCEEDED(hr) && g_fence_wait_q.init_ok) {
+        /* Synchronously wake any registered waiters satisfied by this CPU signal
+         * while holding cs so WaitForSingleObject(hEvent, 0) immediately after
+         * Signal() never races with the background worker thread. */
+        Mt4FenceWaitEntry satisfied[64];
+        size_t sat_count = 0;
+        EnterCriticalSection(&g_fence_wait_q.cs);
+        size_t i = 0;
+        while (i < g_fence_wait_q.count && sat_count < 64) {
+            if (g_fence_wait_q.items[i].fence_handle == self->handle &&
+                value >= g_fence_wait_q.items[i].value) {
+                satisfied[sat_count++] = g_fence_wait_q.items[i];
+                SetEvent(g_fence_wait_q.items[i].hEvent);
+                g_fence_wait_q.items[i] = g_fence_wait_q.items[g_fence_wait_q.count - 1];
+                g_fence_wait_q.count -= 1;
+            } else {
+                ++i;
+            }
+        }
+        WakeAllConditionVariable(&g_fence_wait_q.cv);
+        LeaveCriticalSection(&g_fence_wait_q.cs);
+        for (size_t s = 0; s < sat_count; ++s) {
+            ((ID3D12Fence1 *)satisfied[s].fence)->lpVtbl->Release(
+                (ID3D12Fence1 *)satisfied[s].fence);
+        }
+    }
+    return hr;
 }
 
 static D3D12_FENCE_FLAGS STDMETHODCALLTYPE fence_get_flags(ID3D12Fence1 *iface) {
@@ -1322,7 +1445,13 @@ static HRESULT STDMETHODCALLTYPE cmdlist_reset(
 
 static void STDMETHODCALLTYPE cmdlist_clear_state(
     ID3D12GraphicsCommandList7 *iface, ID3D12PipelineState *pso) {
-    (void)iface; (void)pso;
+    Mt4D3D12CommandList *self = (Mt4D3D12CommandList *)iface;
+    if (pso) {
+        Mt4CmdSetHandle c = { extract_mt4_handle((IUnknown *)pso, MT4_OBJ_PIPELINE_STATE) };
+        if (c.handle != 0) {
+            mt4_cmd_write(&self->stream, MT4_CMD_SET_PIPELINE_STATE, 0, &c, sizeof(c));
+        }
+    }
 }
 
 static void STDMETHODCALLTYPE cmdlist_draw_instanced(
@@ -1448,7 +1577,18 @@ static void STDMETHODCALLTYPE cmdlist_copy_tiles(
 static void STDMETHODCALLTYPE cmdlist_resolve_subresource(
     ID3D12GraphicsCommandList7 *iface, ID3D12Resource *dst, UINT dst_sub,
     ID3D12Resource *src, UINT src_sub, DXGI_FORMAT fmt) {
-    (void)iface; (void)dst; (void)dst_sub; (void)src; (void)src_sub; (void)fmt;
+    Mt4D3D12CommandList *self = (Mt4D3D12CommandList *)iface;
+    uint64_t dh = extract_mt4_handle((IUnknown *)dst, MT4_OBJ_RESOURCE);
+    uint64_t sh = extract_mt4_handle((IUnknown *)src, MT4_OBJ_RESOURCE);
+    if (!dh || !sh) return;
+    Mt4CmdResolveSubresource c;
+    c.dst = dh;
+    c.src = sh;
+    c.dst_subresource = dst_sub;
+    c.src_subresource = src_sub;
+    c.format = (uint32_t)fmt;
+    c._pad = 0;
+    mt4_cmd_write(&self->stream, MT4_CMD_RESOLVE_SUBRESOURCE, 0, &c, sizeof(c));
 }
 
 static void STDMETHODCALLTYPE cmdlist_ia_set_topology(
@@ -1737,6 +1877,16 @@ static void STDMETHODCALLTYPE cmdlist_so_set_targets(
     (void)iface; (void)start; (void)count; (void)views;
 }
 
+static inline uint64_t snapshot_rtv_dsv_handle(uint64_t raw_ptr) {
+    if (raw_ptr != 0) {
+        uint64_t tag = *(const volatile uint64_t *)(uintptr_t)raw_ptr;
+        if ((tag & (1ull << 63)) != 0) {
+            return tag;
+        }
+    }
+    return raw_ptr;
+}
+
 static void STDMETHODCALLTYPE cmdlist_om_set_render_targets(
     ID3D12GraphicsCommandList7 *iface,
     UINT rtv_count,
@@ -1750,14 +1900,15 @@ static void STDMETHODCALLTYPE cmdlist_om_set_render_targets(
     c.num_rtvs = n;
     if (n > 0 && rtvs) {
         for (UINT i = 0; i < n; ++i) {
-            c.rtv_handles[i] = single_handle
+            uint64_t raw = single_handle
                 ? ((uint64_t)rtvs[0].ptr + (uint64_t)i * (uint64_t)MT4_DESCRIPTOR_STRIDE)
                 : (uint64_t)rtvs[i].ptr;
+            c.rtv_handles[i] = snapshot_rtv_dsv_handle(raw);
         }
     }
     if (dsv && dsv->ptr != 0) {
         c.has_dsv = 1;
-        c.dsv_handle = (uint64_t)dsv->ptr;
+        c.dsv_handle = snapshot_rtv_dsv_handle((uint64_t)dsv->ptr);
     }
     mt4_cmd_write(&self->stream, MT4_CMD_OM_SET_RENDER_TARGETS, 0, &c, sizeof(c));
 }
@@ -1769,7 +1920,7 @@ static void STDMETHODCALLTYPE cmdlist_clear_dsv(
     Mt4D3D12CommandList *self = (Mt4D3D12CommandList *)iface;
     Mt4CmdClearDepthStencilView c;
     memset(&c, 0, sizeof(c));
-    c.dsv_handle = (uint64_t)dsv.ptr;
+    c.dsv_handle = snapshot_rtv_dsv_handle((uint64_t)dsv.ptr);
     c.flags = (uint32_t)flags;
     c.stencil = stencil;
     c.depth = depth;
@@ -1782,7 +1933,7 @@ static void STDMETHODCALLTYPE cmdlist_clear_rtv(
     (void)rect_count; (void)rects;
     Mt4D3D12CommandList *self = (Mt4D3D12CommandList *)iface;
     Mt4CmdClearRenderTargetView c;
-    c.rtv_handle = (uint64_t)rtv.ptr;
+    c.rtv_handle = snapshot_rtv_dsv_handle((uint64_t)rtv.ptr);
     if (color) {
         memcpy(c.color, color, sizeof(c.color));
     } else {
@@ -1794,12 +1945,79 @@ static void STDMETHODCALLTYPE cmdlist_clear_rtv(
 static void STDMETHODCALLTYPE cmdlist_clear_uav_uint(
     ID3D12GraphicsCommandList7 *iface, D3D12_GPU_DESCRIPTOR_HANDLE gpu, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
     ID3D12Resource *res, const UINT values[4], UINT rect_count, const D3D12_RECT *rects) {
-    (void)iface; (void)gpu; (void)cpu; (void)res; (void)values; (void)rect_count; (void)rects;
+    (void)gpu;
+    Mt4D3D12CommandList *self = (Mt4D3D12CommandList *)iface;
+    uint64_t rh = extract_mt4_handle((IUnknown *)res, MT4_OBJ_RESOURCE);
+    if (!rh) return;
+    Mt4CmdClearUnorderedAccessView hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.resource = rh;
+    hdr.cpu_handle = (uint64_t)cpu.ptr;
+    if (values) {
+        hdr.values[0] = values[0];
+        hdr.values[1] = values[1];
+        hdr.values[2] = values[2];
+        hdr.values[3] = values[3];
+    }
+    hdr.is_float = 0;
+    hdr.num_rects = rects ? rect_count : 0;
+    if (hdr.num_rects > 0) {
+        Mt4ScissorWire stack[16];
+        Mt4ScissorWire *arr = stack;
+        if (hdr.num_rects > 16) {
+            arr = (Mt4ScissorWire *)malloc(sizeof(Mt4ScissorWire) * hdr.num_rects);
+            if (!arr) return;
+        }
+        for (UINT i = 0; i < hdr.num_rects; ++i) {
+            arr[i].left = rects[i].left;
+            arr[i].top = rects[i].top;
+            arr[i].right = rects[i].right;
+            arr[i].bottom = rects[i].bottom;
+        }
+        mt4_cmd_write_tail(
+            &self->stream, MT4_CMD_CLEAR_UNORDERED_ACCESS_VIEW, 0,
+            &hdr, sizeof(hdr), arr, (uint32_t)(sizeof(Mt4ScissorWire) * hdr.num_rects));
+        if (arr != stack) free(arr);
+    } else {
+        mt4_cmd_write(&self->stream, MT4_CMD_CLEAR_UNORDERED_ACCESS_VIEW, 0, &hdr, sizeof(hdr));
+    }
 }
 static void STDMETHODCALLTYPE cmdlist_clear_uav_float(
     ID3D12GraphicsCommandList7 *iface, D3D12_GPU_DESCRIPTOR_HANDLE gpu, D3D12_CPU_DESCRIPTOR_HANDLE cpu,
     ID3D12Resource *res, const float values[4], UINT rect_count, const D3D12_RECT *rects) {
-    (void)iface; (void)gpu; (void)cpu; (void)res; (void)values; (void)rect_count; (void)rects;
+    (void)gpu;
+    Mt4D3D12CommandList *self = (Mt4D3D12CommandList *)iface;
+    uint64_t rh = extract_mt4_handle((IUnknown *)res, MT4_OBJ_RESOURCE);
+    if (!rh) return;
+    Mt4CmdClearUnorderedAccessView hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.resource = rh;
+    hdr.cpu_handle = (uint64_t)cpu.ptr;
+    if (values) {
+        memcpy(hdr.values, values, sizeof(hdr.values));
+    }
+    hdr.is_float = 1;
+    hdr.num_rects = rects ? rect_count : 0;
+    if (hdr.num_rects > 0) {
+        Mt4ScissorWire stack[16];
+        Mt4ScissorWire *arr = stack;
+        if (hdr.num_rects > 16) {
+            arr = (Mt4ScissorWire *)malloc(sizeof(Mt4ScissorWire) * hdr.num_rects);
+            if (!arr) return;
+        }
+        for (UINT i = 0; i < hdr.num_rects; ++i) {
+            arr[i].left = rects[i].left;
+            arr[i].top = rects[i].top;
+            arr[i].right = rects[i].right;
+            arr[i].bottom = rects[i].bottom;
+        }
+        mt4_cmd_write_tail(
+            &self->stream, MT4_CMD_CLEAR_UNORDERED_ACCESS_VIEW, 0,
+            &hdr, sizeof(hdr), arr, (uint32_t)(sizeof(Mt4ScissorWire) * hdr.num_rects));
+        if (arr != stack) free(arr);
+    } else {
+        mt4_cmd_write(&self->stream, MT4_CMD_CLEAR_UNORDERED_ACCESS_VIEW, 0, &hdr, sizeof(hdr));
+    }
 }
 static void STDMETHODCALLTYPE cmdlist_discard_res(
     ID3D12GraphicsCommandList7 *iface, ID3D12Resource *res, const D3D12_DISCARD_REGION *reg) {
@@ -1898,8 +2116,8 @@ static void STDMETHODCALLTYPE cmdlist_set_sample_positions(
 static void STDMETHODCALLTYPE cmdlist_resolve_subresource_region(
     ID3D12GraphicsCommandList7 *iface, ID3D12Resource *dst, UINT dsub, UINT dx, UINT dy,
     ID3D12Resource *src, UINT ssub, D3D12_RECT *srect, DXGI_FORMAT fmt, D3D12_RESOLVE_MODE mode) {
-    (void)iface; (void)dst; (void)dsub; (void)dx; (void)dy;
-    (void)src; (void)ssub; (void)srect; (void)fmt; (void)mode;
+    (void)dx; (void)dy; (void)srect; (void)mode;
+    cmdlist_resolve_subresource(iface, dst, dsub, src, ssub, fmt);
 }
 static void STDMETHODCALLTYPE cmdlist_set_view_instance_mask(
     ID3D12GraphicsCommandList7 *iface, UINT mask) {
@@ -2538,6 +2756,36 @@ static HRESULT create_resource_wrapper(
     r->device = device;
     if (device) ((ID3D12Device *)device)->lpVtbl->AddRef((ID3D12Device *)device);
     r->desc = *desc;
+    if (r->desc.SampleDesc.Count == 0) {
+        r->desc.SampleDesc.Count = 1;
+    }
+    if (r->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (r->desc.MipLevels == 0) r->desc.MipLevels = 1;
+        if (r->desc.Alignment == 0) r->desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    } else {
+        if (r->desc.MipLevels == 0) {
+            UINT64 max_dim = r->desc.Width;
+            if (r->desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D && r->desc.Height > max_dim) {
+                max_dim = r->desc.Height;
+            }
+            if (r->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && r->desc.DepthOrArraySize > max_dim) {
+                max_dim = r->desc.DepthOrArraySize;
+            }
+            UINT16 mips = 1;
+            if (r->desc.SampleDesc.Count <= 1) {
+                while (max_dim > 1) {
+                    max_dim >>= 1;
+                    mips++;
+                }
+            }
+            r->desc.MipLevels = mips;
+        }
+        if (r->desc.Alignment == 0) {
+            r->desc.Alignment = (r->desc.SampleDesc.Count > 1)
+                ? D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT
+                : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        }
+    }
     r->heap_type = heap_type;
     r->heap_flags = heap_flags;
     r->gpu_va = gpu_va;
@@ -2619,12 +2867,20 @@ static HRESULT STDMETHODCALLTYPE dev_create_command_queue(
     Mt4D3D12Device *self = (Mt4D3D12Device *)iface;
     if (!desc || !ppv) return E_INVALIDARG;
     *ppv = NULL;
+    if (desc->Type != D3D12_COMMAND_LIST_TYPE_DIRECT &&
+        desc->Type != D3D12_COMMAND_LIST_TYPE_COMPUTE &&
+        desc->Type != D3D12_COMMAND_LIST_TYPE_COPY) {
+        return E_INVALIDARG;
+    }
+    if (desc->NodeMask > 1u) {
+        return E_INVALIDARG;
+    }
     Mt4UnixCreateCommandQueueArgs args;
     args.device = self->handle;
     args.queue_type = (uint32_t)desc->Type;
     args.priority = desc->Priority;
     args.flags = (uint32_t)desc->Flags;
-    args.node_mask = desc->NodeMask;
+    args.node_mask = desc->NodeMask ? desc->NodeMask : 1u;
     args.out_queue = 0;
     HRESULT hr = mt4_call_unix(MT4_UNIX_CREATE_COMMAND_QUEUE, &args);
     if (FAILED(hr)) return hr;
@@ -2641,6 +2897,7 @@ static HRESULT STDMETHODCALLTYPE dev_create_command_queue(
     q->device = self;
     iface->lpVtbl->AddRef(iface);
     q->desc = *desc;
+    q->desc.NodeMask = desc->NodeMask ? desc->NodeMask : 1u;
 
     hr = ((ID3D12CommandQueue *)q)->lpVtbl->QueryInterface((ID3D12CommandQueue *)q, riid, ppv);
     ((ID3D12CommandQueue *)q)->lpVtbl->Release((ID3D12CommandQueue *)q);
@@ -2682,6 +2939,17 @@ static HRESULT STDMETHODCALLTYPE dev_create_gfx_pso(
     Mt4D3D12Device *self = (Mt4D3D12Device *)iface;
     if (!desc || !ppv) return E_INVALIDARG;
     *ppv = NULL;
+    if (desc->NodeMask > 1u || desc->NumRenderTargets > 8u) return E_INVALIDARG;
+    for (UINT i = desc->NumRenderTargets; i < 8u; ++i) {
+        if (desc->RTVFormats[i] != DXGI_FORMAT_UNKNOWN) return E_INVALIDARG;
+    }
+    for (UINT i = 0; i < 8u; ++i) {
+        UINT bi = desc->BlendState.IndependentBlendEnable ? i : 0;
+        const D3D12_RENDER_TARGET_BLEND_DESC *rtb = &desc->BlendState.RenderTarget[bi];
+        if (rtb->BlendEnable && rtb->LogicOpEnable) return E_INVALIDARG;
+        if (desc->BlendState.IndependentBlendEnable && rtb->LogicOpEnable) return E_INVALIDARG;
+        if (rtb->LogicOpEnable) return E_INVALIDARG;
+    }
 
     uint64_t rs_h = extract_mt4_handle((IUnknown *)desc->pRootSignature, MT4_OBJ_ROOT_SIGNATURE);
     if (!rs_h) return E_INVALIDARG;
@@ -2748,6 +3016,7 @@ static HRESULT STDMETHODCALLTYPE dev_create_gfx_pso(
     args.stencil_enable = desc->DepthStencilState.StencilEnable ? 1u : 0u;
     args.stencil_read_mask = desc->DepthStencilState.StencilReadMask;
     args.stencil_write_mask = desc->DepthStencilState.StencilWriteMask;
+    args.has_stream_output = desc->StreamOutput.NumEntries > 0 ? 1u : 0u;
 
     HRESULT hr = mt4_call_unix(MT4_UNIX_CREATE_GRAPHICS_PIPELINE_STATE, &args);
     if (elems != stack_elems) free(elems);
@@ -2812,6 +3081,7 @@ static HRESULT STDMETHODCALLTYPE dev_create_command_list(
     Mt4D3D12Device *self = (Mt4D3D12Device *)iface;
     if (!ppv) return E_INVALIDARG;
     *ppv = NULL;
+    if (node_mask > 1u) return E_INVALIDARG;
     uint64_t alloc_h = extract_mt4_handle((IUnknown *)alloc, MT4_OBJ_COMMAND_ALLOCATOR);
     if (!alloc_h) return E_INVALIDARG;
     uint64_t pso_h = initial_pso
@@ -2937,6 +3207,12 @@ static void dxgi_format_layout(
         case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
             bb = 4; planes = 2; depth = TRUE;
             break;
+        case DXGI_FORMAT_NV12:
+        case DXGI_FORMAT_P010:
+        case DXGI_FORMAT_P016:
+        case DXGI_FORMAT_NV11:
+            bb = 2; planes = 2;
+            break;
         case DXGI_FORMAT_D32_FLOAT:
             bb = 4; planes = 1; depth = TRUE;
             break;
@@ -3018,7 +3294,7 @@ static HRESULT STDMETHODCALLTYPE dev_check_feature_support(
     if (!data) return E_INVALIDARG;
     switch (feature) {
         case D3D12_FEATURE_D3D12_OPTIONS: {
-            if (data_size < sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS)) return E_INVALIDARG;
+            if (data_size != sizeof(D3D12_FEATURE_DATA_D3D12_OPTIONS)) return E_INVALIDARG;
             D3D12_FEATURE_DATA_D3D12_OPTIONS *o = (D3D12_FEATURE_DATA_D3D12_OPTIONS *)data;
             memset(o, 0, sizeof(*o));
             o->DoublePrecisionFloatShaderOps = FALSE;
@@ -3039,16 +3315,18 @@ static HRESULT STDMETHODCALLTYPE dev_check_feature_support(
             return S_OK;
         }
         case D3D12_FEATURE_ARCHITECTURE: {
-            if (data_size < sizeof(D3D12_FEATURE_DATA_ARCHITECTURE)) return E_INVALIDARG;
+            if (data_size != sizeof(D3D12_FEATURE_DATA_ARCHITECTURE)) return E_INVALIDARG;
             D3D12_FEATURE_DATA_ARCHITECTURE *a = (D3D12_FEATURE_DATA_ARCHITECTURE *)data;
+            if (a->NodeIndex > 0) return E_INVALIDARG;
             a->TileBasedRenderer = TRUE;
             a->UMA = TRUE;
             a->CacheCoherentUMA = TRUE;
             return S_OK;
         }
         case D3D12_FEATURE_ARCHITECTURE1: {
-            if (data_size < sizeof(D3D12_FEATURE_DATA_ARCHITECTURE1)) return E_INVALIDARG;
+            if (data_size != sizeof(D3D12_FEATURE_DATA_ARCHITECTURE1)) return E_INVALIDARG;
             D3D12_FEATURE_DATA_ARCHITECTURE1 *a = (D3D12_FEATURE_DATA_ARCHITECTURE1 *)data;
+            if (a->NodeIndex > 0) return E_INVALIDARG;
             a->TileBasedRenderer = TRUE;
             a->UMA = TRUE;
             a->CacheCoherentUMA = TRUE;
@@ -3056,24 +3334,22 @@ static HRESULT STDMETHODCALLTYPE dev_check_feature_support(
             return S_OK;
         }
         case D3D12_FEATURE_FEATURE_LEVELS: {
-            if (data_size < sizeof(D3D12_FEATURE_DATA_FEATURE_LEVELS)) return E_INVALIDARG;
+            if (data_size != sizeof(D3D12_FEATURE_DATA_FEATURE_LEVELS)) return E_INVALIDARG;
             D3D12_FEATURE_DATA_FEATURE_LEVELS *fl = (D3D12_FEATURE_DATA_FEATURE_LEVELS *)data;
-            D3D_FEATURE_LEVEL max_fl = D3D_FEATURE_LEVEL_12_1;
-            if (fl->NumFeatureLevels > 0 && fl->pFeatureLevelsRequested) {
-                D3D_FEATURE_LEVEL best = (D3D_FEATURE_LEVEL)0;
-                for (UINT i = 0; i < fl->NumFeatureLevels; ++i) {
-                    D3D_FEATURE_LEVEL req = fl->pFeatureLevelsRequested[i];
-                    if (req <= D3D_FEATURE_LEVEL_12_1 && req > best) {
-                        best = req;
-                    }
+            if (fl->NumFeatureLevels == 0 || !fl->pFeatureLevelsRequested) return E_INVALIDARG;
+            D3D_FEATURE_LEVEL best = (D3D_FEATURE_LEVEL)0;
+            for (UINT i = 0; i < fl->NumFeatureLevels; ++i) {
+                D3D_FEATURE_LEVEL req = fl->pFeatureLevelsRequested[i];
+                if (req > 0 && req <= D3D_FEATURE_LEVEL_12_1 && req > best) {
+                    best = req;
                 }
-                if (best != 0) max_fl = best;
             }
-            fl->MaxSupportedFeatureLevel = max_fl;
+            if (best == 0) return DXGI_ERROR_UNSUPPORTED;
+            fl->MaxSupportedFeatureLevel = best;
             return S_OK;
         }
         case D3D12_FEATURE_FORMAT_SUPPORT: {
-            if (data_size < sizeof(D3D12_FEATURE_DATA_FORMAT_SUPPORT)) return E_INVALIDARG;
+            if (data_size != sizeof(D3D12_FEATURE_DATA_FORMAT_SUPPORT)) return E_INVALIDARG;
             D3D12_FEATURE_DATA_FORMAT_SUPPORT *fs = (D3D12_FEATURE_DATA_FORMAT_SUPPORT *)data;
             UINT bb = 0, bw = 1, bh = 1;
             UINT8 planes = 1;
@@ -3155,8 +3431,11 @@ static HRESULT STDMETHODCALLTYPE dev_check_feature_support(
             return S_OK;
         }
         case D3D12_FEATURE_FORMAT_INFO: {
-            if (data_size < sizeof(D3D12_FEATURE_DATA_FORMAT_INFO)) return E_INVALIDARG;
+            if (data_size != sizeof(D3D12_FEATURE_DATA_FORMAT_INFO)) return E_INVALIDARG;
             D3D12_FEATURE_DATA_FORMAT_INFO *fi = (D3D12_FEATURE_DATA_FORMAT_INFO *)data;
+            if (fi->Format == DXGI_FORMAT_R1_UNORM || (UINT)fi->Format > 132u) {
+                return E_INVALIDARG;
+            }
             UINT8 planes = 1;
             dxgi_format_layout(fi->Format, NULL, NULL, NULL, &planes, NULL, NULL);
             fi->PlaneCount = planes;
@@ -3199,7 +3478,12 @@ static HRESULT STDMETHODCALLTYPE dev_check_feature_support(
         case D3D12_FEATURE_ROOT_SIGNATURE: {
             if (data_size < sizeof(D3D12_FEATURE_DATA_ROOT_SIGNATURE)) return E_INVALIDARG;
             D3D12_FEATURE_DATA_ROOT_SIGNATURE *rs = (D3D12_FEATURE_DATA_ROOT_SIGNATURE *)data;
-            rs->HighestVersion = D3D_ROOT_SIGNATURE_VERSION_1_1;
+            if (rs->HighestVersion == 0 || (UINT)rs->HighestVersion > 3u) {
+                return E_INVALIDARG;
+            }
+            if (rs->HighestVersion > D3D_ROOT_SIGNATURE_VERSION_1_1) {
+                rs->HighestVersion = D3D_ROOT_SIGNATURE_VERSION_1_1;
+            }
             return S_OK;
         }
         case D3D12_FEATURE_D3D12_OPTIONS2: {
@@ -3401,11 +3685,12 @@ static HRESULT STDMETHODCALLTYPE dev_create_root_signature(
     Mt4D3D12Device *self = (Mt4D3D12Device *)iface;
     if (!ppv) return E_INVALIDARG;
     *ppv = NULL;
+    if (node_mask > 1u || !blob || blob_len == 0) return E_INVALIDARG;
     Mt4UnixCreateRootSignatureArgs args;
     args.device = self->handle;
     args.blob_ptr = (const uint8_t *)blob;
     args.blob_len = (uint32_t)blob_len;
-    args.node_mask = node_mask;
+    args.node_mask = node_mask ? node_mask : 1u;
     args.out_rs = 0;
     HRESULT hr = mt4_call_unix(MT4_UNIX_CREATE_ROOT_SIGNATURE, &args);
     if (FAILED(hr)) return hr;
@@ -3567,17 +3852,42 @@ static void STDMETHODCALLTYPE dev_create_rtv(
     if (desc) {
         args.format = (uint32_t)desc->Format;
         args.view_dimension = (uint32_t)desc->ViewDimension;
-        if (desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D) {
-            args.tex_most_detailed_mip = desc->Texture2D.MipSlice;
-            args.tex_plane_slice = desc->Texture2D.PlaneSlice;
-        } else if (desc->ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2DARRAY) {
-            args.tex_most_detailed_mip = desc->Texture2DArray.MipSlice;
-            args.tex_first_array_slice = desc->Texture2DArray.FirstArraySlice;
-            args.tex_array_size = desc->Texture2DArray.ArraySize;
-            args.tex_plane_slice = desc->Texture2DArray.PlaneSlice;
+        switch (desc->ViewDimension) {
+            case D3D12_RTV_DIMENSION_TEXTURE1D:
+                args.tex_most_detailed_mip = desc->Texture1D.MipSlice;
+                break;
+            case D3D12_RTV_DIMENSION_TEXTURE1DARRAY:
+                args.tex_most_detailed_mip = desc->Texture1DArray.MipSlice;
+                args.tex_first_array_slice = desc->Texture1DArray.FirstArraySlice;
+                args.tex_array_size = desc->Texture1DArray.ArraySize;
+                break;
+            case D3D12_RTV_DIMENSION_TEXTURE2D:
+                args.tex_most_detailed_mip = desc->Texture2D.MipSlice;
+                args.tex_plane_slice = desc->Texture2D.PlaneSlice;
+                break;
+            case D3D12_RTV_DIMENSION_TEXTURE2DARRAY:
+                args.tex_most_detailed_mip = desc->Texture2DArray.MipSlice;
+                args.tex_first_array_slice = desc->Texture2DArray.FirstArraySlice;
+                args.tex_array_size = desc->Texture2DArray.ArraySize;
+                args.tex_plane_slice = desc->Texture2DArray.PlaneSlice;
+                break;
+            case D3D12_RTV_DIMENSION_TEXTURE2DMS:
+                break;
+            case D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY:
+                args.tex_first_array_slice = desc->Texture2DMSArray.FirstArraySlice;
+                args.tex_array_size = desc->Texture2DMSArray.ArraySize;
+                break;
+            case D3D12_RTV_DIMENSION_TEXTURE3D:
+                args.tex_most_detailed_mip = desc->Texture3D.MipSlice;
+                args.tex_first_array_slice = desc->Texture3D.FirstWSlice;
+                args.tex_array_size = desc->Texture3D.WSize;
+                break;
+            default:
+                break;
         }
     } else {
-        args.view_dimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+        args.view_dimension = 0u;
+        args.tex_array_size = UINT32_MAX;
     }
     (void)mt4_call_unix(MT4_UNIX_CREATE_VIEW, &args);
 }
@@ -3595,15 +3905,35 @@ static void STDMETHODCALLTYPE dev_create_dsv(
     if (desc) {
         args.format = (uint32_t)desc->Format;
         args.view_dimension = (uint32_t)desc->ViewDimension;
-        if (desc->ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D) {
-            args.tex_most_detailed_mip = desc->Texture2D.MipSlice;
-        } else if (desc->ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY) {
-            args.tex_most_detailed_mip = desc->Texture2DArray.MipSlice;
-            args.tex_first_array_slice = desc->Texture2DArray.FirstArraySlice;
-            args.tex_array_size = desc->Texture2DArray.ArraySize;
+        switch (desc->ViewDimension) {
+            case D3D12_DSV_DIMENSION_TEXTURE1D:
+                args.tex_most_detailed_mip = desc->Texture1D.MipSlice;
+                break;
+            case D3D12_DSV_DIMENSION_TEXTURE1DARRAY:
+                args.tex_most_detailed_mip = desc->Texture1DArray.MipSlice;
+                args.tex_first_array_slice = desc->Texture1DArray.FirstArraySlice;
+                args.tex_array_size = desc->Texture1DArray.ArraySize;
+                break;
+            case D3D12_DSV_DIMENSION_TEXTURE2D:
+                args.tex_most_detailed_mip = desc->Texture2D.MipSlice;
+                break;
+            case D3D12_DSV_DIMENSION_TEXTURE2DARRAY:
+                args.tex_most_detailed_mip = desc->Texture2DArray.MipSlice;
+                args.tex_first_array_slice = desc->Texture2DArray.FirstArraySlice;
+                args.tex_array_size = desc->Texture2DArray.ArraySize;
+                break;
+            case D3D12_DSV_DIMENSION_TEXTURE2DMS:
+                break;
+            case D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY:
+                args.tex_first_array_slice = desc->Texture2DMSArray.FirstArraySlice;
+                args.tex_array_size = desc->Texture2DMSArray.ArraySize;
+                break;
+            default:
+                break;
         }
     } else {
-        args.view_dimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        args.view_dimension = 0u;
+        args.tex_array_size = UINT32_MAX;
     }
     (void)mt4_call_unix(MT4_UNIX_CREATE_VIEW, &args);
 }
@@ -3855,10 +4185,10 @@ static D3D12_HEAP_PROPERTIES *STDMETHODCALLTYPE dev_get_custom_heap_props(
     ID3D12Device10 *iface, D3D12_HEAP_PROPERTIES *__ret, UINT node_mask, D3D12_HEAP_TYPE type) {
     (void)iface;
     memset(__ret, 0, sizeof(*__ret));
-    __ret->Type = type;
+    __ret->Type = D3D12_HEAP_TYPE_CUSTOM;
     __ret->CPUPageProperty = (type == D3D12_HEAP_TYPE_DEFAULT)
         ? D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE
-        : D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+        : D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
     __ret->MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
     __ret->CreationNodeMask = node_mask ? node_mask : 1;
     __ret->VisibleNodeMask = node_mask ? node_mask : 1;
@@ -3876,8 +4206,12 @@ static HRESULT STDMETHODCALLTYPE dev_create_committed_resource(
     void **ppv)
 {
     Mt4D3D12Device *self = (Mt4D3D12Device *)iface;
-    if (!heap_props || !desc || !ppv) return E_INVALIDARG;
-    *ppv = NULL;
+    if (!heap_props || !desc) return E_INVALIDARG;
+    if (ppv) *ppv = NULL;
+    if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+        desc->Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR) {
+        return E_INVALIDARG;
+    }
 
     Mt4UnixCreateCommittedResourceArgs args;
     memset(&args, 0, sizeof(args));
@@ -3907,6 +4241,11 @@ static HRESULT STDMETHODCALLTYPE dev_create_committed_resource(
     HRESULT hr = mt4_call_unix(MT4_UNIX_CREATE_COMMITTED_RESOURCE, &args);
     if (FAILED(hr)) return hr;
 
+    if (!ppv) {
+        mt4_destroy_handle(args.out_resource, MT4_OBJ_RESOURCE);
+        return S_FALSE;
+    }
+
     hr = create_resource_wrapper(
         self, args.out_resource, desc, heap_props->Type, heap_flags,
         args.out_gpu_va, args.out_cpu_ptr, TRUE, NULL, riid, ppv);
@@ -3922,6 +4261,9 @@ static HRESULT STDMETHODCALLTYPE dev_create_heap(
     Mt4D3D12Device *self = (Mt4D3D12Device *)iface;
     if (!desc || !ppv) return E_INVALIDARG;
     *ppv = NULL;
+    if (desc->Properties.CreationNodeMask > 1u || desc->Properties.VisibleNodeMask > 1u) {
+        return E_INVALIDARG;
+    }
 
     Mt4UnixCreateHeapArgs args;
     memset(&args, 0, sizeof(args));
@@ -3948,6 +4290,8 @@ static HRESULT STDMETHODCALLTYPE dev_create_heap(
     iface->lpVtbl->AddRef(iface);
     h->desc = *desc;
     if (h->desc.Alignment == 0) h->desc.Alignment = 65536ull;
+    if (h->desc.Properties.CreationNodeMask == 0) h->desc.Properties.CreationNodeMask = 1u;
+    if (h->desc.Properties.VisibleNodeMask == 0) h->desc.Properties.VisibleNodeMask = 1u;
 
     hr = ((ID3D12Heap1 *)h)->lpVtbl->QueryInterface((ID3D12Heap1 *)h, riid, ppv);
     ((ID3D12Heap1 *)h)->lpVtbl->Release((ID3D12Heap1 *)h);
@@ -3998,7 +4342,7 @@ static HRESULT STDMETHODCALLTYPE dev_create_placed_resource(
 
     hr = create_resource_wrapper(
         self, args.out_resource, desc, hdesc.Properties.Type, hdesc.Flags,
-        args.out_gpu_va, args.out_cpu_ptr, TRUE, (IUnknown *)heap, riid, ppv);
+        args.out_gpu_va, args.out_cpu_ptr, TRUE, NULL, riid, ppv);
     if (FAILED(hr)) {
         mt4_destroy_handle(args.out_resource, MT4_OBJ_RESOURCE);
         return hr;
@@ -4732,8 +5076,15 @@ static HRESULT STDMETHODCALLTYPE dev_create_committed_resource3(
     const D3D12_RESOURCE_DESC1 *desc1, D3D12_BARRIER_LAYOUT initial_layout,
     const D3D12_CLEAR_VALUE *cv, ID3D12ProtectedResourceSession *prot,
     UINT32 cast_cnt, DXGI_FORMAT *cast_fmts, REFIID riid, void **ppv) {
-    (void)prot; (void)cast_cnt; (void)cast_fmts;
+    (void)prot;
     if (!desc1) return E_INVALIDARG;
+    if (cast_cnt > 0 && !cast_fmts) return E_INVALIDARG;
+    if (desc1->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (initial_layout != D3D12_BARRIER_LAYOUT_UNDEFINED) return E_INVALIDARG;
+        for (UINT32 i = 0; i < cast_cnt; ++i) {
+            if (cast_fmts[i] != DXGI_FORMAT_UNKNOWN) return E_INVALIDARG;
+        }
+    }
     D3D12_RESOURCE_DESC d0;
     desc1_to_desc0(desc1, &d0);
     return dev_create_committed_resource(
@@ -5026,8 +5377,21 @@ HRESULT WINAPI GetBehaviorValue(const char *name, UINT64 *value) {
 HRESULT WINAPI D3D12CreateDevice(
     IUnknown *pAdapter, D3D_FEATURE_LEVEL min_level, REFIID riid, void **ppDevice) {
     (void)pAdapter;
-    if (!ppDevice) return E_INVALIDARG;
-    *ppDevice = NULL;
+    if (ppDevice) *ppDevice = NULL;
+
+    if (min_level != D3D_FEATURE_LEVEL_11_0 &&
+        min_level != D3D_FEATURE_LEVEL_11_1 &&
+        min_level != D3D_FEATURE_LEVEL_12_0 &&
+        min_level != D3D_FEATURE_LEVEL_12_1) {
+        if (min_level == (D3D_FEATURE_LEVEL)0xc200) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        return E_INVALIDARG;
+    }
+
+    if (!ppDevice) {
+        return S_FALSE;
+    }
 
     Mt4UnixCreateDeviceArgs args;
     args.adapter_index = 0;

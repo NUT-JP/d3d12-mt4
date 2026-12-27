@@ -184,6 +184,7 @@ impl Mt4Engine {
             }
             x if x == Mt4ObjectKind::CommandList as u32 => {
                 if let Some(l) = self.tables.lists.remove(Handle::from_raw(handle)) {
+                    l.mark_destroyed();
                     let trackers = l.device.queue_trackers();
                     l.device.retirement.retire(&trackers, Box::new(l.clone()));
                 }
@@ -218,6 +219,16 @@ impl Mt4Engine {
                         dev.unregister_descriptor_heap(&heap);
                         if owns || devices.len() == 1 {
                             let trackers = dev.queue_trackers();
+                            for view_tex in heap.drain_textures() {
+                                let vraw = mt4_hal::Mt4Allocation::allocation_raw(&view_tex) as usize;
+                                if vraw != 0 {
+                                    dev.residency.retire_allocation(
+                                        &trackers,
+                                        vraw,
+                                        Box::new(view_tex),
+                                    );
+                                }
+                            }
                             if raw != 0 {
                                 dev.residency
                                     .retire_allocation(&trackers, raw, Box::new(heap.clone()));
@@ -347,7 +358,18 @@ impl Mt4Engine {
             .allocators
             .get(alloc)
             .ok_or_else(|| Mt4Error::InvalidArg("invalid CommandAllocator handle".into()))?;
-        let list = Arc::new(CommandListState::new(device, list_type, allocator));
+        if list_type > 3 {
+            return Err(Mt4Error::InvalidArg(format!(
+                "invalid CommandList type {list_type}"
+            )));
+        }
+        if allocator.list_type != list_type {
+            return Err(Mt4Error::InvalidArg(format!(
+                "CommandList type {list_type} != CommandAllocator type {}",
+                allocator.list_type
+            )));
+        }
+        let list = Arc::new(CommandListState::new(device, list_type, allocator)?);
         Ok(self.tables.lists.insert(list))
     }
 
@@ -580,7 +602,7 @@ impl Mt4Engine {
             .fences
             .get(fence)
             .ok_or_else(|| Mt4Error::InvalidArg("invalid Fence handle".into()))?;
-        q.wait(&f, value);
+        q.wait(&f, value)?;
         Ok(())
     }
 
@@ -623,8 +645,29 @@ impl Mt4Engine {
         } else {
             None
         };
-        let entry = build_descriptor_entry(&device.hal, args, resource)?;
-        heap.write_slot(slot_idx, entry)
+        let mut entry = build_descriptor_entry(&device.hal, args, resource)?;
+        if let Some(tex) = &entry.texture {
+            let vraw = mt4_hal::Mt4Allocation::allocation_raw(tex) as usize;
+            if vraw != 0 {
+                device.residency.add_raw_allocation(vraw);
+            }
+        }
+        if matches!(entry.kind, DescriptorKind::Rtv | DescriptorKind::Dsv) {
+            let snap_id = device.record_view_snapshot(entry.clone());
+            entry.snapshot_id = snap_id;
+        }
+        let prev = heap.swap_slot(slot_idx, entry)?;
+        if let Some(old_tex) = prev.and_then(|p| p.texture) {
+            let old_raw = mt4_hal::Mt4Allocation::allocation_raw(&old_tex) as usize;
+            if old_raw != 0 {
+                device.residency.retire_allocation(
+                    &device.queue_trackers(),
+                    old_raw,
+                    Box::new(old_tex),
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn copy_descriptors_simple(

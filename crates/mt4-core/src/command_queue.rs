@@ -134,14 +134,17 @@ impl CommandQueueState {
         epoch
     }
 
-    pub fn signal(&self, fence: &FenceState, value: u64) {
+    pub fn signal(&self, fence: &Arc<FenceState>, value: u64) {
         let _exec_guard = self.execute_lock.lock().unwrap();
-        self.hal.signal_event(&fence.event, value);
+        let epoch = self.tracker.next_epoch();
+        self.hal.signal_event(&self.tracker.event, epoch);
+        self.tracker.mark_submitted(epoch);
+        fence.queue_signal_on_tracker(&self.tracker, epoch, value);
     }
 
-    pub fn wait(&self, fence: &FenceState, value: u64) {
+    pub fn wait(&self, fence: &Arc<FenceState>, value: u64) -> Mt4Result<()> {
         let _exec_guard = self.execute_lock.lock().unwrap();
-        self.hal.wait_event(&fence.event, value);
+        fence.queue_wait(&self.device.hal, &self.hal, value)
     }
 }
 

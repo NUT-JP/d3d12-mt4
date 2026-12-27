@@ -16,8 +16,12 @@ pub const D3D12_QUERY_TYPE_OCCLUSION: u32 = 0;
 pub const D3D12_QUERY_TYPE_BINARY_OCCLUSION: u32 = 1;
 pub const D3D12_QUERY_TYPE_TIMESTAMP: u32 = 2;
 
+/// Apple AGX `MTL4CounterHeap` supports up to 4096 entries per heap; larger D3D12
+/// timestamp query heaps are transparently chunked across multiple counter heaps.
+pub const MAX_COUNTER_HEAP_CHUNK: u32 = 4096;
+
 pub enum QueryHeapBacking {
-    Timestamp(Mt4CounterHeap),
+    Timestamp(Vec<Mt4CounterHeap>),
     VisibilityBuffer(Mt4Buffer),
 }
 
@@ -37,8 +41,14 @@ impl QueryHeapState {
         }
         let backing = match heap_type {
             D3D12_QUERY_HEAP_TYPE_TIMESTAMP | D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP => {
-                let ch = device.new_counter_heap(Mt4CounterHeapType::Timestamp, count)?;
-                QueryHeapBacking::Timestamp(ch)
+                let mut chunks = Vec::new();
+                let mut remaining = count;
+                while remaining > 0 {
+                    let chunk_len = remaining.min(MAX_COUNTER_HEAP_CHUNK);
+                    chunks.push(device.new_counter_heap(Mt4CounterHeapType::Timestamp, chunk_len)?);
+                    remaining -= chunk_len;
+                }
+                QueryHeapBacking::Timestamp(chunks)
             }
             D3D12_QUERY_HEAP_TYPE_OCCLUSION | D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS => {
                 let byte_len = (count as u64).saturating_mul(8).max(8);
@@ -61,7 +71,28 @@ impl QueryHeapState {
 
     pub fn counter_heap(&self) -> Option<&Mt4CounterHeap> {
         match &self.backing {
-            QueryHeapBacking::Timestamp(ch) => Some(ch),
+            QueryHeapBacking::Timestamp(chunks) => chunks.first(),
+            _ => None,
+        }
+    }
+
+    pub fn counter_heap_slot(&self, index: u32) -> Option<(&Mt4CounterHeap, u32)> {
+        match &self.backing {
+            QueryHeapBacking::Timestamp(chunks) => {
+                if index >= self.count {
+                    return None;
+                }
+                let chunk_idx = (index / MAX_COUNTER_HEAP_CHUNK) as usize;
+                let local_idx = index % MAX_COUNTER_HEAP_CHUNK;
+                chunks.get(chunk_idx).map(|ch| (ch, local_idx))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn counter_heap_chunks(&self) -> Option<&[Mt4CounterHeap]> {
+        match &self.backing {
+            QueryHeapBacking::Timestamp(chunks) => Some(chunks.as_slice()),
             _ => None,
         }
     }

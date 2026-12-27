@@ -7,15 +7,10 @@
 #include <stdio.h>
 #include <string.h>
 
-static void mt4_write_error(NSError *err, char *err_buf, size_t err_cap) {
+static void mt4_write_cstr(const char *utf8, char *err_buf, size_t err_cap) {
     if (!err_buf || err_cap == 0) {
         return;
     }
-    if (!err) {
-        err_buf[0] = '\0';
-        return;
-    }
-    const char *utf8 = [[err localizedDescription] UTF8String];
     if (!utf8) {
         err_buf[0] = '\0';
         return;
@@ -26,6 +21,17 @@ static void mt4_write_error(NSError *err, char *err_buf, size_t err_cap) {
     }
     memcpy(err_buf, utf8, len);
     err_buf[len] = '\0';
+}
+
+static void mt4_write_error(NSError *err, char *err_buf, size_t err_cap) {
+    if (!err_buf || err_cap == 0) {
+        return;
+    }
+    if (!err) {
+        err_buf[0] = '\0';
+        return;
+    }
+    mt4_write_cstr([[err localizedDescription] UTF8String], err_buf, err_cap);
 }
 
 static inline Mt4Obj mt4_box(id obj) {
@@ -113,9 +119,14 @@ Mt4Obj mt4_device_new_buffer(Mt4Obj device, uint64_t length, uint32_t options) {
     @autoreleasepool {
         id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
         if (!dev) return NULL;
-        id<MTLBuffer> buf = [dev newBufferWithLength:(NSUInteger)length
-                                             options:(MTLResourceOptions)options];
-        return mt4_box(buf);
+        @try {
+            id<MTLBuffer> buf = [dev newBufferWithLength:(NSUInteger)length
+                                                 options:(MTLResourceOptions)options];
+            return mt4_box(buf);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
     }
 }
 
@@ -123,10 +134,15 @@ Mt4Obj mt4_device_new_buffer_with_bytes(Mt4Obj device, const void *bytes, uint64
     @autoreleasepool {
         id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
         if (!dev || !bytes) return NULL;
-        id<MTLBuffer> buf = [dev newBufferWithBytes:bytes
-                                             length:(NSUInteger)length
-                                            options:(MTLResourceOptions)options];
-        return mt4_box(buf);
+        @try {
+            id<MTLBuffer> buf = [dev newBufferWithBytes:bytes
+                                                 length:(NSUInteger)length
+                                                options:(MTLResourceOptions)options];
+            return mt4_box(buf);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
     }
 }
 
@@ -153,6 +169,40 @@ uint64_t mt4_buffer_length(Mt4Obj buffer) {
     }
 }
 
+Mt4Obj mt4_buffer_new_texture_buffer(
+    Mt4Obj buffer,
+    uint32_t pixel_format,
+    uint32_t width,
+    uint64_t offset,
+    uint32_t bytes_per_row,
+    uint32_t usage)
+{
+    @autoreleasepool {
+        id<MTLBuffer> buf = (__bridge id<MTLBuffer>)buffer;
+        if (!buf || width == 0) return NULL;
+        @try {
+            MTLPixelFormat pf = (MTLPixelFormat)pixel_format;
+            MTLTextureDescriptor *td = [MTLTextureDescriptor
+                textureBufferDescriptorWithPixelFormat:pf
+                                                 width:(NSUInteger)width
+                                       resourceOptions:[buf resourceOptions]
+                                                 usage:(MTLTextureUsage)usage];
+            NSUInteger align = [buf.device minimumLinearTextureAlignmentForPixelFormat:pf];
+            if (align == 0) align = 16;
+            NSUInteger bpr = ((NSUInteger)bytes_per_row + align - 1) & ~(align - 1);
+            if (bpr == 0) bpr = align;
+            if (offset + bpr > [buf length]) return NULL;
+            id<MTLTexture> tex = [buf newTextureWithDescriptor:td
+                                                        offset:(NSUInteger)offset
+                                                   bytesPerRow:bpr];
+            return mt4_box(tex);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
+    }
+}
+
 static MTLTextureDescriptor *mt4_make_texture_descriptor(const Mt4TextureDesc *desc) {
     MTLTextureDescriptor *td = [[MTLTextureDescriptor alloc] init];
     td.textureType = (MTLTextureType)desc->texture_type;
@@ -172,9 +222,14 @@ Mt4Obj mt4_device_new_texture(Mt4Obj device, const Mt4TextureDesc *desc) {
     @autoreleasepool {
         id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
         if (!dev || !desc) return NULL;
-        MTLTextureDescriptor *td = mt4_make_texture_descriptor(desc);
-        id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
-        return mt4_box(tex);
+        @try {
+            MTLTextureDescriptor *td = mt4_make_texture_descriptor(desc);
+            id<MTLTexture> tex = [dev newTextureWithDescriptor:td];
+            return mt4_box(tex);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
     }
 }
 
@@ -187,10 +242,14 @@ Mt4SizeAndAlign mt4_device_heap_buffer_size_and_align(Mt4Obj device, uint64_t le
         id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
         Mt4SizeAndAlign out = {0, 0};
         if (!dev) return out;
-        MTLSizeAndAlign sa = [dev heapBufferSizeAndAlignWithLength:(NSUInteger)length
-                                                           options:(MTLResourceOptions)options];
-        out.size = (uint64_t)sa.size;
-        out.align = (uint64_t)sa.align;
+        @try {
+            MTLSizeAndAlign sa = [dev heapBufferSizeAndAlignWithLength:(NSUInteger)length
+                                                               options:(MTLResourceOptions)options];
+            out.size = (uint64_t)sa.size;
+            out.align = (uint64_t)sa.align;
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
         return out;
     }
 }
@@ -200,10 +259,14 @@ Mt4SizeAndAlign mt4_device_heap_texture_size_and_align(Mt4Obj device, const Mt4T
         id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
         Mt4SizeAndAlign out = {0, 0};
         if (!dev || !desc) return out;
-        MTLTextureDescriptor *td = mt4_make_texture_descriptor(desc);
-        MTLSizeAndAlign sa = [dev heapTextureSizeAndAlignWithDescriptor:td];
-        out.size = (uint64_t)sa.size;
-        out.align = (uint64_t)sa.align;
+        @try {
+            MTLTextureDescriptor *td = mt4_make_texture_descriptor(desc);
+            MTLSizeAndAlign sa = [dev heapTextureSizeAndAlignWithDescriptor:td];
+            out.size = (uint64_t)sa.size;
+            out.align = (uint64_t)sa.align;
+        } @catch (NSException *ex) {
+            (void)ex;
+        }
         return out;
     }
 }
@@ -212,14 +275,19 @@ Mt4Obj mt4_device_new_heap(Mt4Obj device, const Mt4HeapDesc *desc) {
     @autoreleasepool {
         id<MTLDevice> dev = (__bridge id<MTLDevice>)device;
         if (!dev || !desc || desc->size == 0) return NULL;
-        MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
-        hd.size = (NSUInteger)desc->size;
-        hd.storageMode = (MTLStorageMode)desc->storage_mode;
-        hd.cpuCacheMode = (MTLCPUCacheMode)desc->cpu_cache_mode;
-        hd.hazardTrackingMode = (MTLHazardTrackingMode)desc->hazard_tracking_mode;
-        hd.type = (MTLHeapType)desc->heap_type;
-        id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
-        return mt4_box(heap);
+        @try {
+            MTLHeapDescriptor *hd = [[MTLHeapDescriptor alloc] init];
+            hd.size = (NSUInteger)desc->size;
+            hd.storageMode = (MTLStorageMode)desc->storage_mode;
+            hd.cpuCacheMode = (MTLCPUCacheMode)desc->cpu_cache_mode;
+            hd.hazardTrackingMode = (MTLHazardTrackingMode)desc->hazard_tracking_mode;
+            hd.type = (MTLHeapType)desc->heap_type;
+            id<MTLHeap> heap = [dev newHeapWithDescriptor:hd];
+            return mt4_box(heap);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
     }
 }
 
@@ -255,8 +323,13 @@ Mt4Obj mt4_heap_new_buffer(Mt4Obj heap, uint64_t length, uint32_t options) {
     @autoreleasepool {
         id<MTLHeap> h = (__bridge id<MTLHeap>)heap;
         if (!h) return NULL;
-        id<MTLBuffer> buf = [h newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options];
-        return mt4_box(buf);
+        @try {
+            id<MTLBuffer> buf = [h newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options];
+            return mt4_box(buf);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
     }
 }
 
@@ -264,10 +337,15 @@ Mt4Obj mt4_heap_new_buffer_at_offset(Mt4Obj heap, uint64_t length, uint32_t opti
     @autoreleasepool {
         id<MTLHeap> h = (__bridge id<MTLHeap>)heap;
         if (!h) return NULL;
-        id<MTLBuffer> buf = [h newBufferWithLength:(NSUInteger)length
-                                           options:(MTLResourceOptions)options
-                                            offset:(NSUInteger)offset];
-        return mt4_box(buf);
+        @try {
+            id<MTLBuffer> buf = [h newBufferWithLength:(NSUInteger)length
+                                               options:(MTLResourceOptions)options
+                                                offset:(NSUInteger)offset];
+            return mt4_box(buf);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
     }
 }
 
@@ -275,9 +353,14 @@ Mt4Obj mt4_heap_new_texture(Mt4Obj heap, const Mt4TextureDesc *desc) {
     @autoreleasepool {
         id<MTLHeap> h = (__bridge id<MTLHeap>)heap;
         if (!h || !desc) return NULL;
-        MTLTextureDescriptor *td = mt4_make_texture_descriptor(desc);
-        id<MTLTexture> tex = [h newTextureWithDescriptor:td];
-        return mt4_box(tex);
+        @try {
+            MTLTextureDescriptor *td = mt4_make_texture_descriptor(desc);
+            id<MTLTexture> tex = [h newTextureWithDescriptor:td];
+            return mt4_box(tex);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
     }
 }
 
@@ -285,9 +368,14 @@ Mt4Obj mt4_heap_new_texture_at_offset(Mt4Obj heap, const Mt4TextureDesc *desc, u
     @autoreleasepool {
         id<MTLHeap> h = (__bridge id<MTLHeap>)heap;
         if (!h || !desc) return NULL;
-        MTLTextureDescriptor *td = mt4_make_texture_descriptor(desc);
-        id<MTLTexture> tex = [h newTextureWithDescriptor:td offset:(NSUInteger)offset];
-        return mt4_box(tex);
+        @try {
+            MTLTextureDescriptor *td = mt4_make_texture_descriptor(desc);
+            id<MTLTexture> tex = [h newTextureWithDescriptor:td offset:(NSUInteger)offset];
+            return mt4_box(tex);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
     }
 }
 
@@ -303,11 +391,16 @@ Mt4Obj mt4_texture_new_view(
     @autoreleasepool {
         id<MTLTexture> tex = (__bridge id<MTLTexture>)texture;
         if (!tex) return NULL;
-        id<MTLTexture> view = [tex newTextureViewWithPixelFormat:(MTLPixelFormat)pixel_format
-                                                    textureType:(MTLTextureType)texture_type
-                                                         levels:NSMakeRange(mip_start, mip_count)
-                                                         slices:NSMakeRange(slice_start, slice_count)];
-        return mt4_box(view);
+        @try {
+            id<MTLTexture> view = [tex newTextureViewWithPixelFormat:(MTLPixelFormat)pixel_format
+                                                        textureType:(MTLTextureType)texture_type
+                                                             levels:NSMakeRange(mip_start, mip_count)
+                                                             slices:NSMakeRange(slice_start, slice_count)];
+            return mt4_box(view);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
     }
 }
 
@@ -463,6 +556,35 @@ bool mt4_shared_event_wait(Mt4Obj event, uint64_t value, uint64_t timeout_ms) {
         id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)event;
         if (!ev) return false;
         return [ev waitUntilSignaledValue:value timeoutMS:timeout_ms];
+    }
+}
+
+static MTLSharedEventListener *mt4_shared_event_listener(void) {
+    static MTLSharedEventListener *listener = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INTERACTIVE, 0);
+        dispatch_queue_t q = dispatch_queue_create("d3d12.mt4.shared_event_listener", attr);
+        listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:q];
+    });
+    return listener;
+}
+
+void mt4_shared_event_notify(Mt4Obj event, uint64_t value, Mt4SharedEventNotifyFn cb, void *ctx) {
+    @autoreleasepool {
+        if (!cb) return;
+        id<MTLSharedEvent> ev = (__bridge id<MTLSharedEvent>)event;
+        if (!ev) {
+            cb(ctx, 0);
+            return;
+        }
+        [ev notifyListener:mt4_shared_event_listener()
+                   atValue:value
+                     block:^(id<MTLSharedEvent> _Nonnull e, uint64_t val) {
+                         (void)e;
+                         cb(ctx, val);
+                     }];
     }
 }
 
@@ -716,6 +838,9 @@ Mt4Obj mt4_command_buffer_render_encoder(Mt4Obj cmd_buf, const Mt4RenderPassDesc
         if (desc->render_target_height > 0) {
             rp.renderTargetHeight = (NSUInteger)desc->render_target_height;
         }
+        if (desc->render_target_array_length > 0) {
+            rp.renderTargetArrayLength = (NSUInteger)desc->render_target_array_length;
+        }
         if (desc->default_raster_sample_count > 0) {
             rp.defaultRasterSampleCount = (NSUInteger)desc->default_raster_sample_count;
         }
@@ -725,10 +850,15 @@ Mt4Obj mt4_command_buffer_render_encoder(Mt4Obj cmd_buf, const Mt4RenderPassDesc
         rp.visibilityResultType = (MTLVisibilityResultType)desc->visibility_result_type;
         rp.supportColorAttachmentMapping = desc->support_color_attachment_mapping;
 
-        id<MTL4RenderCommandEncoder> enc = (options == 0)
-            ? [cb renderCommandEncoderWithDescriptor:rp]
-            : [cb renderCommandEncoderWithDescriptor:rp options:(MTL4RenderEncoderOptions)options];
-        return mt4_box(enc);
+        @try {
+            id<MTL4RenderCommandEncoder> enc = (options == 0)
+                ? [cb renderCommandEncoderWithDescriptor:rp]
+                : [cb renderCommandEncoderWithDescriptor:rp options:(MTL4RenderEncoderOptions)options];
+            return mt4_box(enc);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
     }
 }
 
@@ -738,6 +868,80 @@ Mt4Obj mt4_command_buffer_compute_encoder(Mt4Obj cmd_buf) {
         if (!cb) return NULL;
         id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
         return mt4_box(enc);
+    }
+}
+
+bool mt4_command_buffer_resolve_texture(
+    Mt4Obj cmd_buf,
+    Mt4Obj src_tex,
+    uint32_t src_level,
+    uint32_t src_slice,
+    Mt4Obj dst_tex,
+    uint32_t dst_level,
+    uint32_t dst_slice)
+{
+    @autoreleasepool {
+        id<MTL4CommandBuffer> cb = (__bridge id<MTL4CommandBuffer>)cmd_buf;
+        id<MTLTexture> st = (__bridge id<MTLTexture>)src_tex;
+        id<MTLTexture> dt = (__bridge id<MTLTexture>)dst_tex;
+        if (!cb || !st || !dt) return false;
+        @try {
+            MTL4RenderPassDescriptor *rp = [[MTL4RenderPassDescriptor alloc] init];
+            MTLPixelFormat pf = st.pixelFormat;
+            BOOL is_depth = (pf == MTLPixelFormatDepth16Unorm ||
+                             pf == MTLPixelFormatDepth32Float ||
+                             pf == MTLPixelFormatDepth24Unorm_Stencil8 ||
+                             pf == MTLPixelFormatDepth32Float_Stencil8);
+            BOOL has_stencil = (pf == MTLPixelFormatDepth24Unorm_Stencil8 ||
+                                pf == MTLPixelFormatDepth32Float_Stencil8);
+            if (is_depth) {
+                MTLRenderPassDepthAttachmentDescriptor *da = rp.depthAttachment;
+                da.texture = st;
+                da.level = (NSUInteger)src_level;
+                da.slice = (NSUInteger)src_slice;
+                da.resolveTexture = dt;
+                da.resolveLevel = (NSUInteger)dst_level;
+                da.resolveSlice = (NSUInteger)dst_slice;
+                da.depthResolveFilter = MTLMultisampleDepthResolveFilterSample0;
+                da.loadAction = MTLLoadActionLoad;
+                da.storeAction = MTLStoreActionMultisampleResolve;
+                if (has_stencil) {
+                    MTLRenderPassStencilAttachmentDescriptor *sa = rp.stencilAttachment;
+                    sa.texture = st;
+                    sa.level = (NSUInteger)src_level;
+                    sa.slice = (NSUInteger)src_slice;
+                    sa.resolveTexture = dt;
+                    sa.resolveLevel = (NSUInteger)dst_level;
+                    sa.resolveSlice = (NSUInteger)dst_slice;
+                    sa.stencilResolveFilter = MTLMultisampleStencilResolveFilterSample0;
+                    sa.loadAction = MTLLoadActionLoad;
+                    sa.storeAction = MTLStoreActionMultisampleResolve;
+                }
+            } else {
+                MTLRenderPassColorAttachmentDescriptor *att = rp.colorAttachments[0];
+                att.texture = st;
+                att.level = (NSUInteger)src_level;
+                att.slice = (NSUInteger)src_slice;
+                att.resolveTexture = dt;
+                att.resolveLevel = (NSUInteger)dst_level;
+                att.resolveSlice = (NSUInteger)dst_slice;
+                att.loadAction = MTLLoadActionLoad;
+                att.storeAction = MTLStoreActionMultisampleResolve;
+            }
+            id<MTL4RenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+            if (!enc) return false;
+            [enc barrierAfterQueueStages:MTLStageAll
+                            beforeStages:MTLStageVertex | MTLStageFragment
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+            [enc barrierAfterStages:MTLStageFragment
+                  beforeQueueStages:MTLStageAll
+                  visibilityOptions:MTL4VisibilityOptionDevice];
+            [enc endEncoding];
+            return true;
+        } @catch (NSException *ex) {
+            (void)ex;
+            return false;
+        }
     }
 }
 
@@ -1138,6 +1342,38 @@ void mt4_compute_encoder_copy_buffer_to_texture(
     }
 }
 
+void mt4_compute_encoder_copy_buffer_to_texture_options(
+    Mt4Obj encoder,
+    Mt4Obj src_buf,
+    uint64_t src_offset,
+    uint32_t src_bytes_per_row,
+    uint32_t src_bytes_per_image,
+    Mt4Size src_size,
+    Mt4Obj dst_tex,
+    uint32_t dst_slice,
+    uint32_t dst_level,
+    Mt4Origin dst_origin,
+    uint32_t blit_options)
+{
+    @autoreleasepool {
+        id<MTL4ComputeCommandEncoder> enc = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+        id<MTLBuffer> sb = (__bridge id<MTLBuffer>)src_buf;
+        id<MTLTexture> dt = (__bridge id<MTLTexture>)dst_tex;
+        if (enc && sb && dt) {
+            [enc copyFromBuffer:sb
+                   sourceOffset:(NSUInteger)src_offset
+              sourceBytesPerRow:(NSUInteger)src_bytes_per_row
+            sourceBytesPerImage:(NSUInteger)src_bytes_per_image
+                     sourceSize:MTLSizeMake(src_size.width, src_size.height, src_size.depth)
+                      toTexture:dt
+               destinationSlice:(NSUInteger)dst_slice
+               destinationLevel:(NSUInteger)dst_level
+              destinationOrigin:MTLOriginMake(dst_origin.x, dst_origin.y, dst_origin.z)
+                        options:(MTLBlitOption)blit_options];
+        }
+    }
+}
+
 void mt4_compute_encoder_copy_texture_to_buffer(
     Mt4Obj encoder,
     Mt4Obj src_tex,
@@ -1164,6 +1400,38 @@ void mt4_compute_encoder_copy_texture_to_buffer(
                destinationOffset:(NSUInteger)dst_offset
           destinationBytesPerRow:(NSUInteger)dst_bytes_per_row
         destinationBytesPerImage:(NSUInteger)dst_bytes_per_image];
+        }
+    }
+}
+
+void mt4_compute_encoder_copy_texture_to_buffer_options(
+    Mt4Obj encoder,
+    Mt4Obj src_tex,
+    uint32_t src_slice,
+    uint32_t src_level,
+    Mt4Origin src_origin,
+    Mt4Size src_size,
+    Mt4Obj dst_buf,
+    uint64_t dst_offset,
+    uint32_t dst_bytes_per_row,
+    uint32_t dst_bytes_per_image,
+    uint32_t blit_options)
+{
+    @autoreleasepool {
+        id<MTL4ComputeCommandEncoder> enc = (__bridge id<MTL4ComputeCommandEncoder>)encoder;
+        id<MTLTexture> st = (__bridge id<MTLTexture>)src_tex;
+        id<MTLBuffer> db = (__bridge id<MTLBuffer>)dst_buf;
+        if (enc && st && db) {
+            [enc copyFromTexture:st
+                     sourceSlice:(NSUInteger)src_slice
+                     sourceLevel:(NSUInteger)src_level
+                    sourceOrigin:MTLOriginMake(src_origin.x, src_origin.y, src_origin.z)
+                      sourceSize:MTLSizeMake(src_size.width, src_size.height, src_size.depth)
+                        toBuffer:db
+               destinationOffset:(NSUInteger)dst_offset
+          destinationBytesPerRow:(NSUInteger)dst_bytes_per_row
+        destinationBytesPerImage:(NSUInteger)dst_bytes_per_image
+                         options:(MTLBlitOption)blit_options];
         }
     }
 }
@@ -1612,14 +1880,19 @@ Mt4Obj mt4_compiler_new_compute_pipeline(
 
         MTL4CompilerTaskOptions *opts = mt4_make_task_options(lookup_archives, archive_count);
         NSError *err = nil;
-        id<MTLComputePipelineState> pso = [comp newComputePipelineStateWithDescriptor:pd
-                                                                compilerTaskOptions:opts
-                                                                              error:&err];
-        if (!pso) {
-            mt4_write_error(err, err_buf, err_cap);
+        @try {
+            id<MTLComputePipelineState> pso = [comp newComputePipelineStateWithDescriptor:pd
+                                                                    compilerTaskOptions:opts
+                                                                                  error:&err];
+            if (!pso) {
+                mt4_write_error(err, err_buf, err_cap);
+                return NULL;
+            }
+            return mt4_box(pso);
+        } @catch (NSException *ex) {
+            mt4_write_cstr([[ex reason] UTF8String], err_buf, err_cap);
             return NULL;
         }
-        return mt4_box(pso);
     }
 }
 
@@ -1720,14 +1993,19 @@ Mt4Obj mt4_compiler_new_render_pipeline(
 
         MTL4CompilerTaskOptions *opts = mt4_make_task_options(lookup_archives, archive_count);
         NSError *err = nil;
-        id<MTLRenderPipelineState> pso = [comp newRenderPipelineStateWithDescriptor:rpd
-                                                              compilerTaskOptions:opts
-                                                                            error:&err];
-        if (!pso) {
-            mt4_write_error(err, err_buf, err_cap);
+        @try {
+            id<MTLRenderPipelineState> pso = [comp newRenderPipelineStateWithDescriptor:rpd
+                                                                  compilerTaskOptions:opts
+                                                                                error:&err];
+            if (!pso) {
+                mt4_write_error(err, err_buf, err_cap);
+                return NULL;
+            }
+            return mt4_box(pso);
+        } @catch (NSException *ex) {
+            mt4_write_cstr([[ex reason] UTF8String], err_buf, err_cap);
             return NULL;
         }
-        return mt4_box(pso);
     }
 }
 

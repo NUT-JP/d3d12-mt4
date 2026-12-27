@@ -2,8 +2,8 @@
 
 use mt4_wire::{
     CmdCopyBufferRegion, CmdCopyTextureRegion, CmdDispatch, CmdDrawIndexedInstanced,
-    CmdDrawInstanced, CmdExecuteIndirect, CmdResolveQueryData, ScissorWire, VertexBufferViewWire,
-    ViewportWire,
+    CmdDrawInstanced, CmdExecuteIndirect, CmdResolveQueryData, CmdResolveSubresource, ScissorWire,
+    VertexBufferViewWire, ViewportWire,
 };
 
 use crate::barrier::{
@@ -240,6 +240,13 @@ pub enum ComputeCmd {
         index: u32,
     },
     ResolveQueryData(CmdResolveQueryData),
+    ClearUnorderedAccessView {
+        resource: u64,
+        cpu_handle: u64,
+        values: [u32; 4],
+        is_float: bool,
+        rects: Vec<ScissorWire>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -279,6 +286,7 @@ pub enum CompiledPass {
     Render(CompiledRenderPass),
     Compute(CompiledComputePass),
     WriteTimestamp { query_heap: u64, index: u32 },
+    ResolveSubresource(CmdResolveSubresource),
 }
 
 fn upsert_root_binding(bindings: &mut Vec<(u32, RootBindingValue)>, param: u32, val: RootBindingValue) {
@@ -393,6 +401,12 @@ struct PassBuilder<'a> {
 
     pending_after_queue: Option<(Mt4Stages, Mt4Stages, bool)>,
     pending_split_barriers: Vec<(u64, u32, Mt4Stages, Mt4Stages, bool)>,
+    active_copy_writes: Vec<(u64, u64, u64)>,
+    active_copy_reads: Vec<(u64, u64, u64)>,
+}
+
+fn ranges_overlap(a: (u64, u64, u64), b: (u64, u64, u64)) -> bool {
+    a.0 == b.0 && a.1 < b.2 && b.1 < a.2
 }
 
 impl<'a> PassBuilder<'a> {
@@ -413,6 +427,8 @@ impl<'a> PassBuilder<'a> {
             pending_compute_cmds: Vec::new(),
             pending_after_queue: None,
             pending_split_barriers: Vec::new(),
+            active_copy_writes: Vec::new(),
+            active_copy_reads: Vec::new(),
         }
     }
 
@@ -481,6 +497,8 @@ impl<'a> PassBuilder<'a> {
 
     fn flush_open_compute(&mut self) {
         self.pending_compute_cmds.clear();
+        self.active_copy_writes.clear();
+        self.active_copy_reads.clear();
         if let Some(cp) = self.open_compute.take() {
             self.passes.push(CompiledPass::Compute(cp));
         }
@@ -865,6 +883,12 @@ impl<'a> PassBuilder<'a> {
             } else {
                 cp.commands.push(ComputeCmd::Barrier(new_barrier));
             }
+            if new_barrier.after_stages.intersects(Mt4Stages::BLIT)
+                && new_barrier.before_stages.intersects(Mt4Stages::BLIT)
+            {
+                self.active_copy_writes.clear();
+                self.active_copy_reads.clear();
+            }
             if !before_render {
                 return;
             }
@@ -1239,10 +1263,63 @@ impl<'a> PassBuilder<'a> {
                 let cp = self.ensure_open_compute();
                 cp.commands.push(ComputeCmd::ResolveQueryData(r));
             }
-            DecodedCmd::CopyBufferRegion(c) => {
+            DecodedCmd::ClearUnorderedAccessView {
+                resource,
+                cpu_handle,
+                values,
+                is_float,
+                rects,
+            } => {
                 self.flush_open_render();
                 let cp = self.ensure_open_compute();
+                cp.commands.push(ComputeCmd::ClearUnorderedAccessView {
+                    resource,
+                    cpu_handle,
+                    values,
+                    is_float,
+                    rects,
+                });
+            }
+            DecodedCmd::ResolveSubresource(r) => {
+                self.flush_open_render();
+                self.flush_open_compute();
+                self.flush_all_pending_clears();
+                self.passes.push(CompiledPass::ResolveSubresource(r));
+                self.timeline.push(TimelineEvent::CopyTexture {
+                    src_res: if r.src != 0 { Some(r.src) } else { None },
+                });
+            }
+            DecodedCmd::CopyBufferRegion(c) => {
+                self.flush_open_render();
+                let dst_range = (c.dst, c.dst_off, c.dst_off.saturating_add(c.num_bytes));
+                let src_range = (c.src, c.src_off, c.src_off.saturating_add(c.num_bytes));
+                let needs_hazard_barrier = c.num_bytes > 0
+                    && (self
+                        .active_copy_writes
+                        .iter()
+                        .any(|&w| ranges_overlap(w, dst_range) || ranges_overlap(w, src_range))
+                        || self
+                            .active_copy_reads
+                            .iter()
+                            .any(|&r| ranges_overlap(r, dst_range)));
+                let cp = self.ensure_open_compute();
+                if needs_hazard_barrier {
+                    cp.commands.push(ComputeCmd::Barrier(Mt4Barrier {
+                        scope: BarrierScope::IntraEncoder,
+                        after_stages: Mt4Stages::BLIT,
+                        before_stages: Mt4Stages::BLIT,
+                        visibility_device: false,
+                    }));
+                }
                 cp.commands.push(ComputeCmd::CopyBufferRegion(c));
+                if needs_hazard_barrier {
+                    self.active_copy_writes.clear();
+                    self.active_copy_reads.clear();
+                }
+                if c.num_bytes > 0 {
+                    self.active_copy_writes.push(dst_range);
+                    self.active_copy_reads.push(src_range);
+                }
             }
             DecodedCmd::CopyTextureRegion(c) => {
                 self.flush_open_render();
@@ -1436,7 +1513,8 @@ impl<'a> PassBuilder<'a> {
                                 visibility_device: vis,
                             }));
                         }
-                        CompiledPass::WriteTimestamp { .. } => {}
+                        CompiledPass::WriteTimestamp { .. }
+                        | CompiledPass::ResolveSubresource(_) => {}
                     }
                 }
             }

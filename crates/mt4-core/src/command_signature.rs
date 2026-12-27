@@ -182,4 +182,17 @@ impl CommandSignatureState {
             IndirectActionKind::Draw | IndirectActionKind::DrawIndexed
         )
     }
+
+    #[inline]
+    pub fn has_root_state_args(&self) -> bool {
+        self.arguments.iter().any(|a| {
+            matches!(
+                a.kind,
+                IndirectArgKind::Constant { .. }
+                    | IndirectArgKind::Cbv { .. }
+                    | IndirectArgKind::Srv { .. }
+                    | IndirectArgKind::Uav { .. }
+            )
+        })
+    }
 }

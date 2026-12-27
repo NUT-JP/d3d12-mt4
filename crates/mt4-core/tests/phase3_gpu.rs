@@ -3,8 +3,8 @@ use core::mem::size_of;
 
 use mt4_core::{
     Mt4Engine, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-    D3D12_HEAP_FLAG_DENY_BUFFERS, D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES, D3D12_HEAP_TYPE_DEFAULT,
-    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+    D3D12_HEAP_FLAG_DENY_BUFFERS, D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES, D3D12_HEAP_TYPE_CUSTOM,
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
     D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
     D3D12_QUERY_HEAP_TYPE_OCCLUSION, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
     D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION, D3D12_QUERY_TYPE_TIMESTAMP,
@@ -178,8 +178,8 @@ fn heap_and_placed_resources_buffer_and_texture_gpu_roundtrip() {
         alignment: 65536,
         heap_type: D3D12_HEAP_TYPE_DEFAULT,
         heap_flags: D3D12_HEAP_FLAG_DENY_BUFFERS,
-        cpu_page_property: 1,
-        memory_pool: 1,
+        cpu_page_property: 0,
+        memory_pool: 0,
         out_heap: 0,
     };
     assert_eq!(
@@ -244,8 +244,8 @@ fn heap_and_placed_resources_buffer_and_texture_gpu_roundtrip() {
         alignment: 65536,
         heap_type: D3D12_HEAP_TYPE_DEFAULT,
         heap_flags: 0,
-        cpu_page_property: 1,
-        memory_pool: 1,
+        cpu_page_property: 0,
+        memory_pool: 0,
         out_heap: 0,
     };
     assert_eq!(
@@ -279,8 +279,8 @@ fn heap_and_placed_resources_buffer_and_texture_gpu_roundtrip() {
         alignment: 65536,
         heap_type: D3D12_HEAP_TYPE_UPLOAD,
         heap_flags: 0,
-        cpu_page_property: 2,
-        memory_pool: 1,
+        cpu_page_property: 0,
+        memory_pool: 0,
         out_heap: 0,
     };
     assert_eq!(
@@ -623,7 +623,8 @@ fragment float4 fs_ind(VsOut in [[stage_in]]) {
         stencil_enable: 0,
         stencil_read_mask: 0xff,
         stencil_write_mask: 0xff,
-        _pad_st: [0; 2],
+        has_stream_output: 0,
+        _pad_st: [0; 1],
         blend_enable: [0; 8],
         src_blend: [2; 8],
         dst_blend: [1; 8],
@@ -643,7 +644,11 @@ fragment float4 fs_ind(VsOut in [[stage_in]]) {
     let make_shared_buf = |bytes: u64, flags: u32| -> UnixCreateCommittedResourceArgs {
         let mut a = UnixCreateCommittedResourceArgs {
             device,
-            heap_type: D3D12_HEAP_TYPE_UPLOAD,
+            heap_type: if (flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 {
+                D3D12_HEAP_TYPE_CUSTOM
+            } else {
+                D3D12_HEAP_TYPE_UPLOAD
+            },
             heap_flags: 0,
             dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             resource_flags: flags,
@@ -1278,7 +1283,8 @@ fragment float4 fs_white() {
         stencil_enable: 0,
         stencil_read_mask: 0xff,
         stencil_write_mask: 0xff,
-        _pad_st: [0; 2],
+        has_stream_output: 0,
+        _pad_st: [0; 1],
         blend_enable: [0; 8],
         src_blend: [2; 8],
         dst_blend: [1; 8],

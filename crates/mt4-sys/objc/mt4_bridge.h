@@ -178,6 +178,7 @@ typedef struct Mt4RenderPassDesc {
     Mt4StencilAttachmentDesc stencil_attachment;
     uint32_t render_target_width;
     uint32_t render_target_height;
+    uint32_t render_target_array_length;
     uint32_t default_raster_sample_count;
     Mt4Obj visibility_result_buffer;
     uint32_t visibility_result_type;
@@ -253,6 +254,13 @@ Mt4Obj mt4_device_new_buffer_with_bytes(Mt4Obj device, const void *bytes, uint64
 uint64_t mt4_buffer_gpu_address(Mt4Obj buffer);
 void *mt4_buffer_contents(Mt4Obj buffer);
 uint64_t mt4_buffer_length(Mt4Obj buffer);
+Mt4Obj mt4_buffer_new_texture_buffer(
+    Mt4Obj buffer,
+    uint32_t pixel_format,
+    uint32_t width,
+    uint64_t offset,
+    uint32_t bytes_per_row,
+    uint32_t usage);
 
 /* MTLHeap */
 Mt4SizeAndAlign mt4_device_heap_buffer_size_and_align(Mt4Obj device, uint64_t length, uint32_t options);
@@ -291,10 +299,12 @@ Mt4Obj mt4_device_new_library_with_source(Mt4Obj device, const char *source, cha
 Mt4Obj mt4_device_new_library_with_data(Mt4Obj device, const void *bytes, size_t len, char *err_buf, size_t err_cap);
 
 /* SharedEvent & Fence */
+typedef void (*Mt4SharedEventNotifyFn)(void *ctx, uint64_t value);
 Mt4Obj mt4_device_new_shared_event(Mt4Obj device);
 uint64_t mt4_shared_event_signaled_value(Mt4Obj event);
 void mt4_shared_event_set_signaled_value(Mt4Obj event, uint64_t value);
 bool mt4_shared_event_wait(Mt4Obj event, uint64_t value, uint64_t timeout_ms);
+void mt4_shared_event_notify(Mt4Obj event, uint64_t value, Mt4SharedEventNotifyFn cb, void *ctx);
 Mt4Obj mt4_device_new_fence(Mt4Obj device);
 
 /* ResidencySet */
@@ -319,6 +329,14 @@ void mt4_command_buffer_end(Mt4Obj cmd_buf);
 void mt4_command_buffer_use_residency_set(Mt4Obj cmd_buf, Mt4Obj set);
 void mt4_command_buffer_use_residency_sets(Mt4Obj cmd_buf, const Mt4Obj *sets, size_t count);
 Mt4Obj mt4_command_buffer_render_encoder(Mt4Obj cmd_buf, const Mt4RenderPassDesc *desc, uint32_t options);
+bool mt4_command_buffer_resolve_texture(
+    Mt4Obj cmd_buf,
+    Mt4Obj src_tex,
+    uint32_t src_level,
+    uint32_t src_slice,
+    Mt4Obj dst_tex,
+    uint32_t dst_level,
+    uint32_t dst_slice);
 Mt4Obj mt4_command_buffer_compute_encoder(Mt4Obj cmd_buf);
 void mt4_command_buffer_write_timestamp(Mt4Obj cmd_buf, Mt4Obj counter_heap, uint32_t index);
 void mt4_command_buffer_resolve_counter_heap(
@@ -377,6 +395,18 @@ void mt4_compute_encoder_copy_buffer_to_texture(
     uint32_t dst_slice,
     uint32_t dst_level,
     Mt4Origin dst_origin);
+void mt4_compute_encoder_copy_buffer_to_texture_options(
+    Mt4Obj encoder,
+    Mt4Obj src_buf,
+    uint64_t src_offset,
+    uint32_t src_bytes_per_row,
+    uint32_t src_bytes_per_image,
+    Mt4Size src_size,
+    Mt4Obj dst_tex,
+    uint32_t dst_slice,
+    uint32_t dst_level,
+    Mt4Origin dst_origin,
+    uint32_t blit_options);
 void mt4_compute_encoder_copy_texture_to_buffer(
     Mt4Obj encoder,
     Mt4Obj src_tex,
@@ -388,6 +418,18 @@ void mt4_compute_encoder_copy_texture_to_buffer(
     uint64_t dst_offset,
     uint32_t dst_bytes_per_row,
     uint32_t dst_bytes_per_image);
+void mt4_compute_encoder_copy_texture_to_buffer_options(
+    Mt4Obj encoder,
+    Mt4Obj src_tex,
+    uint32_t src_slice,
+    uint32_t src_level,
+    Mt4Origin src_origin,
+    Mt4Size src_size,
+    Mt4Obj dst_buf,
+    uint64_t dst_offset,
+    uint32_t dst_bytes_per_row,
+    uint32_t dst_bytes_per_image,
+    uint32_t blit_options);
 void mt4_compute_encoder_copy_texture_to_texture(
     Mt4Obj encoder,
     Mt4Obj src_tex,

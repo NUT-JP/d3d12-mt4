@@ -167,14 +167,12 @@ pub fn stages_from_legacy_state(state: u32) -> Mt4Stages {
     if state & D3D12_STATE_INDIRECT_ARGUMENT != 0 {
         s |= Mt4Stages::VERTEX | Mt4Stages::DISPATCH;
     }
-    if state
-        & (D3D12_STATE_COPY_DEST
-            | D3D12_STATE_COPY_SOURCE
-            | D3D12_STATE_RESOLVE_DEST
-            | D3D12_STATE_RESOLVE_SOURCE)
-        != 0
-    {
+    if state & (D3D12_STATE_COPY_DEST | D3D12_STATE_COPY_SOURCE) != 0 {
         s |= Mt4Stages::BLIT;
+    }
+    if state & (D3D12_STATE_RESOLVE_DEST | D3D12_STATE_RESOLVE_SOURCE) != 0 {
+        // ResolveSubresource runs in a Metal render pass (MTLStoreActionMultisampleResolve).
+        s |= Mt4Stages::FRAGMENT | Mt4Stages::BLIT;
     }
     if state & D3D12_STATE_RAYTRACING_AS != 0 {
         s |= Mt4Stages::ACCEL_STRUCT;
@@ -342,8 +340,11 @@ pub fn stages_from_barrier_sync(sync: u32) -> Mt4Stages {
     if real_sync & D3D12_BARRIER_SYNC_COMPUTE_SHADING != 0 {
         s |= Mt4Stages::DISPATCH;
     }
-    if real_sync & (D3D12_BARRIER_SYNC_COPY | D3D12_BARRIER_SYNC_RESOLVE) != 0 {
+    if real_sync & D3D12_BARRIER_SYNC_COPY != 0 {
         s |= Mt4Stages::BLIT;
+    }
+    if real_sync & D3D12_BARRIER_SYNC_RESOLVE != 0 {
+        s |= Mt4Stages::FRAGMENT | Mt4Stages::BLIT;
     }
     if real_sync
         & (D3D12_BARRIER_SYNC_RAYTRACING | D3D12_BARRIER_SYNC_BUILD_AS | D3D12_BARRIER_SYNC_COPY_AS)
@@ -401,14 +402,11 @@ pub fn stages_from_barrier_access(access: u32) -> Mt4Stages {
     if access & D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT != 0 {
         s |= Mt4Stages::VERTEX | Mt4Stages::DISPATCH;
     }
-    if access
-        & (D3D12_BARRIER_ACCESS_COPY_DEST
-            | D3D12_BARRIER_ACCESS_COPY_SOURCE
-            | D3D12_BARRIER_ACCESS_RESOLVE_DEST
-            | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE)
-        != 0
-    {
+    if access & (D3D12_BARRIER_ACCESS_COPY_DEST | D3D12_BARRIER_ACCESS_COPY_SOURCE) != 0 {
         s |= Mt4Stages::BLIT;
+    }
+    if access & (D3D12_BARRIER_ACCESS_RESOLVE_DEST | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE) != 0 {
+        s |= Mt4Stages::FRAGMENT | Mt4Stages::BLIT;
     }
     if access & (D3D12_BARRIER_ACCESS_RT_AS_READ | D3D12_BARRIER_ACCESS_RT_AS_WRITE) != 0 {
         s |= Mt4Stages::ACCEL_STRUCT;
@@ -479,8 +477,24 @@ fn enhanced_entry_stages_and_vis(
     access_after: u32,
     layout_pair: Option<(u32, u32)>,
 ) -> (Mt4Stages, Mt4Stages, bool) {
+    // Split barrier begin: defer synchronization until the matching split-barrier end.
+    if sync_after == D3D12_BARRIER_SYNC_SPLIT {
+        return (Mt4Stages::NONE, Mt4Stages::NONE, false);
+    }
+    // Split barrier end: synchronize prior GPU work against sync_after with device visibility.
+    if sync_before == D3D12_BARRIER_SYNC_SPLIT {
+        let mut before = stages_from_barrier_sync(sync_after);
+        if before.is_empty() && access_after != D3D12_BARRIER_ACCESS_NO_ACCESS {
+            before = stages_from_barrier_access(access_after);
+        }
+        if before.is_empty() {
+            before = Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE;
+        }
+        return (Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE, before, true);
+    }
+
     // Initial acquire from undefined / no-prior-work is a layout metadata no-op on Metal 4.
-    if (sync_before & !D3D12_BARRIER_SYNC_SPLIT) == 0
+    if sync_before == D3D12_BARRIER_SYNC_NONE
         && (access_before == D3D12_BARRIER_ACCESS_NO_ACCESS
             || layout_pair.is_some_and(|(lb, _)| lb == D3D12_BARRIER_LAYOUT_UNDEFINED))
     {

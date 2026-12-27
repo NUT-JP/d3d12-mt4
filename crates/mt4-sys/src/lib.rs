@@ -233,6 +233,7 @@ pub struct Mt4RenderPassDesc {
     pub stencil_attachment: Mt4StencilAttachmentDesc,
     pub render_target_width: u32,
     pub render_target_height: u32,
+    pub render_target_array_length: u32,
     pub default_raster_sample_count: u32,
     pub visibility_result_buffer: Mt4Obj,
     pub visibility_result_type: u32,
@@ -250,6 +251,7 @@ impl Default for Mt4RenderPassDesc {
             stencil_attachment: Mt4StencilAttachmentDesc::default(),
             render_target_width: 0,
             render_target_height: 0,
+            render_target_array_length: 0,
             default_raster_sample_count: 0,
             visibility_result_buffer: core::ptr::null_mut(),
             visibility_result_type: 0,
@@ -356,6 +358,14 @@ extern "C" {
     pub fn mt4_buffer_gpu_address(buffer: Mt4Obj) -> u64;
     pub fn mt4_buffer_contents(buffer: Mt4Obj) -> *mut c_void;
     pub fn mt4_buffer_length(buffer: Mt4Obj) -> u64;
+    pub fn mt4_buffer_new_texture_buffer(
+        buffer: Mt4Obj,
+        pixel_format: u32,
+        width: u32,
+        offset: u64,
+        bytes_per_row: u32,
+        usage: u32,
+    ) -> Mt4Obj;
 
     pub fn mt4_device_heap_buffer_size_and_align(
         device: Mt4Obj,
@@ -427,6 +437,12 @@ extern "C" {
     pub fn mt4_shared_event_signaled_value(event: Mt4Obj) -> u64;
     pub fn mt4_shared_event_set_signaled_value(event: Mt4Obj, value: u64);
     pub fn mt4_shared_event_wait(event: Mt4Obj, value: u64, timeout_ms: u64) -> bool;
+    pub fn mt4_shared_event_notify(
+        event: Mt4Obj,
+        value: u64,
+        cb: unsafe extern "C" fn(*mut c_void, u64),
+        ctx: *mut c_void,
+    );
     pub fn mt4_device_new_fence(device: Mt4Obj) -> Mt4Obj;
 
     pub fn mt4_device_new_residency_set(
@@ -463,6 +479,15 @@ extern "C" {
         desc: *const Mt4RenderPassDesc,
         options: u32,
     ) -> Mt4Obj;
+    pub fn mt4_command_buffer_resolve_texture(
+        cmd_buf: Mt4Obj,
+        src_tex: Mt4Obj,
+        src_level: u32,
+        src_slice: u32,
+        dst_tex: Mt4Obj,
+        dst_level: u32,
+        dst_slice: u32,
+    ) -> bool;
     pub fn mt4_command_buffer_compute_encoder(cmd_buf: Mt4Obj) -> Mt4Obj;
     pub fn mt4_command_buffer_write_timestamp(cmd_buf: Mt4Obj, counter_heap: Mt4Obj, index: u32);
     pub fn mt4_command_buffer_resolve_counter_heap(
@@ -572,6 +597,19 @@ extern "C" {
         dst_level: u32,
         dst_origin: Mt4Origin,
     );
+    pub fn mt4_compute_encoder_copy_buffer_to_texture_options(
+        encoder: Mt4Obj,
+        src_buf: Mt4Obj,
+        src_offset: u64,
+        src_bytes_per_row: u32,
+        src_bytes_per_image: u32,
+        src_size: Mt4Size,
+        dst_tex: Mt4Obj,
+        dst_slice: u32,
+        dst_level: u32,
+        dst_origin: Mt4Origin,
+        blit_options: u32,
+    );
     pub fn mt4_compute_encoder_copy_texture_to_buffer(
         encoder: Mt4Obj,
         src_tex: Mt4Obj,
@@ -583,6 +621,19 @@ extern "C" {
         dst_offset: u64,
         dst_bytes_per_row: u32,
         dst_bytes_per_image: u32,
+    );
+    pub fn mt4_compute_encoder_copy_texture_to_buffer_options(
+        encoder: Mt4Obj,
+        src_tex: Mt4Obj,
+        src_slice: u32,
+        src_level: u32,
+        src_origin: Mt4Origin,
+        src_size: Mt4Size,
+        dst_buf: Mt4Obj,
+        dst_offset: u64,
+        dst_bytes_per_row: u32,
+        dst_bytes_per_image: u32,
+        blit_options: u32,
     );
     pub fn mt4_compute_encoder_copy_texture_to_texture(
         encoder: Mt4Obj,

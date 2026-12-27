@@ -10,7 +10,9 @@ use mt4_hal::{
 use mt4_ir::{ResourceKind, ResourceLayoutInfo};
 use mt4_wire::{UnixCreateCommittedResourceArgs, UnixCreatePlacedResourceArgs};
 
-use crate::dxgi_format::{dxgi_to_mt4_color_format, dxgi_to_mt4_pixel_format};
+use crate::dxgi_format::{
+    dxgi_block_info, dxgi_to_mt4_color_format, dxgi_to_mt4_depth_format,
+};
 use crate::heap::{
     HeapState, D3D12_HEAP_FLAG_DENY_BUFFERS, D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES,
     D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES,
@@ -31,6 +33,7 @@ pub const D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET: u32 = 0x1;
 pub const D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: u32 = 0x2;
 pub const D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: u32 = 0x4;
 pub const D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE: u32 = 0x8;
+pub const D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS: u32 = 0x20;
 
 pub enum ResourceBacking {
     Buffer {
@@ -45,6 +48,7 @@ pub enum ResourceBacking {
         height: u32,
         depth_or_array: u16,
         mip_levels: u16,
+        sample_count: u32,
         dxgi_format: u32,
         mt4_format: Mt4PixelFormat,
         dimension: u32,
@@ -61,11 +65,178 @@ pub struct ResourceState {
 unsafe impl Send for ResourceState {}
 unsafe impl Sync for ResourceState {}
 
+pub const D3D12_RESOURCE_STATE_RENDER_TARGET: u32 = 0x4;
+pub const D3D12_RESOURCE_STATE_UNORDERED_ACCESS: u32 = 0x8;
+pub const D3D12_RESOURCE_STATE_DEPTH_WRITE: u32 = 0x10;
+pub const D3D12_RESOURCE_STATE_DEPTH_READ: u32 = 0x20;
+pub const D3D12_RESOURCE_STATE_STREAM_OUT: u32 = 0x100;
+pub const D3D12_RESOURCE_STATE_COPY_DEST: u32 = 0x400;
+pub const D3D12_RESOURCE_STATE_COPY_SOURCE: u32 = 0x800;
+pub const D3D12_RESOURCE_STATE_RESOLVE_DEST: u32 = 0x1000;
+pub const D3D12_RESOURCE_STATE_GENERIC_READ: u32 = 0x1 | 0x2 | 0x40 | 0x80 | 0x200 | 0x800;
+
+fn validate_initial_state(heap_type: u32, resource_flags: u32, initial_state: u32) -> Mt4Result<()> {
+    const WRITE_STATES: u32 = D3D12_RESOURCE_STATE_RENDER_TARGET
+        | D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+        | D3D12_RESOURCE_STATE_DEPTH_WRITE
+        | D3D12_RESOURCE_STATE_STREAM_OUT
+        | D3D12_RESOURCE_STATE_COPY_DEST
+        | D3D12_RESOURCE_STATE_RESOLVE_DEST;
+
+    if (initial_state & WRITE_STATES) != 0 && initial_state.count_ones() > 1 {
+        return Err(Mt4Error::InvalidArg(format!(
+            "initial_state {initial_state:#x} combines write state with other states"
+        )));
+    }
+    if (initial_state & D3D12_RESOURCE_STATE_RENDER_TARGET) != 0
+        && (resource_flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0
+    {
+        return Err(Mt4Error::InvalidArg(
+            "D3D12_RESOURCE_STATE_RENDER_TARGET requires ALLOW_RENDER_TARGET".into(),
+        ));
+    }
+    if (initial_state & (D3D12_RESOURCE_STATE_DEPTH_WRITE | D3D12_RESOURCE_STATE_DEPTH_READ)) != 0
+        && (resource_flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0
+    {
+        return Err(Mt4Error::InvalidArg(
+            "DEPTH_WRITE/DEPTH_READ initial state requires ALLOW_DEPTH_STENCIL".into(),
+        ));
+    }
+    if (initial_state & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) != 0
+        && (resource_flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0
+    {
+        return Err(Mt4Error::InvalidArg(
+            "UNORDERED_ACCESS initial state requires ALLOW_UNORDERED_ACCESS".into(),
+        ));
+    }
+    if heap_type == D3D12_HEAP_TYPE_UPLOAD
+        && (initial_state & !D3D12_RESOURCE_STATE_GENERIC_READ) != 0
+    {
+        return Err(Mt4Error::InvalidArg(format!(
+            "UPLOAD heap invalid initial_state {initial_state:#x}"
+        )));
+    }
+    if heap_type == D3D12_HEAP_TYPE_READBACK
+        && initial_state != 0
+        && initial_state != D3D12_RESOURCE_STATE_COPY_DEST
+    {
+        return Err(Mt4Error::InvalidArg(format!(
+            "READBACK heap invalid initial_state {initial_state:#x}"
+        )));
+    }
+    Ok(())
+}
+
 #[inline]
 fn format_supports_texture_atomics(fmt: Mt4PixelFormat) -> bool {
-    // Metal supports MTLTextureUsageShaderAtomic only on 32-bit/64-bit integer formats
     // (R32Uint=53, R32Sint=54, RG32Uint=103, RG32Sint=104).
     fmt == Mt4PixelFormat::R32_UINT || matches!(fmt.0, 54 | 103 | 104)
+}
+
+#[inline]
+fn compute_max_mip_levels(dim: u32, width: u32, height: u32, depth: u32, sample_count: u32) -> u32 {
+    if sample_count > 1 {
+        return 1;
+    }
+    let max_dim = match dim {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => width,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => width.max(height),
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => width.max(height).max(depth),
+        _ => 1,
+    };
+    if max_dim == 0 {
+        1
+    } else {
+        32 - max_dim.leading_zeros()
+    }
+}
+
+fn validate_texture_params(
+    dim: u32,
+    width: u64,
+    height: u32,
+    depth_or_array_raw: u16,
+    mip_levels_raw: u16,
+    sample_count_raw: u32,
+) -> Mt4Result<(u32, u32, u16, u16, u32, Mt4TextureType, u32, u32)> {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err(Mt4Error::InvalidArg(format!(
+            "invalid texture dimensions width={width} height={height}"
+        )));
+    }
+    if dim == D3D12_RESOURCE_DIMENSION_TEXTURE1D && height != 1 {
+        return Err(Mt4Error::InvalidArg(format!(
+            "TEXTURE1D height must be 1, got {height}"
+        )));
+    }
+    if depth_or_array_raw == 0 {
+        return Err(Mt4Error::InvalidArg("depth_or_array_size must be > 0".into()));
+    }
+    if depth_or_array_raw > 2048 {
+        return Err(Mt4Error::InvalidArg(format!(
+            "texture depth/array size {depth_or_array_raw} exceeds 2048"
+        )));
+    }
+    if sample_count_raw == 0 {
+        return Err(Mt4Error::InvalidArg(
+            "texture SampleDesc.Count must be >= 1".into(),
+        ));
+    }
+    let sample_count = sample_count_raw;
+    if !matches!(sample_count, 1 | 2 | 4 | 8) {
+        return Err(Mt4Error::InvalidArg(format!(
+            "unsupported sample_count {sample_count}"
+        )));
+    }
+    if sample_count > 1 && dim != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return Err(Mt4Error::InvalidArg(
+            "multisample only supported for TEXTURE2D".into(),
+        ));
+    }
+    let w = width as u32;
+    let d_for_mips = if dim == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        depth_or_array_raw as u32
+    } else {
+        1
+    };
+    let max_mips = compute_max_mip_levels(dim, w, height, d_for_mips, sample_count);
+    if sample_count > 1 && mip_levels_raw > 1 {
+        return Err(Mt4Error::InvalidArg(
+            "multisampled texture cannot have mip_levels > 1".into(),
+        ));
+    }
+    let mip_levels = if mip_levels_raw == 0 {
+        max_mips as u16
+    } else {
+        (mip_levels_raw as u32).min(max_mips) as u16
+    };
+    let (texture_type, depth, array_length) = match dim {
+        D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
+            if depth_or_array_raw > 1 {
+                (Mt4TextureType::D1Array, 1, depth_or_array_raw as u32)
+            } else {
+                (Mt4TextureType::D1, 1, 1)
+            }
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
+            if sample_count > 1 {
+                if depth_or_array_raw > 1 {
+                    (Mt4TextureType::D2MultisampleArray, 1, depth_or_array_raw as u32)
+                } else {
+                    (Mt4TextureType::D2Multisample, 1, 1)
+                }
+            } else if depth_or_array_raw > 1 {
+                (Mt4TextureType::D2Array, 1, depth_or_array_raw as u32)
+            } else {
+                (Mt4TextureType::D2, 1, 1)
+            }
+        }
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+            (Mt4TextureType::D3, depth_or_array_raw as u32, 1)
+        }
+        _ => unreachable!(),
+    };
+    Ok((w, height, depth_or_array_raw, mip_levels, sample_count, texture_type, depth, array_length))
 }
 
 impl ResourceState {
@@ -82,6 +253,7 @@ impl ResourceState {
                 return Err(Mt4Error::InvalidArg(format!("invalid heap_type {other}")));
             }
         };
+        validate_initial_state(args.heap_type, args.resource_flags, args.initial_state)?;
 
         match args.dimension {
             D3D12_RESOURCE_DIMENSION_BUFFER => {
@@ -90,12 +262,47 @@ impl ResourceState {
                         "CreateCommittedResource buffer width must be > 0".into(),
                     ));
                 }
+                if args.height != 1 || args.depth_or_array_size != 1 || args.mip_levels > 1 {
+                    return Err(Mt4Error::InvalidArg(
+                        "buffer must have height=1, depth_or_array=1, mip_levels<=1".into(),
+                    ));
+                }
+                if args.alignment != 0 && args.alignment != 65536 {
+                    return Err(Mt4Error::InvalidArg(format!(
+                        "invalid buffer alignment {}",
+                        args.alignment
+                    )));
+                }
+                if args.has_clear_value != 0 {
+                    return Err(Mt4Error::InvalidArg(
+                        "CreateCommittedResource buffer cannot specify pOptimizedClearValue".into(),
+                    ));
+                }
+                if (args.resource_flags
+                    & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                        | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS))
+                    != 0
+                {
+                    return Err(Mt4Error::InvalidArg(
+                        "buffer has invalid resource flags (RT/DS/SIMULTANEOUS_ACCESS)".into(),
+                    ));
+                }
+                if (args.heap_type == D3D12_HEAP_TYPE_UPLOAD
+                    || args.heap_type == D3D12_HEAP_TYPE_READBACK)
+                    && (args.resource_flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
+                {
+                    return Err(Mt4Error::InvalidArg(
+                        "buffer on UPLOAD/READBACK heap cannot have ALLOW_UNORDERED_ACCESS".into(),
+                    ));
+                }
                 let len = args.width;
                 let opts = match storage_mode {
                     Mt4StorageMode::Shared => Mt4ResourceOptions::STORAGE_MODE_SHARED,
                     _ => Mt4ResourceOptions::STORAGE_MODE_PRIVATE,
                 };
-                let buffer = device.new_buffer(len, opts)?;
+                // Pad underlying Metal allocation to 16B so linear texture buffers always fit minimum alignment.
+                let buffer = device.new_buffer(len.max(16), opts)?;
                 let gpu_va = buffer.gpu_address();
                 let cpu_ptr_raw = if storage_mode == Mt4StorageMode::Shared {
                     buffer.cpu_ptr().map_or(0, |p| p as usize)
@@ -117,52 +324,68 @@ impl ResourceState {
             D3D12_RESOURCE_DIMENSION_TEXTURE1D
             | D3D12_RESOURCE_DIMENSION_TEXTURE2D
             | D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
-                if args.width == 0 || args.height == 0 || args.width > u32::MAX as u64 {
+                if args.heap_type == D3D12_HEAP_TYPE_UPLOAD
+                    || args.heap_type == D3D12_HEAP_TYPE_READBACK
+                {
+                    return Err(Mt4Error::InvalidArg(
+                        "textures cannot be created on UPLOAD or READBACK heaps".into(),
+                    ));
+                }
+                let is_rt_ds = (args.resource_flags
+                    & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+                    != 0;
+                if args.has_clear_value != 0 && !is_rt_ds {
+                    return Err(Mt4Error::InvalidArg(
+                        "pOptimizedClearValue only allowed for RT or DS textures".into(),
+                    ));
+                }
+                let (w, h, depth_or_array, mip_levels, sample_count, texture_type, depth, array_length) =
+                    validate_texture_params(
+                        args.dimension,
+                        args.width,
+                        args.height,
+                        args.depth_or_array_size,
+                        args.mip_levels,
+                        args.sample_count,
+                    )?;
+                let (bw, bh, bpp) = dxgi_block_info(args.format);
+                if args.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && bw > 1 {
                     return Err(Mt4Error::InvalidArg(format!(
-                        "CreateCommittedResource invalid texture dimensions width={} height={}",
-                        args.width, args.height
+                        "block-compressed format {} unsupported for TEXTURE1D",
+                        args.format
+                    )));
+                }
+                if args.alignment == 4096 {
+                    // D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT: only valid for non-MSAA textures <= 64 KB.
+                    let est_blocks = ((w + bw - 1) / bw) as u64
+                        * ((h + bh - 1) / bh) as u64
+                        * (depth_or_array as u64);
+                    let est_bytes = est_blocks.saturating_mul(bpp as u64);
+                    if sample_count > 1 || est_bytes > 65536 {
+                        return Err(Mt4Error::InvalidArg(format!(
+                            "texture {w}x{h}x{depth_or_array} est={est_bytes}B too large for 4KB small alignment"
+                        )));
+                    }
+                } else if args.alignment != 0
+                    && args.alignment != 65536
+                    && args.alignment != 4_194_304
+                {
+                    return Err(Mt4Error::InvalidArg(format!(
+                        "invalid texture alignment {}",
+                        args.alignment
                     )));
                 }
                 let mt4_format = if (args.resource_flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0
                 {
-                    dxgi_to_mt4_pixel_format(args.format)
+                    dxgi_to_mt4_depth_format(args.format)
                 } else {
                     dxgi_to_mt4_color_format(args.format)
                 }
+                .filter(|&f| f != Mt4PixelFormat::INVALID)
                 .ok_or_else(|| {
                     Mt4Error::InvalidArg(format!("unsupported DXGI_FORMAT {}", args.format))
                 })?;
-
-                let depth_or_array = args.depth_or_array_size.max(1);
-                let mip_levels = if args.mip_levels == 0 {
-                    1
-                } else {
-                    args.mip_levels
-                };
-                let sample_count = args.sample_count.max(1);
-
-                let (texture_type, depth, array_length) = match args.dimension {
-                    D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
-                        if depth_or_array > 1 {
-                            (Mt4TextureType::D1Array, 1, depth_or_array as u32)
-                        } else {
-                            (Mt4TextureType::D1, 1, 1)
-                        }
-                    }
-                    D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
-                        if sample_count > 1 {
-                            (Mt4TextureType::D2Multisample, 1, depth_or_array as u32)
-                        } else if depth_or_array > 1 {
-                            (Mt4TextureType::D2Array, 1, depth_or_array as u32)
-                        } else {
-                            (Mt4TextureType::D2, 1, 1)
-                        }
-                    }
-                    D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
-                        (Mt4TextureType::D3, depth_or_array as u32, 1)
-                    }
-                    _ => unreachable!(),
-                };
 
                 let mut usage = Mt4TextureUsage::PIXEL_FORMAT_VIEW;
                 if (args.resource_flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0 {
@@ -185,8 +408,8 @@ impl ResourceState {
                 let desc = TextureDescriptor {
                     texture_type,
                     pixel_format: mt4_format,
-                    width: args.width as u32,
-                    height: args.height,
+                    width: w,
+                    height: h,
                     depth,
                     mipmap_level_count: mip_levels as u32,
                     sample_count,
@@ -204,6 +427,7 @@ impl ResourceState {
                         height: desc.height,
                         depth_or_array,
                         mip_levels,
+                        sample_count,
                         dxgi_format: args.format,
                         mt4_format,
                         dimension: args.dimension,
@@ -235,7 +459,46 @@ impl ResourceState {
                         "CreatePlacedResource buffer width must be > 0".into(),
                     ));
                 }
+                if args.has_clear_value != 0 {
+                    return Err(Mt4Error::InvalidArg(
+                        "CreatePlacedResource buffer cannot specify pOptimizedClearValue".into(),
+                    ));
+                }
+                if (args.resource_flags
+                    & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                        | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS))
+                    != 0
+                {
+                    return Err(Mt4Error::InvalidArg(
+                        "placed buffer has invalid resource flags (RT/DS/SIMULTANEOUS_ACCESS)"
+                            .into(),
+                    ));
+                }
+                if (heap.heap_type == D3D12_HEAP_TYPE_UPLOAD
+                    || heap.heap_type == D3D12_HEAP_TYPE_READBACK)
+                    && (args.resource_flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
+                {
+                    return Err(Mt4Error::InvalidArg(
+                        "placed buffer on UPLOAD/READBACK heap cannot have ALLOW_UNORDERED_ACCESS"
+                            .into(),
+                    ));
+                }
+                if args.heap_offset % 65536 != 0 {
+                    return Err(Mt4Error::InvalidArg(format!(
+                        "placed buffer offset {:#x} not 64KB-aligned",
+                        args.heap_offset
+                    )));
+                }
                 let len = args.width;
+                if args.heap_offset.saturating_add(len) > heap.size_in_bytes {
+                    return Err(Mt4Error::InvalidArg(format!(
+                        "placed buffer [{:#x}..{:#x}) exceeds logical heap size {:#x}",
+                        args.heap_offset,
+                        args.heap_offset.saturating_add(len),
+                        heap.size_in_bytes
+                    )));
+                }
                 let opts = match storage_mode {
                     Mt4StorageMode::Shared => Mt4ResourceOptions::STORAGE_MODE_SHARED,
                     _ => Mt4ResourceOptions::STORAGE_MODE_PRIVATE,
@@ -300,45 +563,64 @@ impl ResourceState {
                     ));
                 }
 
+                if !is_rt_ds && args.has_clear_value != 0 {
+                    return Err(Mt4Error::InvalidArg(
+                        "placed texture pOptimizedClearValue only allowed for RT/DS".into(),
+                    ));
+                }
+                if heap.heap_type == D3D12_HEAP_TYPE_UPLOAD
+                    || heap.heap_type == D3D12_HEAP_TYPE_READBACK
+                {
+                    return Err(Mt4Error::InvalidArg(
+                        "placed textures cannot be on UPLOAD or READBACK heaps".into(),
+                    ));
+                }
+                let (w, h, depth_or_array, mip_levels, sample_count, texture_type, depth, array_length) =
+                    validate_texture_params(
+                        args.dimension,
+                        args.width,
+                        args.height,
+                        args.depth_or_array_size,
+                        args.mip_levels,
+                        args.sample_count,
+                    )?;
+                let (bw, bh, bpp) = dxgi_block_info(args.format);
+                if args.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && bw > 1 {
+                    return Err(Mt4Error::InvalidArg(format!(
+                        "block-compressed format {} unsupported for TEXTURE1D",
+                        args.format
+                    )));
+                }
+                if args.alignment == 4096 {
+                    // D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT: only valid for non-MSAA textures <= 64 KB.
+                    let est_blocks = ((w + bw - 1) / bw) as u64
+                        * ((h + bh - 1) / bh) as u64
+                        * (depth_or_array as u64);
+                    let est_bytes = est_blocks.saturating_mul(bpp as u64);
+                    if sample_count > 1 || est_bytes > 65536 {
+                        return Err(Mt4Error::InvalidArg(format!(
+                            "texture {w}x{h}x{depth_or_array} est={est_bytes}B too large for 4KB small alignment"
+                        )));
+                    }
+                } else if args.alignment != 0
+                    && args.alignment != 65536
+                    && args.alignment != 4_194_304
+                {
+                    return Err(Mt4Error::InvalidArg(format!(
+                        "invalid texture alignment {}",
+                        args.alignment
+                    )));
+                }
                 let mt4_format = if (args.resource_flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0
                 {
-                    dxgi_to_mt4_pixel_format(args.format)
+                    dxgi_to_mt4_depth_format(args.format)
                 } else {
                     dxgi_to_mt4_color_format(args.format)
                 }
+                .filter(|&f| f != Mt4PixelFormat::INVALID)
                 .ok_or_else(|| {
                     Mt4Error::InvalidArg(format!("unsupported DXGI_FORMAT {}", args.format))
                 })?;
-
-                let depth_or_array = args.depth_or_array_size.max(1);
-                let mip_levels = if args.mip_levels == 0 {
-                    1
-                } else {
-                    args.mip_levels
-                };
-                let sample_count = args.sample_count.max(1);
-                let (texture_type, depth, array_length) = match args.dimension {
-                    D3D12_RESOURCE_DIMENSION_TEXTURE1D => {
-                        if depth_or_array > 1 {
-                            (Mt4TextureType::D1Array, 1, depth_or_array as u32)
-                        } else {
-                            (Mt4TextureType::D1, 1, 1)
-                        }
-                    }
-                    D3D12_RESOURCE_DIMENSION_TEXTURE2D => {
-                        if sample_count > 1 {
-                            (Mt4TextureType::D2Multisample, 1, depth_or_array as u32)
-                        } else if depth_or_array > 1 {
-                            (Mt4TextureType::D2Array, 1, depth_or_array as u32)
-                        } else {
-                            (Mt4TextureType::D2, 1, 1)
-                        }
-                    }
-                    D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
-                        (Mt4TextureType::D3, depth_or_array as u32, 1)
-                    }
-                    _ => unreachable!(),
-                };
 
                 let mut usage = Mt4TextureUsage::PIXEL_FORMAT_VIEW;
                 if (args.resource_flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0 {
@@ -361,8 +643,8 @@ impl ResourceState {
                 let desc = TextureDescriptor {
                     texture_type,
                     pixel_format: mt4_format,
-                    width: args.width as u32,
-                    height: args.height,
+                    width: w,
+                    height: h,
                     depth,
                     mipmap_level_count: mip_levels as u32,
                     sample_count,
@@ -396,6 +678,7 @@ impl ResourceState {
                         height: desc.height,
                         depth_or_array,
                         mip_levels,
+                        sample_count,
                         dxgi_format: args.format,
                         mt4_format,
                         dimension: args.dimension,
@@ -425,6 +708,7 @@ impl ResourceState {
                 height,
                 depth_or_array: 1,
                 mip_levels: 1,
+                sample_count: 1,
                 dxgi_format,
                 mt4_format,
                 dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,

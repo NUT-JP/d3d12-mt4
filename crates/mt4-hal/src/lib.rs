@@ -305,6 +305,29 @@ impl Mt4Buffer {
         let len = self.len() as usize;
         Some(core::slice::from_raw_parts_mut(ptr, len))
     }
+
+    pub fn new_texture_buffer(
+        &self,
+        pixel_format: Mt4PixelFormat,
+        width: u32,
+        offset: u64,
+        bytes_per_row: u32,
+        usage: Mt4TextureUsage,
+    ) -> Result<Mt4Texture, HalError> {
+        let ptr = unsafe {
+            mt4_buffer_new_texture_buffer(
+                self.raw.as_ptr(),
+                pixel_format.0,
+                width,
+                offset,
+                bytes_per_row,
+                usage.0,
+            )
+        };
+        NonNull::new(ptr)
+            .map(|raw| Mt4Texture { raw })
+            .ok_or(HalError::AllocationFailed("MTLTextureBuffer"))
+    }
 }
 
 /// Thread-safe Metal 4 texture (`Send + Sync`).
@@ -419,6 +442,18 @@ impl Mt4SharedEvent {
     #[inline]
     pub fn wait_until_signaled(&self, value: u64, timeout_ms: u64) -> bool {
         unsafe { mt4_shared_event_wait(self.raw.as_ptr(), value, timeout_ms) }
+    }
+
+    pub fn notify_at<F: FnOnce(u64) + Send + 'static>(&self, value: u64, callback: F) {
+        unsafe extern "C" fn trampoline<F: FnOnce(u64) + Send + 'static>(
+            ctx: *mut core::ffi::c_void,
+            val: u64,
+        ) {
+            let boxed = unsafe { Box::from_raw(ctx as *mut F) };
+            boxed(val);
+        }
+        let ctx = Box::into_raw(Box::new(callback)) as *mut core::ffi::c_void;
+        unsafe { mt4_shared_event_notify(self.raw.as_ptr(), value, trampoline::<F>, ctx) };
     }
 }
 
@@ -595,6 +630,7 @@ impl Mt4CommandBuffer {
             stencil_attachment: Mt4StencilAttachmentDesc::default(),
             render_target_width: desc.render_target_width,
             render_target_height: desc.render_target_height,
+            render_target_array_length: desc.render_target_array_length,
             default_raster_sample_count: desc.default_raster_sample_count,
             visibility_result_buffer: desc
                 .visibility_result_buffer
@@ -648,6 +684,33 @@ impl Mt4CommandBuffer {
         unsafe {
             mt4_command_buffer_write_timestamp(self.raw.as_ptr(), counter_heap.raw(), index)
         };
+    }
+
+    pub fn resolve_multisample_texture(
+        &mut self,
+        src: &Mt4Texture,
+        src_level: u32,
+        src_slice: u32,
+        dst: &Mt4Texture,
+        dst_level: u32,
+        dst_slice: u32,
+    ) -> Result<(), HalError> {
+        let ok = unsafe {
+            mt4_command_buffer_resolve_texture(
+                self.raw.as_ptr(),
+                src.raw(),
+                src_level,
+                src_slice,
+                dst.raw(),
+                dst_level,
+                dst_slice,
+            )
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(HalError::AllocationFailed("MTL4RenderCommandEncoder resolve"))
+        }
     }
 
     pub fn resolve_counter_heap(

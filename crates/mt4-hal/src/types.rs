@@ -110,16 +110,47 @@ pub struct Mt4PixelFormat(pub u32);
 impl Mt4PixelFormat {
     pub const INVALID: Self = Self(0);
     pub const R8_UNORM: Self = Self(10);
+    pub const R8_SNORM: Self = Self(12);
+    pub const R8_UINT: Self = Self(13);
+    pub const R8_SINT: Self = Self(14);
+    pub const R16_UNORM: Self = Self(20);
+    pub const R16_SNORM: Self = Self(22);
+    pub const R16_UINT: Self = Self(23);
+    pub const R16_SINT: Self = Self(24);
     pub const R16_FLOAT: Self = Self(25);
     pub const RG8_UNORM: Self = Self(30);
+    pub const RG8_SNORM: Self = Self(32);
+    pub const RG8_UINT: Self = Self(33);
+    pub const RG8_SINT: Self = Self(34);
     pub const R32_UINT: Self = Self(53);
+    pub const R32_SINT: Self = Self(54);
     pub const R32_FLOAT: Self = Self(55);
+    pub const RG16_UNORM: Self = Self(60);
+    pub const RG16_SNORM: Self = Self(62);
+    pub const RG16_UINT: Self = Self(63);
+    pub const RG16_SINT: Self = Self(64);
+    pub const RG16_FLOAT: Self = Self(65);
     pub const RGBA8_UNORM: Self = Self(70);
     pub const RGBA8_UNORM_SRGB: Self = Self(71);
+    pub const RGBA8_SNORM: Self = Self(72);
+    pub const RGBA8_UINT: Self = Self(73);
+    pub const RGBA8_SINT: Self = Self(74);
     pub const BGRA8_UNORM: Self = Self(80);
     pub const BGRA8_UNORM_SRGB: Self = Self(81);
+    pub const RGB10A2_UNORM: Self = Self(90);
+    pub const RGB10A2_UINT: Self = Self(91);
+    pub const RG11B10_FLOAT: Self = Self(92);
+    pub const RGB9E5_FLOAT: Self = Self(93);
+    pub const RG32_UINT: Self = Self(103);
+    pub const RG32_SINT: Self = Self(104);
     pub const RG32_FLOAT: Self = Self(105);
+    pub const RGBA16_UNORM: Self = Self(110);
+    pub const RGBA16_SNORM: Self = Self(112);
+    pub const RGBA16_UINT: Self = Self(113);
+    pub const RGBA16_SINT: Self = Self(114);
     pub const RGBA16_FLOAT: Self = Self(115);
+    pub const RGBA32_UINT: Self = Self(123);
+    pub const RGBA32_SINT: Self = Self(124);
     pub const RGBA32_FLOAT: Self = Self(125);
     pub const BC1_RGBA: Self = Self(130);
     pub const BC1_RGBA_SRGB: Self = Self(131);
@@ -179,6 +210,18 @@ pub enum Mt4TextureType {
     Cube = 5,
     CubeArray = 6,
     D3 = 7,
+    D2MultisampleArray = 8,
+    TextureBuffer = 9,
+}
+
+/// Blit copy options (`MTLBlitOption`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub struct Mt4BlitOption(pub u32);
+
+impl Mt4BlitOption {
+    pub const NONE: Self = Self(0);
+    pub const DEPTH_FROM_DEPTH_STENCIL: Self = Self(1 << 0);
+    pub const STENCIL_FROM_DEPTH_STENCIL: Self = Self(1 << 1);
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]

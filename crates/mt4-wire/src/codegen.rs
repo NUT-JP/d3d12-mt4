@@ -141,6 +141,7 @@ pub fn generate_c_header() -> String {
         ("MT4_CMD_RESOLVE_QUERY_DATA", CmdOp::ResolveQueryData as u16),
         ("MT4_CMD_CLEAR_UNORDERED_ACCESS_VIEW", CmdOp::ClearUnorderedAccessView as u16),
         ("MT4_CMD_RESOLVE_SUBRESOURCE", CmdOp::ResolveSubresource as u16),
+        ("MT4_CMD_SET_PREDICATION", CmdOp::SetPredication as u16),
     ] {
         writeln!(s, "    {} = {}u,", name, val).unwrap();
     }
@@ -434,6 +435,12 @@ pub fn generate_c_header() -> String {
              uint32_t format;\n\
              uint32_t _pad;\n\
          } Mt4CmdResolveSubresource;\n\n\
+         typedef struct Mt4CmdSetPredication {\n\
+             uint64_t resource;\n\
+             uint64_t offset;\n\
+             uint32_t op;\n\
+             uint32_t _pad;\n\
+         } Mt4CmdSetPredication;\n\n\
          typedef struct Mt4UnixInitArgs {\n\
              uint32_t abi_version;\n\
              uint32_t out_metal4_supported;\n\
@@ -961,6 +968,12 @@ pub fn generate_c_header() -> String {
         "Mt4CmdResolveSubresource",
         CmdResolveSubresource,
         [dst, src, dst_subresource, src_subresource, format, _pad]
+    );
+    check_struct!(
+        &mut s,
+        "Mt4CmdSetPredication",
+        CmdSetPredication,
+        [resource, offset, op, _pad]
     );
 
     check_struct!(

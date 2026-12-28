@@ -860,7 +860,7 @@ impl M4Context {
                     let rp = RenderPassDesc {
                         color_attachments: vec![
                             ColorAttachmentPassDesc {
-                                texture: &lane.rt_tex,
+                                texture: Some(&lane.rt_tex),
                                 level: 0,
                                 slice: 0,
                                 depth_plane: 0,
@@ -869,7 +869,7 @@ impl M4Context {
                                 clear_color: [0.0, 0.0, 0.0, 1.0],
                             },
                             ColorAttachmentPassDesc {
-                                texture: &lane.transient_tex,
+                                texture: Some(&lane.transient_tex),
                                 level: 0,
                                 slice: 0,
                                 depth_plane: 0,

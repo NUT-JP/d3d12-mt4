@@ -40,6 +40,8 @@ pub struct GraphicsPipelineData {
     pub fill_mode: mt4_hal::Mt4TriangleFillMode,
     pub winding: mt4_hal::Mt4Winding,
     pub depth_clip: mt4_hal::Mt4DepthClipMode,
+    pub sample_count: u32,
+    pub rtv_formats: [mt4_hal::Mt4PixelFormat; 8],
     pub root_signature: Arc<RootSignatureState>,
 }
 
@@ -528,10 +530,19 @@ impl PsoCache {
             }
             let rt_count = args.num_render_targets as usize;
             let mut color_attachments = Vec::with_capacity(rt_count);
-            for i in 0..rt_count {
-                let fmt = dxgi_to_mt4_color_format(args.rtv_formats[i]).ok_or_else(|| {
-                    Mt4Error::InvalidArg(format!("unsupported RTV format {}", args.rtv_formats[i]))
-                })?;
+            let mut rtv_formats = [mt4_hal::Mt4PixelFormat::INVALID; 8];
+            for (i, rtv_slot) in rtv_formats.iter_mut().enumerate().take(rt_count) {
+                let fmt = if args.rtv_formats[i] == 0 {
+                    mt4_hal::Mt4PixelFormat::INVALID
+                } else {
+                    dxgi_to_mt4_color_format(args.rtv_formats[i]).ok_or_else(|| {
+                        Mt4Error::InvalidArg(format!(
+                            "unsupported RTV format {}",
+                            args.rtv_formats[i]
+                        ))
+                    })?
+                };
+                *rtv_slot = fmt;
                 if args.blend_enable[i] != 0 && mt4_format_is_integer(fmt) {
                     return Err(Mt4Error::InvalidArg(format!(
                         "blending enabled on non-blendable integer format {:?}",
@@ -777,6 +788,8 @@ impl PsoCache {
                 } else {
                     mt4_hal::Mt4DepthClipMode::Clamp
                 },
+                sample_count: args.sample_count.max(1),
+                rtv_formats,
                 root_signature: root_sig,
             })))
         })?;
@@ -1582,7 +1595,7 @@ fragment float4 ps_ovf() { return float4(1.0); }
         {
             let rp = mt4_hal::RenderPassDesc {
                 color_attachments: vec![mt4_hal::ColorAttachmentPassDesc {
-                    texture: &rt_tex,
+                    texture: Some(&rt_tex),
                     level: 0,
                     slice: 0,
                     depth_plane: 0,

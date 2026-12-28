@@ -15,6 +15,6 @@ pub use decode::{decode_command_chunks, DecodeError, DecodedCmd};
 pub use pass::{
     compile_command_stream, ColorAttachmentIR, CompiledComputePass, CompiledPass,
     CompiledRenderPass, ComputeCmd, ComputeStateSnapshot, DepthAttachmentIR,
-    GraphicsStateSnapshot, LoadAction, RenderCmd, ResourceKind, ResourceLayoutInfo,
-    ResourceLayoutLookup, RootBindingValue, StencilAttachmentIR, StoreAction,
+    GraphicsStateSnapshot, LoadAction, PredicationState, RenderCmd, ResourceKind,
+    ResourceLayoutInfo, ResourceLayoutLookup, RootBindingValue, StencilAttachmentIR, StoreAction,
 };

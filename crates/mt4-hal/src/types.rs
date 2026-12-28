@@ -109,6 +109,7 @@ pub struct Mt4PixelFormat(pub u32);
 
 impl Mt4PixelFormat {
     pub const INVALID: Self = Self(0);
+    pub const A8_UNORM: Self = Self(1);
     pub const R8_UNORM: Self = Self(10);
     pub const R8_SNORM: Self = Self(12);
     pub const R8_UINT: Self = Self(13);
@@ -550,6 +551,26 @@ impl Default for TextureDescriptor {
     }
 }
 
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Default)]
+pub enum Mt4SamplerBorderColor {
+    #[default]
+    TransparentBlack = 0,
+    OpaqueBlack = 1,
+    OpaqueWhite = 2,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum Mt4TextureSwizzle {
+    Zero = 0,
+    One = 1,
+    Red = 2,
+    Green = 3,
+    Blue = 4,
+    Alpha = 5,
+}
+
 #[derive(Clone, Debug)]
 pub struct SamplerDescriptor {
     pub min_filter: Mt4SamplerFilter,
@@ -562,6 +583,7 @@ pub struct SamplerDescriptor {
     pub compare_function: Mt4CompareFunction,
     pub lod_min_clamp: f32,
     pub lod_max_clamp: f32,
+    pub border_color: Mt4SamplerBorderColor,
     pub support_argument_buffers: bool,
 }
 
@@ -578,6 +600,7 @@ impl Default for SamplerDescriptor {
             compare_function: Mt4CompareFunction::Never,
             lod_min_clamp: 0.0,
             lod_max_clamp: f32::MAX,
+            border_color: Mt4SamplerBorderColor::TransparentBlack,
             support_argument_buffers: true,
         }
     }

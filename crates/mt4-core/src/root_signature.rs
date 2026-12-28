@@ -1,8 +1,6 @@
 //! D3D12 serialized root signature parser (v1.0 / v1.1, DXBC `"RTS0"` or raw `"RTS0"`)
 //! and `MTL4ArgumentTable` slot planner (`SPEC.md §9.1`).
 
-use std::collections::HashSet;
-
 use mt4_hal::{Mt4CompareFunction, Mt4Device, Mt4SamplerState, SamplerDescriptor};
 use mt4_shader::{
     RootDescriptorRange, RootDescriptorType, RootParameter, RootSignatureLayout, StaticSamplerDesc,
@@ -89,14 +87,16 @@ pub struct ArgumentTableSlotPlan {
     pub total_dword_cost: u32,
 }
 
+/// Maximum root parameters supported by `Mt4RootArgs` (D3D12 64-DWORD cap).
+pub const MAX_ROOT_PARAMS: u32 = 64;
+
 impl ArgumentTableSlotPlan {
     /// Plans and strictly validates all `MTL4ArgumentTable` slot assignments for `layout`.
     pub fn from_layout(layout: &RootSignatureLayout) -> Mt4Result<Self> {
-        if layout.params.len() > MAX_ROOT_BUFFER_SLOTS as usize {
+        if layout.params.len() > MAX_ROOT_PARAMS as usize {
             return Err(Mt4Error::InvalidArg(format!(
-                "root parameter count {} exceeds MTL4ArgumentTable root buffer slots (0..={})",
+                "root parameter count {} exceeds D3D12 maximum ({MAX_ROOT_PARAMS})",
                 layout.params.len(),
-                MAX_ROOT_BUFFER_SLOTS - 1
             )));
         }
 
@@ -106,12 +106,6 @@ impl ArgumentTableSlotPlan {
         for (idx, param) in layout.params.iter().enumerate() {
             let param_index = idx as u32;
             let buffer_slot = ROOT_BUFFER_SLOT_BASE + param_index;
-            if buffer_slot >= MAX_ROOT_BUFFER_SLOTS {
-                return Err(Mt4Error::InvalidArg(format!(
-                    "root buffer slot {buffer_slot} exceeds 0..={}",
-                    MAX_ROOT_BUFFER_SLOTS - 1
-                )));
-            }
 
             match param {
                 RootParameter::Constants32Bit {
@@ -213,54 +207,26 @@ impl ArgumentTableSlotPlan {
 
                         let metal_slot_base = match r.range_type {
                             RootDescriptorType::Srv | RootDescriptorType::Uav => {
-                                if is_unbounded {
-                                    if r.base_shader_register >= MAX_TEXTURE_SLOTS {
-                                        return Err(Mt4Error::InvalidArg(format!(
-                                            "unbounded texture range base register {} >= {MAX_TEXTURE_SLOTS}",
-                                            r.base_shader_register
-                                        )));
-                                    }
-                                } else {
-                                    let end_reg = r
-                                        .base_shader_register
+                                if !is_unbounded {
+                                    r.base_shader_register
                                         .checked_add(r.num_descriptors)
                                         .ok_or_else(|| {
                                             Mt4Error::InvalidArg(
                                                 "texture register range overflow".into(),
                                             )
                                         })?;
-                                    if end_reg > MAX_TEXTURE_SLOTS {
-                                        return Err(Mt4Error::InvalidArg(format!(
-                                            "texture range {}..{} exceeds MTL4ArgumentTable texture slots 0..={}",
-                                            r.base_shader_register,
-                                            end_reg,
-                                            MAX_TEXTURE_SLOTS - 1
-                                        )));
-                                    }
                                 }
                                 r.base_shader_register
                             }
                             RootDescriptorType::Sampler => {
-                                if is_unbounded {
-                                    return Err(Mt4Error::InvalidArg(
-                                        "unbounded sampler descriptor range exceeds 16 sampler slots".into(),
-                                    ));
-                                }
-                                let end_reg = r
-                                    .base_shader_register
-                                    .checked_add(r.num_descriptors)
-                                    .ok_or_else(|| {
-                                        Mt4Error::InvalidArg(
-                                            "sampler register range overflow".into(),
-                                        )
-                                    })?;
-                                if end_reg > MAX_SAMPLER_SLOTS {
-                                    return Err(Mt4Error::InvalidArg(format!(
-                                        "sampler range {}..{} exceeds MTL4ArgumentTable sampler slots 0..={}",
-                                        r.base_shader_register,
-                                        end_reg,
-                                        MAX_SAMPLER_SLOTS - 1
-                                    )));
+                                if !is_unbounded {
+                                    r.base_shader_register
+                                        .checked_add(r.num_descriptors)
+                                        .ok_or_else(|| {
+                                            Mt4Error::InvalidArg(
+                                                "sampler register range overflow".into(),
+                                            )
+                                        })?;
                                 }
                                 r.base_shader_register
                             }
@@ -297,7 +263,7 @@ impl ArgumentTableSlotPlan {
             )));
         }
 
-        let mut seen_samplers = HashSet::with_capacity(layout.static_samplers.len());
+        let mut seen_samplers: Vec<(u32, u32, u32)> = Vec::with_capacity(layout.static_samplers.len());
         let mut static_samplers = Vec::with_capacity(layout.static_samplers.len());
         for ss in &layout.static_samplers {
             if ss.shader_register >= MAX_SAMPLER_SLOTS {
@@ -307,12 +273,18 @@ impl ArgumentTableSlotPlan {
                     MAX_SAMPLER_SLOTS - 1
                 )));
             }
-            if !seen_samplers.insert((ss.shader_register, ss.register_space)) {
+            let overlaps = seen_samplers.iter().any(|&(reg, space, vis)| {
+                reg == ss.shader_register
+                    && space == ss.register_space
+                    && (vis == 0 || ss.shader_visibility == 0 || vis == ss.shader_visibility)
+            });
+            if overlaps {
                 return Err(Mt4Error::InvalidArg(format!(
                     "duplicate static sampler at s{}, space{}",
                     ss.shader_register, ss.register_space
                 )));
             }
+            seen_samplers.push((ss.shader_register, ss.register_space, ss.shader_visibility));
             static_samplers.push(StaticSamplerSlot {
                 shader_register: ss.shader_register,
                 register_space: ss.register_space,
@@ -399,9 +371,15 @@ impl ArgumentTableSlotPlan {
     }
 }
 
+pub struct StaticSamplerBindingState {
+    pub metal_slot: u32,
+    pub visibility: u32,
+    pub sampler: Mt4SamplerState,
+}
+
 pub struct RootSignatureState {
     pub layout: RootSignatureLayout,
-    pub static_samplers: Vec<(u32, Mt4SamplerState)>,
+    pub static_samplers: Vec<StaticSamplerBindingState>,
     pub slot_plan: ArgumentTableSlotPlan,
 }
 
@@ -435,10 +413,19 @@ impl RootSignatureState {
                 },
                 lod_min_clamp: ss.min_lod,
                 lod_max_clamp: ss.max_lod,
+                border_color: match ss.border_color {
+                    0 => mt4_hal::Mt4SamplerBorderColor::TransparentBlack,
+                    2 | 4 => mt4_hal::Mt4SamplerBorderColor::OpaqueWhite,
+                    _ => mt4_hal::Mt4SamplerBorderColor::OpaqueBlack,
+                },
                 support_argument_buffers: true,
             };
             let samp = device.new_sampler_state(&sd)?;
-            static_samplers.push((planned.metal_slot, samp));
+            static_samplers.push(StaticSamplerBindingState {
+                metal_slot: planned.metal_slot,
+                visibility: planned.visibility,
+                sampler: samp,
+            });
         }
         Ok(Self {
             layout,
@@ -1006,9 +993,9 @@ mod tests {
             Err(Mt4Error::InvalidArg(_))
         ));
 
-        // 17 root parameters exceeds buffer slots 0..=15 -> rejected
-        let too_many_params = RootSignatureLayout {
-            params: (0..17)
+        // 33 root descriptors = 66 DWORDs > 64 DWORD D3D12 limit -> rejected
+        let too_many_dwords = RootSignatureLayout {
+            params: (0..33)
                 .map(|i| RootParameter::Descriptor {
                     kind: RootDescriptorType::Cbv,
                     shader_register: i,
@@ -1021,51 +1008,40 @@ mod tests {
             flags: 0,
         };
         assert!(matches!(
-            ArgumentTableSlotPlan::from_layout(&too_many_params),
+            ArgumentTableSlotPlan::from_layout(&too_many_dwords),
             Err(Mt4Error::InvalidArg(_))
         ));
 
-        // Texture range 120 + 9 = 129 > 128 -> rejected
-        let tex_overflow = RootSignatureLayout {
-            params: vec![RootParameter::DescriptorTable {
-                ranges: vec![RootDescriptorRange {
-                    range_type: RootDescriptorType::Srv,
-                    num_descriptors: 9,
-                    base_shader_register: 120,
-                    register_space: 0,
-                    offset_in_descriptors_from_table_start: 0,
-                    flags: 0,
-                }],
-                visibility: 0,
-            }],
+        // Bindless large texture and unbounded sampler tables are accepted (24B bindless tables)
+        let bindless_tables = RootSignatureLayout {
+            params: vec![
+                RootParameter::DescriptorTable {
+                    ranges: vec![RootDescriptorRange {
+                        range_type: RootDescriptorType::Srv,
+                        num_descriptors: 1024,
+                        base_shader_register: 0,
+                        register_space: 0,
+                        offset_in_descriptors_from_table_start: 0,
+                        flags: 0,
+                    }],
+                    visibility: 0,
+                },
+                RootParameter::DescriptorTable {
+                    ranges: vec![RootDescriptorRange {
+                        range_type: RootDescriptorType::Sampler,
+                        num_descriptors: u32::MAX,
+                        base_shader_register: 0,
+                        register_space: 0,
+                        offset_in_descriptors_from_table_start: 0,
+                        flags: 0,
+                    }],
+                    visibility: 0,
+                },
+            ],
             static_samplers: Vec::new(),
             flags: 0,
         };
-        assert!(matches!(
-            ArgumentTableSlotPlan::from_layout(&tex_overflow),
-            Err(Mt4Error::InvalidArg(_))
-        ));
-
-        // Sampler range 14 + 4 = 18 > 16 -> rejected
-        let samp_overflow = RootSignatureLayout {
-            params: vec![RootParameter::DescriptorTable {
-                ranges: vec![RootDescriptorRange {
-                    range_type: RootDescriptorType::Sampler,
-                    num_descriptors: 4,
-                    base_shader_register: 14,
-                    register_space: 0,
-                    offset_in_descriptors_from_table_start: 0,
-                    flags: 0,
-                }],
-                visibility: 0,
-            }],
-            static_samplers: Vec::new(),
-            flags: 0,
-        };
-        assert!(matches!(
-            ArgumentTableSlotPlan::from_layout(&samp_overflow),
-            Err(Mt4Error::InvalidArg(_))
-        ));
+        assert!(ArgumentTableSlotPlan::from_layout(&bindless_tables).is_ok());
 
         // Static sampler register 16 -> rejected
         let static_samp_overflow = RootSignatureLayout {

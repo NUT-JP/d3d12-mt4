@@ -237,7 +237,7 @@ fragment float4 fs_copy_tint(
     {
         let rp = RenderPassDesc {
             color_attachments: vec![ColorAttachmentPassDesc {
-                texture: &rt_tex,
+                texture: Some(&rt_tex),
                 level: 0,
                 slice: 0,
                 depth_plane: 0,
@@ -435,7 +435,7 @@ kernel void noop_add(device uint *buf [[buffer(0)]], uint id [[thread_position_i
         .unwrap();
     let nine_colors = (0..9)
         .map(|_| ColorAttachmentPassDesc {
-            texture: &tex9,
+            texture: Some(&tex9),
             level: 0,
             slice: 0,
             depth_plane: 0,
@@ -748,7 +748,7 @@ fragment float4 fs_min() { return float4(1.0); }
     cb.begin(&mut alloc);
     let rp = RenderPassDesc {
         color_attachments: vec![ColorAttachmentPassDesc {
-            texture: &rt,
+            texture: Some(&rt),
             level: 0,
             slice: 0,
             depth_plane: 0,

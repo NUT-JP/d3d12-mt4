@@ -137,6 +137,13 @@ pub enum RootBindingValue {
     CbvSrvUav { kind: u32, gpu_va: u64 },
 }
 
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct PredicationState {
+    pub resource: u64,
+    pub offset: u64,
+    pub op: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GraphicsStateSnapshot {
     pub pipeline: Option<u64>,
@@ -150,6 +157,7 @@ pub struct GraphicsStateSnapshot {
     pub scissors: Vec<ScissorWire>,
     pub blend_factor: Option<[f32; 4]>,
     pub stencil_ref: Option<u32>,
+    pub predication: Option<PredicationState>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -158,6 +166,7 @@ pub struct ComputeStateSnapshot {
     pub root_signature: Option<u64>,
     pub descriptor_heaps: Vec<u64>,
     pub root_bindings: Vec<(u32, RootBindingValue)>,
+    pub predication: Option<PredicationState>,
 }
 
 #[derive(Clone, Debug)]
@@ -194,6 +203,11 @@ pub enum RenderCmd {
     SetScissorRects(Vec<ScissorWire>),
     SetBlendFactor([f32; 4]),
     SetStencilRef(u32),
+    SetPredication(Option<PredicationState>),
+    PredicatedClearRtv {
+        rtv_handle: u64,
+        color: [f32; 4],
+    },
     DrawInstanced(CmdDrawInstanced),
     DrawIndexedInstanced(CmdDrawIndexedInstanced),
     ExecuteIndirect(CmdExecuteIndirect),
@@ -232,6 +246,7 @@ pub enum ComputeCmd {
         kind: u32,
         gpu_va: u64,
     },
+    SetPredication(Option<PredicationState>),
     Dispatch(CmdDispatch),
     ExecuteIndirect(CmdExecuteIndirect),
     CopyBufferRegion(CmdCopyBufferRegion),
@@ -407,6 +422,7 @@ struct PassBuilder<'a> {
     pending_split_barriers: Vec<(u64, u32, Mt4Stages, Mt4Stages, bool)>,
     active_copy_writes: Vec<(u64, u64, u128)>,
     active_copy_reads: Vec<(u64, u64, u128)>,
+    has_pending_render_work: bool,
 }
 
 fn ranges_overlap(a: (u64, u64, u128), b: (u64, u64, u128)) -> bool {
@@ -476,6 +492,7 @@ impl<'a> PassBuilder<'a> {
             pending_split_barriers: Vec::new(),
             active_copy_writes: Vec::new(),
             active_copy_reads: Vec::new(),
+            has_pending_render_work: false,
         }
     }
 
@@ -499,6 +516,9 @@ impl<'a> PassBuilder<'a> {
 
     fn record_render_pass_timeline(&mut self, pass_idx: usize, rp: &CompiledRenderPass) {
         for ca in &rp.color_attachments {
+            if ca.rtv_handle == 0 {
+                continue;
+            }
             self.timeline.push(TimelineEvent::AttachmentAccess {
                 pass_idx,
                 plane: AttachmentPlane::Color,
@@ -539,6 +559,7 @@ impl<'a> PassBuilder<'a> {
             let pass_idx = self.passes.len();
             self.record_render_pass_timeline(pass_idx, &rp);
             self.passes.push(CompiledPass::Render(Box::new(rp)));
+            self.has_pending_render_work = true;
         }
     }
 
@@ -549,6 +570,12 @@ impl<'a> PassBuilder<'a> {
         if let Some(cp) = self.open_compute.take() {
             self.passes.push(CompiledPass::Compute(cp));
         }
+    }
+
+    fn clear_only_initial_state(&self) -> GraphicsStateSnapshot {
+        let mut s = self.gfx_state.clone();
+        s.pipeline = None;
+        s
     }
 
     fn emit_standalone_rtv_clear(&mut self, rtv_handle: u64, color: [f32; 4]) {
@@ -583,7 +610,7 @@ impl<'a> PassBuilder<'a> {
             render_target_height: h,
             visibility_query_heap: None,
             visibility_zero_slots: Vec::new(),
-            initial_state: self.gfx_state.clone(),
+            initial_state: self.clear_only_initial_state(),
             commands: cmds,
         };
         let pass_idx = self.passes.len();
@@ -628,7 +655,7 @@ impl<'a> PassBuilder<'a> {
             render_target_height: h,
             visibility_query_heap: None,
             visibility_zero_slots: Vec::new(),
-            initial_state: self.gfx_state.clone(),
+            initial_state: self.clear_only_initial_state(),
             commands: cmds,
         };
         let pass_idx = self.passes.len();
@@ -741,7 +768,7 @@ impl<'a> PassBuilder<'a> {
             render_target_height: h,
             visibility_query_heap: None,
             visibility_zero_slots: Vec::new(),
-            initial_state: self.gfx_state.clone(),
+            initial_state: self.clear_only_initial_state(),
             commands: cmds,
         };
         let pass_idx = self.passes.len();
@@ -772,12 +799,24 @@ impl<'a> PassBuilder<'a> {
         let rtv_clears = core::mem::take(&mut self.pending_rtv_clears);
         let dsv_clears = core::mem::take(&mut self.pending_dsv_clears);
 
-        let color_attachments = self
+        let trimmed_len = self
             .current_rtvs
             .iter()
-            .filter(|&&h| h != 0)
+            .rposition(|&h| h != 0)
+            .map_or(0, |i| i + 1);
+        let color_attachments = self.current_rtvs[..trimmed_len]
+            .iter()
             .map(|&rtv_handle| {
-                if let Some((_, clear_color)) = rtv_clears.iter().find(|(h, _)| *h == rtv_handle) {
+                if rtv_handle == 0 {
+                    ColorAttachmentIR {
+                        rtv_handle: 0,
+                        load_action: LoadAction::DontCare,
+                        store_action: StoreAction::DontCare,
+                        clear_color: [0.0; 4],
+                    }
+                } else if let Some((_, clear_color)) =
+                    rtv_clears.iter().find(|(h, _)| *h == rtv_handle)
+                {
                     ColorAttachmentIR {
                         rtv_handle,
                         load_action: LoadAction::Clear,
@@ -925,6 +964,31 @@ impl<'a> PassBuilder<'a> {
 
         if after_compute && before_compute {
             if let Some(cp) = &mut self.open_compute {
+                // An intra-encoder compute barrier cannot wait on prior render encoders; when
+                // `after` also includes render stages and a prior render pass has not yet been
+                // synchronized, emit a queue-stage barrier for those render stages first.
+                if after_render && self.has_pending_render_work {
+                    let q_barrier = Mt4Barrier {
+                        scope: BarrierScope::AfterQueue,
+                        after_stages: after & Mt4Stages::ALL_RENDER,
+                        before_stages: before & Mt4Stages::ALL_COMPUTE,
+                        visibility_device: vis,
+                    };
+                    if let Some(ComputeCmd::Barrier(prev)) = cp.commands.last_mut() {
+                        if prev.scope == BarrierScope::AfterQueue {
+                            prev.after_stages |= q_barrier.after_stages;
+                            prev.before_stages |= q_barrier.before_stages;
+                            prev.visibility_device |= q_barrier.visibility_device;
+                        } else {
+                            cp.commands.push(ComputeCmd::Barrier(q_barrier));
+                        }
+                    } else {
+                        cp.commands.push(ComputeCmd::Barrier(q_barrier));
+                    }
+                    if q_barrier.after_stages.intersects(Mt4Stages::FRAGMENT) {
+                        self.has_pending_render_work = false;
+                    }
+                }
                 let new_barrier = Mt4Barrier {
                     scope: BarrierScope::IntraEncoder,
                     after_stages: after & Mt4Stages::ALL_COMPUTE,
@@ -1159,6 +1223,48 @@ impl<'a> PassBuilder<'a> {
                 if self.open_render.is_some() {
                     self.flush_open_render();
                 }
+                if self.gfx_state.predication.is_some() {
+                    self.flush_all_pending_clears();
+                    let (w, h) = self.infer_rt_dims(&[rtv_handle], None);
+                    let mut cmds = Vec::new();
+                    if let Some((after, before, vis)) = self.pending_after_queue.take() {
+                        cmds.push(RenderCmd::Barrier(Mt4Barrier {
+                            scope: BarrierScope::AfterQueue,
+                            after_stages: if after.is_empty() {
+                                Mt4Stages::ALL_COMPUTE
+                            } else {
+                                after
+                            },
+                            before_stages: if before.is_empty() {
+                                Mt4Stages::FRAGMENT
+                            } else {
+                                before
+                            },
+                            visibility_device: vis,
+                        }));
+                    }
+                    cmds.push(RenderCmd::PredicatedClearRtv { rtv_handle, color });
+                    let rp = CompiledRenderPass {
+                        color_attachments: vec![ColorAttachmentIR {
+                            rtv_handle,
+                            load_action: LoadAction::Load,
+                            store_action: StoreAction::Store,
+                            clear_color: [0.0; 4],
+                        }],
+                        depth_attachment: None,
+                        stencil_attachment: None,
+                        render_target_width: w,
+                        render_target_height: h,
+                        visibility_query_heap: None,
+                        visibility_zero_slots: Vec::new(),
+                        initial_state: self.gfx_state.clone(),
+                        commands: cmds,
+                    };
+                    let pass_idx = self.passes.len();
+                    self.record_render_pass_timeline(pass_idx, &rp);
+                    self.passes.push(CompiledPass::Render(Box::new(rp)));
+                    return Ok(());
+                }
                 let new_key = self.rtv_key(rtv_handle);
                 let aliases_other = self.pending_rtv_clears.iter().any(|&(h, _)| {
                     h != rtv_handle && targets_overlap(self.rtv_key(h), h, new_key, rtv_handle)
@@ -1362,6 +1468,25 @@ impl<'a> PassBuilder<'a> {
                 self.timeline.push(TimelineEvent::CopyTexture {
                     src_res: if r.src != 0 { Some(r.src) } else { None },
                 });
+            }
+            DecodedCmd::SetPredication(p) => {
+                let pred = if p.resource != 0 {
+                    Some(PredicationState {
+                        resource: p.resource,
+                        offset: p.offset,
+                        op: p.op,
+                    })
+                } else {
+                    None
+                };
+                self.gfx_state.predication = pred;
+                self.compute_state.predication = pred;
+                if let Some(rp) = self.open_render.as_mut() {
+                    rp.commands.push(RenderCmd::SetPredication(pred));
+                }
+                if let Some(cp) = self.open_compute.as_mut() {
+                    cp.commands.push(ComputeCmd::SetPredication(pred));
+                }
             }
             DecodedCmd::CopyBufferRegion(c) => {
                 self.flush_open_render();

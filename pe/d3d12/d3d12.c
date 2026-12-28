@@ -1901,7 +1901,9 @@ static void STDMETHODCALLTYPE cmdlist_om_set_render_targets(
     if (n > 0 && rtvs) {
         for (UINT i = 0; i < n; ++i) {
             uint64_t raw = single_handle
-                ? ((uint64_t)rtvs[0].ptr + (uint64_t)i * (uint64_t)MT4_DESCRIPTOR_STRIDE)
+                ? (rtvs[0].ptr
+                    ? ((uint64_t)rtvs[0].ptr + (uint64_t)i * (uint64_t)MT4_DESCRIPTOR_STRIDE)
+                    : 0)
                 : (uint64_t)rtvs[i].ptr;
             c.rtv_handles[i] = snapshot_rtv_dsv_handle(raw);
         }
@@ -1917,6 +1919,7 @@ static void STDMETHODCALLTYPE cmdlist_clear_dsv(
     ID3D12GraphicsCommandList7 *iface, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
     D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil, UINT rect_count, const D3D12_RECT *rects) {
     (void)rect_count; (void)rects;
+    if (dsv.ptr == 0) return;
     Mt4D3D12CommandList *self = (Mt4D3D12CommandList *)iface;
     Mt4CmdClearDepthStencilView c;
     memset(&c, 0, sizeof(c));
@@ -1931,6 +1934,7 @@ static void STDMETHODCALLTYPE cmdlist_clear_rtv(
     ID3D12GraphicsCommandList7 *iface, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
     const FLOAT color[4], UINT rect_count, const D3D12_RECT *rects) {
     (void)rect_count; (void)rects;
+    if (rtv.ptr == 0) return;
     Mt4D3D12CommandList *self = (Mt4D3D12CommandList *)iface;
     Mt4CmdClearRenderTargetView c;
     c.rtv_handle = snapshot_rtv_dsv_handle((uint64_t)rtv.ptr);
@@ -2064,7 +2068,13 @@ static void STDMETHODCALLTYPE cmdlist_resolve_query(
 }
 static void STDMETHODCALLTYPE cmdlist_set_predication(
     ID3D12GraphicsCommandList7 *iface, ID3D12Resource *buf, UINT64 off, D3D12_PREDICATION_OP op) {
-    (void)iface; (void)buf; (void)off; (void)op;
+    Mt4D3D12CommandList *self = (Mt4D3D12CommandList *)iface;
+    Mt4CmdSetPredication c;
+    c.resource = buf ? extract_mt4_handle((IUnknown *)buf, MT4_OBJ_RESOURCE) : 0;
+    c.offset = off;
+    c.op = (uint32_t)op;
+    c._pad = 0;
+    mt4_cmd_write(&self->stream, MT4_CMD_SET_PREDICATION, 0, &c, sizeof(c));
 }
 static void STDMETHODCALLTYPE cmdlist_set_marker(
     ID3D12GraphicsCommandList7 *iface, UINT meta, const void *data, UINT sz) {
@@ -3817,6 +3827,16 @@ static void STDMETHODCALLTYPE dev_create_uav(
                 args.counter_offset = desc->Buffer.CounterOffsetInBytes;
                 args.buffer_flags = (uint32_t)desc->Buffer.Flags;
                 break;
+            case D3D12_UAV_DIMENSION_TEXTURE1D:
+                args.tex_most_detailed_mip = desc->Texture1D.MipSlice;
+                args.tex_mip_levels = 1;
+                break;
+            case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+                args.tex_most_detailed_mip = desc->Texture1DArray.MipSlice;
+                args.tex_mip_levels = 1;
+                args.tex_first_array_slice = desc->Texture1DArray.FirstArraySlice;
+                args.tex_array_size = desc->Texture1DArray.ArraySize;
+                break;
             case D3D12_UAV_DIMENSION_TEXTURE2D:
                 args.tex_most_detailed_mip = desc->Texture2D.MipSlice;
                 args.tex_mip_levels = 1;
@@ -3828,6 +3848,12 @@ static void STDMETHODCALLTYPE dev_create_uav(
                 args.tex_first_array_slice = desc->Texture2DArray.FirstArraySlice;
                 args.tex_array_size = desc->Texture2DArray.ArraySize;
                 args.tex_plane_slice = desc->Texture2DArray.PlaneSlice;
+                break;
+            case D3D12_UAV_DIMENSION_TEXTURE3D:
+                args.tex_most_detailed_mip = desc->Texture3D.MipSlice;
+                args.tex_mip_levels = 1;
+                args.tex_first_array_slice = desc->Texture3D.FirstWSlice;
+                args.tex_array_size = desc->Texture3D.WSize;
                 break;
             default:
                 break;

@@ -1101,7 +1101,7 @@ kernel void write_rgba8(
         .unwrap();
 
     let (rb, _, rb_cpu) = engine
-        .create_committed_resource(&make_buffer_args(dev.raw(), D3D12_HEAP_TYPE_READBACK, 0, 256))
+        .create_committed_resource(&make_buffer_args(dev.raw(), D3D12_HEAP_TYPE_READBACK, 0, 1024))
         .unwrap();
 
     let mut pod = Vec::new();
@@ -2937,4 +2937,337 @@ fragment float4 fs_col(constant Color &c [[buffer(0)]]) { return c.rgba; }
     engine.execute_command_lists(queue, &[list2]).unwrap();
     engine.queue_signal(queue, fence, 2).unwrap();
     assert!(engine.wait_for_fence(fence, 2, 5_000).unwrap());
+}
+
+#[test]
+fn sparse_mrt_null_rtv_and_uav_counter_validation_and_tex3d_view() {
+    let engine = Mt4Engine::new();
+    let dev = engine.create_device().unwrap();
+    let queue = engine.create_command_queue(dev, 0, 0, 0).unwrap();
+    let alloc = engine.create_command_allocator(dev, 0).unwrap();
+    let fence = engine.create_fence(dev, 0, 0).unwrap();
+
+    // 1. UAV counter validation: reject non-buffer texture, OOB offset, and overflow
+    let (uav_buf, _, _) = engine
+        .create_committed_resource(&make_buffer_args(
+            dev.raw(),
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            256,
+        ))
+        .unwrap();
+    let (cnt_buf, _, _) = engine
+        .create_committed_resource(&make_buffer_args(
+            dev.raw(),
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            16,
+        ))
+        .unwrap();
+    let (tex_not_buf, _, _) = engine
+        .create_committed_resource(&make_tex2d_args(
+            dev.raw(),
+            28,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            4,
+            4,
+            1,
+        ))
+        .unwrap();
+    let (_, cbv_cpu, _, cbv_stride) = engine
+        .create_descriptor_heap(dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8, 1)
+        .unwrap();
+    for (slot, counter_res, counter_off) in [
+        (0u64, tex_not_buf.raw(), 0u64),
+        (1, cnt_buf.raw(), 4096),
+        (2, cnt_buf.raw(), u64::MAX),
+    ] {
+        let mut va = UnixCreateViewArgs {
+            device: dev.raw(),
+            kind: VIEW_KIND_UAV,
+            format: 0,
+            resource: uav_buf.raw(),
+            dest_cpu_ptr: cbv_cpu + slot * cbv_stride as u64,
+            counter_resource: counter_res,
+            counter_offset: counter_off,
+            buffer_first_elem: 0,
+            buffer_num_elems: 16,
+            buffer_stride: 16,
+            buffer_flags: 0,
+            cbv_size_bytes: 0,
+            view_dimension: 1,
+            shader_4_comp_mapping: 0x1688,
+            tex_most_detailed_mip: 0,
+            tex_mip_levels: 0,
+            tex_first_array_slice: 0,
+            tex_array_size: 0,
+            tex_plane_slice: 0,
+            resource_min_lod_clamp: 0.0,
+            sampler_filter: 0,
+            sampler_addr: [3, 3, 3],
+            sampler_mip_lod_bias: 0.0,
+            sampler_max_aniso: 1,
+            sampler_cmp_func: 1,
+            sampler_min_lod: 0.0,
+            sampler_max_lod: f32::MAX,
+            sampler_border_color: [0.0; 4],
+            _pad: 0,
+        };
+        assert_eq!(
+            unsafe { call_op(&engine, Mt4UnixOp::CreateView, &mut va) },
+            E_INVALIDARG
+        );
+    }
+
+    // 2. Texture3D UAV view with FirstWSlice=1, WSize=2 must succeed without Metal abort
+    let mut tex3d_args = make_tex2d_args(
+        dev.raw(),
+        28,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        4,
+        4,
+        4,
+    );
+    tex3d_args.dimension = 4; // D3D12_RESOURCE_DIMENSION_TEXTURE3D
+    let (tex3d, _, _) = engine.create_committed_resource(&tex3d_args).unwrap();
+    let mut uav3d = UnixCreateViewArgs {
+        device: dev.raw(),
+        kind: VIEW_KIND_UAV,
+        format: 28,
+        resource: tex3d.raw(),
+        dest_cpu_ptr: cbv_cpu + 3 * cbv_stride as u64,
+        counter_resource: 0,
+        counter_offset: 0,
+        buffer_first_elem: 0,
+        buffer_num_elems: 0,
+        buffer_stride: 0,
+        buffer_flags: 0,
+        cbv_size_bytes: 0,
+        view_dimension: 8,
+        shader_4_comp_mapping: 0x1688,
+        tex_most_detailed_mip: 0,
+        tex_mip_levels: 0,
+        tex_first_array_slice: 1,
+        tex_array_size: 2,
+        tex_plane_slice: 0,
+        resource_min_lod_clamp: 0.0,
+        sampler_filter: 0,
+        sampler_addr: [3, 3, 3],
+        sampler_mip_lod_bias: 0.0,
+        sampler_max_aniso: 1,
+        sampler_cmp_func: 1,
+        sampler_min_lod: 0.0,
+        sampler_max_lod: f32::MAX,
+        sampler_border_color: [0.0; 4],
+        _pad: 0,
+    };
+    assert_eq!(
+        unsafe { call_op(&engine, Mt4UnixOp::CreateView, &mut uav3d) },
+        0
+    );
+
+    // 3. Sparse MRT [null_rtv0, valid_rtv1] preserves slot 1 (SV_Target1 green, not SV_Target0 red)
+    let (rt1, _, _) = engine
+        .create_committed_resource(&make_tex2d_args(
+            dev.raw(),
+            28,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            4,
+            4,
+            1,
+        ))
+        .unwrap();
+    let (rb, _, rb_cpu) = engine
+        .create_committed_resource(&make_buffer_args(dev.raw(), D3D12_HEAP_TYPE_READBACK, 0, 1024))
+        .unwrap();
+    let (_, rtv_cpu, _, rtv_stride) = engine
+        .create_descriptor_heap(dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4, 0)
+        .unwrap();
+    let rtv0_null = rtv_cpu;
+    let rtv1_valid = rtv_cpu + rtv_stride as u64;
+    for (res, ptr) in [(0u64, rtv0_null), (rt1.raw(), rtv1_valid)] {
+        let mut va = UnixCreateViewArgs {
+            device: dev.raw(),
+            kind: VIEW_KIND_RTV,
+            format: 28,
+            resource: res,
+            dest_cpu_ptr: ptr,
+            counter_resource: 0,
+            counter_offset: 0,
+            buffer_first_elem: 0,
+            buffer_num_elems: 0,
+            buffer_stride: 0,
+            buffer_flags: 0,
+            cbv_size_bytes: 0,
+            view_dimension: 4,
+            shader_4_comp_mapping: 0x1688,
+            tex_most_detailed_mip: 0,
+            tex_mip_levels: 0,
+            tex_first_array_slice: 0,
+            tex_array_size: 0,
+            tex_plane_slice: 0,
+            resource_min_lod_clamp: 0.0,
+            sampler_filter: 0,
+            sampler_addr: [3, 3, 3],
+            sampler_mip_lod_bias: 0.0,
+            sampler_max_aniso: 1,
+            sampler_cmp_func: 1,
+            sampler_min_lod: 0.0,
+            sampler_max_lod: f32::MAX,
+            sampler_border_color: [0.0; 4],
+            _pad: 0,
+        };
+        assert_eq!(unsafe { call_op(&engine, Mt4UnixOp::CreateView, &mut va) }, 0);
+    }
+
+    let rs_blob = serialize_v1_rts0(&RootSignatureLayout::default());
+    let rs = engine.create_root_signature(dev, &rs_blob).unwrap();
+    let vs = encode_mt4m(
+        "vs_main",
+        "#include <metal_stdlib>\nusing namespace metal;\nvertex float4 vs_main(uint vid [[vertex_id]]) {\nfloat2 p[3] = { float2(-1, -1), float2(3, -1), float2(-1, 3) };\nreturn float4(p[vid], 0, 1); }",
+    );
+    let ps = encode_mt4m(
+        "ps_main",
+        "#include <metal_stdlib>\nusing namespace metal;\nstruct POut { float4 c0 [[color(0)]]; float4 c1 [[color(1)]]; };\nfragment POut ps_main() { POut o; o.c0 = float4(1, 0, 0, 1); o.c1 = float4(0, 1, 0, 1); return o; }",
+    );
+    let mut fmts = [0u32; 8];
+    fmts[0] = 28;
+    fmts[1] = 28;
+    let pso = engine
+        .create_graphics_pipeline_state(
+            dev,
+            rs,
+            &vs,
+            Some(&ps),
+            &[],
+            &UnixCreateGraphicsPipelineStateArgs {
+                device: dev.raw(),
+                root_signature: rs.raw(),
+                vs_ptr: vs.as_ptr(),
+                vs_len: vs.len() as u32,
+                _pad_vs: 0,
+                ps_ptr: ps.as_ptr(),
+                ps_len: ps.len() as u32,
+                _pad_ps: 0,
+                input_elements_ptr: core::ptr::null(),
+                num_input_elements: 0,
+                primitive_topology_type: 3,
+                num_render_targets: 2,
+                dsv_format: 0,
+                rtv_formats: fmts,
+                sample_count: 1,
+                sample_quality: 0,
+                sample_mask: u32::MAX,
+                cull_mode: 1,
+                fill_mode: 3,
+                front_counter_clockwise: 0,
+                depth_clip_enable: 1,
+                depth_enable: 0,
+                depth_write_mask: 0,
+                depth_func: 2,
+                stencil_enable: 0,
+                stencil_read_mask: 0,
+                stencil_write_mask: 0,
+                has_stream_output: 0,
+                _pad_st: [0],
+                blend_enable: [0; 8],
+                src_blend: [2; 8],
+                dst_blend: [1; 8],
+                blend_op: [1; 8],
+                src_blend_alpha: [2; 8],
+                dst_blend_alpha: [1; 8],
+                blend_op_alpha: [1; 8],
+                render_target_write_mask: [0xF; 8],
+                out_pso: 0,
+            },
+        )
+        .unwrap();
+
+    let mut pod = Vec::new();
+    push_cmd(
+        &mut pod,
+        CmdOp::ClearRenderTargetView,
+        &CmdClearRenderTargetView {
+            rtv_handle: rtv1_valid,
+            color: [0.0, 0.0, 1.0, 1.0],
+        },
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::OmSetRenderTargets,
+        &CmdOmSetRenderTargets {
+            num_rtvs: 2,
+            has_dsv: 0,
+            rtv_handles: [rtv0_null, rtv1_valid, 0, 0, 0, 0, 0, 0],
+            dsv_handle: 0,
+        },
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::SetGraphicsRootSignature,
+        &CmdSetHandle { handle: rs.raw() },
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::SetPipelineState,
+        &CmdSetHandle { handle: pso.raw() },
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::IaSetPrimitiveTopology,
+        &CmdIaSetPrimitiveTopology {
+            topology: 4,
+            _pad: 0,
+        },
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::DrawInstanced,
+        &CmdDrawInstanced {
+            vertex_count: 3,
+            instance_count: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        },
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::CopyTextureRegion,
+        &CmdCopyTextureRegion {
+            dst: rb.raw(),
+            src: rt1.raw(),
+            dst_subresource: 0,
+            src_subresource: 0,
+            dst_x: 0,
+            dst_y: 0,
+            dst_z: 0,
+            src_x: 0,
+            src_y: 0,
+            src_z: 0,
+            width: 4,
+            height: 4,
+            depth: 1,
+            has_src_box: 0,
+            dst_kind: TEXTURE_COPY_PLACED_FOOTPRINT,
+            src_kind: TEXTURE_COPY_SUBRESOURCE_INDEX,
+            footprint_offset: 0,
+            footprint_row_pitch: 256,
+            footprint_format: 28,
+            footprint_width: 4,
+            footprint_height: 4,
+            footprint_depth: 1,
+            _pad_end: 0,
+        },
+    );
+
+    let list = engine
+        .create_command_list(dev, 0, alloc, Handle::null())
+        .unwrap();
+    engine.close_command_list(list, &[&pod]).unwrap();
+    engine.execute_command_lists(queue, &[list]).unwrap();
+    engine.queue_signal(queue, fence, 1).unwrap();
+    assert!(engine.wait_for_fence(fence, 1, 5_000).unwrap());
+
+    let px = unsafe { core::slice::from_raw_parts(rb_cpu as *const u8, 4) };
+    assert_eq!(px, &[0, 255, 0, 255], "SV_Target1 green must land in rt1");
 }

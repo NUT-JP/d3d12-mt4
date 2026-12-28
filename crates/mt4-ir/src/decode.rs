@@ -11,7 +11,8 @@ use mt4_wire::{
     CmdOmSetRenderTargets, CmdOmSetStencilRef, CmdOp, CmdQueryOp, CmdResolveQueryData,
     CmdResolveSubresource, CmdResourceBarrier, CmdRsSetScissorRects, CmdRsSetViewports,
     CmdSetDescriptorHeaps,
-    CmdSetHandle, CmdSetRoot32BitConstants, CmdSetRootCbvSrvUav, CmdSetRootDescriptorTable,
+    CmdSetHandle, CmdSetPredication, CmdSetRoot32BitConstants, CmdSetRootCbvSrvUav,
+    CmdSetRootDescriptorTable,
     EnhancedBarrierGroupWire, GlobalBarrierWire, LegacyBarrierWire, ScissorWire,
     TextureBarrierWire, VertexBufferViewWire, ViewportWire, ENHANCED_BARRIER_BUFFER,
     ENHANCED_BARRIER_GLOBAL, ENHANCED_BARRIER_TEXTURE,
@@ -146,6 +147,7 @@ pub enum DecodedCmd {
         rects: Vec<ScissorWire>,
     },
     ResolveSubresource(CmdResolveSubresource),
+    SetPredication(CmdSetPredication),
 }
 
 struct Cursor<'a> {
@@ -881,6 +883,15 @@ fn decode_single(op: CmdOp, cur: &mut Cursor<'_>) -> Result<DecodedCmd, DecodeEr
                 dst_subresource: cur.read_u32()?,
                 src_subresource: cur.read_u32()?,
                 format: cur.read_u32()?,
+                _pad: cur.read_u32()?,
+            }))
+        }
+        CmdOp::SetPredication => {
+            let _ = size_of::<CmdSetPredication>();
+            Ok(DecodedCmd::SetPredication(CmdSetPredication {
+                resource: cur.read_u64()?,
+                offset: cur.read_u64()?,
+                op: cur.read_u32()?,
                 _pad: cur.read_u32()?,
             }))
         }

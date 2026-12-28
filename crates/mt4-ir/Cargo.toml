@@ -2,6 +2,11 @@
 name = "mt4-ir"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure safe Rust Direct3D 12 command stream decoder, TBDR pass optimizer, and Apple Metal 4 barrier resolver"
+keywords = ["d3d12", "metal", "metal4", "graphics", "ir"]
+categories = ["graphics", "rendering"]
 
 [dependencies]
-mt4-wire = { path = "../mt4-wire" }
+mt4-wire = { version = "0.1.0", path = "../mt4-wire" }

@@ -646,6 +646,51 @@ impl Mt4Engine {
             None
         };
         let mut entry = build_descriptor_entry(&device.hal, args, resource)?;
+        if args.kind == crate::descriptor_heap::VIEW_KIND_UAV && args.counter_resource != 0 {
+            if entry.kind != DescriptorKind::UavBuffer || entry.resource_id != 0 {
+                return Err(Mt4Error::InvalidArg(
+                    "CreateView UAV counter_resource is only valid for non-typed buffer UAVs"
+                        .into(),
+                ));
+            }
+            let counter_res = self
+                .tables
+                .resources
+                .get(Handle::from_raw(args.counter_resource))
+                .ok_or_else(|| {
+                    Mt4Error::InvalidArg("CreateView invalid counter_resource".into())
+                })?;
+            let cbuf = counter_res.as_buffer().ok_or_else(|| {
+                Mt4Error::InvalidArg("CreateView UAV counter_resource must be a buffer".into())
+            })?;
+            let counter_va = counter_res.gpu_va();
+            if counter_va == 0 {
+                return Err(Mt4Error::InvalidArg(
+                    "CreateView UAV counter_resource has null GPU VA".into(),
+                ));
+            }
+            if !args.counter_offset.is_multiple_of(4) {
+                return Err(Mt4Error::InvalidArg(format!(
+                    "CreateView UAV counter_offset {} must be 4-byte aligned",
+                    args.counter_offset
+                )));
+            }
+            let end = args.counter_offset.checked_add(4).ok_or_else(|| {
+                Mt4Error::InvalidArg("CreateView UAV counter_offset overflow".into())
+            })?;
+            if end > cbuf.len() {
+                return Err(Mt4Error::InvalidArg(format!(
+                    "CreateView UAV counter_offset {} exceeds counter buffer size {}",
+                    args.counter_offset,
+                    cbuf.len()
+                )));
+            }
+            let final_va = counter_va.checked_add(args.counter_offset).ok_or_else(|| {
+                Mt4Error::InvalidArg("CreateView UAV counter GPU VA overflow".into())
+            })?;
+            device.register_resource_handle(&counter_res, args.counter_resource);
+            entry.resource_id = final_va;
+        }
         if let Some(tex) = &entry.texture {
             let vraw = mt4_hal::Mt4Allocation::allocation_raw(tex) as usize;
             if vraw != 0 {

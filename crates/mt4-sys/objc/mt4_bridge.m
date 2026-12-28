@@ -407,6 +407,41 @@ Mt4Obj mt4_texture_new_view(
     }
 }
 
+Mt4Obj mt4_texture_new_view_swizzled(
+    Mt4Obj texture,
+    uint32_t pixel_format,
+    uint32_t texture_type,
+    uint32_t mip_start,
+    uint32_t mip_count,
+    uint32_t slice_start,
+    uint32_t slice_count,
+    uint8_t swizzle_r,
+    uint8_t swizzle_g,
+    uint8_t swizzle_b,
+    uint8_t swizzle_a)
+{
+    @autoreleasepool {
+        id<MTLTexture> tex = (__bridge id<MTLTexture>)texture;
+        if (!tex) return NULL;
+        @try {
+            MTLTextureSwizzleChannels swz = MTLTextureSwizzleChannelsMake(
+                (MTLTextureSwizzle)swizzle_r,
+                (MTLTextureSwizzle)swizzle_g,
+                (MTLTextureSwizzle)swizzle_b,
+                (MTLTextureSwizzle)swizzle_a);
+            id<MTLTexture> view = [tex newTextureViewWithPixelFormat:(MTLPixelFormat)pixel_format
+                                                        textureType:(MTLTextureType)texture_type
+                                                             levels:NSMakeRange(mip_start, mip_count)
+                                                             slices:NSMakeRange(slice_start, slice_count)
+                                                            swizzle:swz];
+            return mt4_box(view);
+        } @catch (NSException *ex) {
+            (void)ex;
+            return NULL;
+        }
+    }
+}
+
 uint64_t mt4_texture_gpu_resource_id(Mt4Obj texture) {
     @autoreleasepool {
         id<MTLTexture> tex = (__bridge id<MTLTexture>)texture;
@@ -457,6 +492,7 @@ Mt4Obj mt4_device_new_sampler_state(Mt4Obj device, const Mt4SamplerDesc *desc) {
         sd.compareFunction = (MTLCompareFunction)desc->compare_function;
         sd.lodMinClamp = desc->lod_min_clamp;
         sd.lodMaxClamp = desc->lod_max_clamp;
+        sd.borderColor = (MTLSamplerBorderColor)desc->border_color;
         sd.supportArgumentBuffers = desc->support_argument_buffers;
         id<MTLSamplerState> samp = [dev newSamplerStateWithDescriptor:sd];
         return mt4_box(samp);

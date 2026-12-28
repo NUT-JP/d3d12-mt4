@@ -1819,7 +1819,9 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             | Opcode::FirstBitLo
             | Opcode::FirstBitShi
             | Opcode::BfRev
-            | Opcode::BufInfo => 2,
+            | Opcode::BufInfo
+            | Opcode::ImmAtomicAlloc
+            | Opcode::ImmAtomicConsume => 2,
             Opcode::Add
             | Opcode::Mul
             | Opcode::Div
@@ -2622,6 +2624,9 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             }
             Opcode::ResInfo => self.emit_resinfo(ops, ins.controls)?,
             Opcode::BufInfo => self.emit_bufinfo(ops)?,
+            Opcode::ImmAtomicAlloc | Opcode::ImmAtomicConsume => {
+                self.emit_uav_counter(ins.opcode, ops)?;
+            }
             Opcode::AtomicAnd
             | Opcode::AtomicOr
             | Opcode::AtomicXor
@@ -3335,6 +3340,43 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         Ok(())
     }
 
+    fn emit_uav_counter(&mut self, opcode: Opcode, ops: &[Operand]) -> Result<(), DxbcError> {
+        let (dst, res_op) = (&ops[0], &ops[1]);
+        let (decl, binding, dyn_reg) = self.resolve_resource_binding(res_op)?;
+        self.line("{");
+        self.indent += 1;
+        self.line("uint _cnt = 0u;");
+        if let BindingLoc::TableEntry {
+            param_idx,
+            offset_in_descriptors,
+            base_register,
+        } = binding
+        {
+            let slot = Self::slot_expr_for_table(
+                offset_in_descriptors,
+                base_register,
+                decl.lower_bound,
+                &dyn_reg,
+            );
+            self.line(&format!(
+                "uint64_t _cva = reinterpret_cast<const device Mt4BufDescEntry*>(root_args->p{param_idx})[{slot}].tex_id;"
+            ));
+            self.line("if (_cva != 0ul) {");
+            self.indent += 1;
+            if opcode == Opcode::ImmAtomicAlloc {
+                self.line("_cnt = atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(_cva), 1u, memory_order_relaxed);");
+            } else {
+                self.line("_cnt = atomic_fetch_sub_explicit(reinterpret_cast<device atomic_uint*>(_cva), 1u, memory_order_relaxed) - 1u;");
+            }
+            self.indent -= 1;
+            self.line("}");
+        }
+        self.emit_store_dst(dst, "uint4(_cnt, _cnt, _cnt, _cnt)")?;
+        self.indent -= 1;
+        self.line("}");
+        Ok(())
+    }
+
     fn emit_atomic(&mut self, opcode: Opcode, ops: &[Operand]) -> Result<(), DxbcError> {
         let is_imm = matches!(
             opcode,
@@ -3415,34 +3457,138 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             self.indent -= 1;
             self.line("}");
         } else {
-            let decl = self.emit_buf_va_and_len(res_op)?;
-            match decl.dim {
-                ResourceDim::RawBuffer => {
-                    self.line(&format!("uint64_t _boff = uint64_t({a0});"));
-                }
-                ResourceDim::StructuredBuffer => {
-                    let stride = decl.byte_stride as u64;
-                    self.line(&format!(
-                        "uint64_t _boff = uint64_t({a0}) * {stride}ul + uint64_t({a1});"
+            let (decl, binding, dyn_reg) = self.resolve_resource_binding(res_op)?;
+            if matches!(
+                decl.dim,
+                ResourceDim::Texture1D
+                    | ResourceDim::Texture1DArray
+                    | ResourceDim::Texture2D
+                    | ResourceDim::Texture2DArray
+                    | ResourceDim::Texture3D
+            ) {
+                let a2 = self.eval_u32(addr_op, 2)?;
+                let ret_ty = if is_signed {
+                    ReturnType::Sint
+                } else {
+                    ReturnType::Uint
+                };
+                let tex_ty = msl_texture_type(decl.dim, ret_ty, true, false)?;
+                let BindingLoc::TableEntry {
+                    param_idx,
+                    offset_in_descriptors,
+                    base_register,
+                } = binding
+                else {
+                    return Err(DxbcError::EmitError(
+                        "texture UAV atomic requires descriptor table binding".into(),
                     ));
+                };
+                let slot = Self::slot_expr_for_table(
+                    offset_in_descriptors,
+                    base_register,
+                    decl.lower_bound,
+                    &dyn_reg,
+                );
+                self.line(&format!(
+                    "auto _tex = reinterpret_cast<const device Mt4TexDescEntry<{tex_ty}>*>(root_args->p{param_idx})[{slot}].tex;"
+                ));
+                let (coord_arg, bounds_cond) = match decl.dim {
+                    ResourceDim::Texture1D => (
+                        a0.clone(),
+                        format!("(({a0}) < _tex.get_width())"),
+                    ),
+                    ResourceDim::Texture1DArray => (
+                        format!("{a0}, {a1}"),
+                        format!("(({a0}) < _tex.get_width() && ({a1}) < _tex.get_array_size())"),
+                    ),
+                    ResourceDim::Texture2D => (
+                        format!("uint2({a0}, {a1})"),
+                        format!("(({a0}) < _tex.get_width() && ({a1}) < _tex.get_height())"),
+                    ),
+                    ResourceDim::Texture2DArray => (
+                        format!("uint2({a0}, {a1}), {a2}"),
+                        format!("(({a0}) < _tex.get_width() && ({a1}) < _tex.get_height() && ({a2}) < _tex.get_array_size())"),
+                    ),
+                    ResourceDim::Texture3D => (
+                        format!("uint3({a0}, {a1}, {a2})"),
+                        format!("(({a0}) < _tex.get_width() && ({a1}) < _tex.get_height() && ({a2}) < _tex.get_depth())"),
+                    ),
+                    _ => unreachable!(),
+                };
+                let v4_expr = if is_signed {
+                    "int4(as_type<int>(_aval), 0, 0, 0)"
+                } else {
+                    "uint4(_aval, 0u, 0u, 0u)"
+                };
+                self.line(&format!("if ({bounds_cond}) {{"));
+                self.indent += 1;
+                if is_cmp {
+                    self.line("uint4 _exp4 = uint4(_acmp, 0u, 0u, 0u);");
+                    self.line(&format!(
+                        "_tex.atomic_compare_exchange_weak({coord_arg}, &_exp4, uint4(_aval, 0u, 0u, 0u));"
+                    ));
+                    self.line("_old = _exp4.x;");
+                } else {
+                    let fn_name = match opcode {
+                        Opcode::AtomicIAdd | Opcode::ImmAtomicIAdd => "atomic_fetch_add",
+                        Opcode::AtomicAnd | Opcode::ImmAtomicAnd => "atomic_fetch_and",
+                        Opcode::AtomicOr | Opcode::ImmAtomicOr => "atomic_fetch_or",
+                        Opcode::AtomicXor | Opcode::ImmAtomicXor => "atomic_fetch_xor",
+                        Opcode::ImmAtomicExch => "atomic_exchange",
+                        Opcode::AtomicUMax
+                        | Opcode::ImmAtomicUMax
+                        | Opcode::AtomicIMax
+                        | Opcode::ImmAtomicIMax => "atomic_fetch_max",
+                        Opcode::AtomicUMin
+                        | Opcode::ImmAtomicUMin
+                        | Opcode::AtomicIMin
+                        | Opcode::ImmAtomicIMin => "atomic_fetch_min",
+                        other => {
+                            return Err(DxbcError::EmitError(format!(
+                                "unsupported texture atomic {other:?}"
+                            )));
+                        }
+                    };
+                    if is_signed {
+                        self.line(&format!(
+                            "_old = as_type<uint>(_tex.{fn_name}({coord_arg}, {v4_expr}).x);"
+                        ));
+                    } else {
+                        self.line(&format!("_old = _tex.{fn_name}({coord_arg}, {v4_expr}).x;"));
+                    }
                 }
-                ResourceDim::Buffer => {
-                    self.line(&format!("uint64_t _boff = uint64_t({a0}) * 4ul;"));
+                self.indent -= 1;
+                self.line("}");
+            } else {
+                let decl = self.emit_buf_va_and_len(res_op)?;
+                match decl.dim {
+                    ResourceDim::RawBuffer => {
+                        self.line(&format!("uint64_t _boff = uint64_t({a0});"));
+                    }
+                    ResourceDim::StructuredBuffer => {
+                        let stride = decl.byte_stride as u64;
+                        self.line(&format!(
+                            "uint64_t _boff = uint64_t({a0}) * {stride}ul + uint64_t({a1});"
+                        ));
+                    }
+                    ResourceDim::Buffer => {
+                        self.line(&format!("uint64_t _boff = uint64_t({a0}) * 4ul;"));
+                    }
+                    other => {
+                        return Err(DxbcError::EmitError(format!(
+                            "atomic operations on {other:?} textures not yet lowered"
+                        )));
+                    }
                 }
-                other => {
-                    return Err(DxbcError::EmitError(format!(
-                        "atomic operations on {other:?} textures not yet lowered"
-                    )));
-                }
+                self.line("if (_va != 0ul && (!_bounded || (_boff + 4ul <= uint64_t(_blen)))) {");
+                self.indent += 1;
+                self.line(&format!(
+                    "device {atomic_ty}* _ap = reinterpret_cast<device {atomic_ty}*>(_va + _boff);"
+                ));
+                self.emit_atomic_call(opcode, is_signed);
+                self.indent -= 1;
+                self.line("}");
             }
-            self.line("if (_va != 0ul && (!_bounded || (_boff + 4ul <= uint64_t(_blen)))) {");
-            self.indent += 1;
-            self.line(&format!(
-                "device {atomic_ty}* _ap = reinterpret_cast<device {atomic_ty}*>(_va + _boff);"
-            ));
-            self.emit_atomic_call(opcode, is_signed);
-            self.indent -= 1;
-            self.line("}");
         }
 
         if let Some(pdst) = prev_dst {

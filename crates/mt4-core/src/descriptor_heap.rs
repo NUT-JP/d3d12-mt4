@@ -148,6 +148,7 @@ pub struct DescriptorEntry {
     pub kind: DescriptorKind,
     pub resource: Option<Arc<ResourceState>>,
     pub texture: Option<Mt4Texture>,
+    pub texture_type: Option<Mt4TextureType>,
     pub sampler: Option<Mt4SamplerState>,
     pub gpu_va: u64,
     pub resource_id: u64,
@@ -167,6 +168,7 @@ impl Default for DescriptorEntry {
             kind: DescriptorKind::Empty,
             resource: None,
             texture: None,
+            texture_type: None,
             sampler: None,
             gpu_va: 0,
             resource_id: 0,
@@ -600,6 +602,41 @@ fn dsv_dimension_to_mt4(
     }
 }
 
+fn d3d12_float_border_to_mt4(c: [f32; 4]) -> mt4_hal::Mt4SamplerBorderColor {
+    if c[3] == 0.0 && c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0 {
+        mt4_hal::Mt4SamplerBorderColor::TransparentBlack
+    } else if c[0] > 0.5 && c[1] > 0.5 && c[2] > 0.5 {
+        mt4_hal::Mt4SamplerBorderColor::OpaqueWhite
+    } else {
+        mt4_hal::Mt4SamplerBorderColor::OpaqueBlack
+    }
+}
+
+fn d3d12_shader4_component_mapping_to_swizzle(
+    mapping: u32,
+) -> Option<[mt4_hal::Mt4TextureSwizzle; 4]> {
+    if mapping == 0 || (mapping & 0xFFF) == 0x688 {
+        return None;
+    }
+    let map_ch = |v: u32| -> mt4_hal::Mt4TextureSwizzle {
+        match v & 7 {
+            0 => mt4_hal::Mt4TextureSwizzle::Red,
+            1 => mt4_hal::Mt4TextureSwizzle::Green,
+            2 => mt4_hal::Mt4TextureSwizzle::Blue,
+            3 => mt4_hal::Mt4TextureSwizzle::Alpha,
+            4 => mt4_hal::Mt4TextureSwizzle::Zero,
+            5 => mt4_hal::Mt4TextureSwizzle::One,
+            _ => mt4_hal::Mt4TextureSwizzle::Zero,
+        }
+    };
+    Some([
+        map_ch(mapping),
+        map_ch(mapping >> 3),
+        map_ch(mapping >> 6),
+        map_ch(mapping >> 9),
+    ])
+}
+
 pub fn build_descriptor_entry(
     device: &Mt4Device,
     args: &UnixCreateViewArgs,
@@ -624,6 +661,7 @@ pub fn build_descriptor_entry(
                 },
                 lod_min_clamp: args.sampler_min_lod,
                 lod_max_clamp: args.sampler_max_lod.max(args.sampler_min_lod),
+                border_color: d3d12_float_border_to_mt4(args.sampler_border_color),
                 support_argument_buffers: true,
             };
             let samp = device.new_sampler_state(&sd)?;
@@ -637,6 +675,7 @@ pub fn build_descriptor_entry(
                 kind: DescriptorKind::Sampler,
                 resource: None,
                 texture: None,
+                texture_type: None,
                 sampler: Some(samp),
                 gpu_va: 0,
                 resource_id,
@@ -667,6 +706,7 @@ pub fn build_descriptor_entry(
                 kind: DescriptorKind::Cbv,
                 resource,
                 texture: None,
+                texture_type: None,
                 sampler: None,
                 gpu_va,
                 resource_id: 0,
@@ -682,7 +722,6 @@ pub fn build_descriptor_entry(
         }
         VIEW_KIND_SRV | VIEW_KIND_UAV => {
             let Some(res) = resource else {
-                // D3D12 null descriptor (pResource == NULL): write zeroed valid slot.
                 let kind = match (args.kind, args.view_dimension) {
                     (VIEW_KIND_SRV, 1) => DescriptorKind::SrvBuffer,
                     (VIEW_KIND_SRV, _) => DescriptorKind::SrvTexture,
@@ -792,6 +831,7 @@ pub fn build_descriptor_entry(
                         kind,
                         resource: Some(res.clone()),
                         texture: tex_buf,
+                        texture_type: None,
                         sampler: None,
                         gpu_va: va,
                         resource_id,
@@ -889,20 +929,50 @@ pub fn build_descriptor_entry(
                         args.tex_array_size
                     };
 
-                    let view_tex = if target_fmt != *mt4_format
+                    let view_mip_count = mip_count
+                        .min((*mip_levels as u32).saturating_sub(mip_start).max(1));
+                    let (view_slice_start, view_slice_count, slice_mismatch) =
+                        if target_tex_type == Mt4TextureType::D3 {
+                            // Metal 3D textures always have arrayLength == 1; FirstWSlice/WSize are
+                            // preserved in DescriptorEntry for software ClearUAV range handling.
+                            (0u32, 1u32, false)
+                        } else {
+                            let clamped = slice_count.min(
+                                (*depth_or_array as u32).saturating_sub(slice_start).max(1),
+                            );
+                            (
+                                slice_start,
+                                clamped,
+                                slice_start != 0 || clamped != *depth_or_array as u32,
+                            )
+                        };
+
+                    let custom_swizzle = if args.kind == VIEW_KIND_SRV {
+                        d3d12_shader4_component_mapping_to_swizzle(args.shader_4_comp_mapping)
+                    } else {
+                        None
+                    };
+                    let view_tex = if let Some(swz) = custom_swizzle {
+                        texture.new_view_swizzled(
+                            target_fmt,
+                            target_tex_type,
+                            (mip_start, view_mip_count),
+                            (view_slice_start, view_slice_count),
+                            swz,
+                        )?
+                    } else if target_fmt != *mt4_format
                         || target_tex_type != base_tex_type
                         || mip_start != 0
-                        || mip_count != *mip_levels as u32
-                        || slice_start != 0
-                        || slice_count != *depth_or_array as u32
+                        || view_mip_count != *mip_levels as u32
+                        || slice_mismatch
                     {
                         texture.new_view(
                             target_fmt,
                             target_tex_type,
                             mip_start,
-                            mip_count,
-                            slice_start,
-                            slice_count,
+                            view_mip_count,
+                            view_slice_start,
+                            view_slice_count,
                         )?
                     } else {
                         texture.clone()
@@ -923,6 +993,7 @@ pub fn build_descriptor_entry(
                         kind,
                         resource: Some(res.clone()),
                         texture: Some(view_tex),
+                        texture_type: Some(target_tex_type),
                         sampler: None,
                         gpu_va: 0,
                         resource_id: rid,
@@ -943,9 +1014,16 @@ pub fn build_descriptor_entry(
             }
         }
         VIEW_KIND_RTV | VIEW_KIND_DSV => {
-            let res = resource.ok_or_else(|| {
-                Mt4Error::InvalidArg("RTV/DSV requires a valid resource handle".into())
-            })?;
+            let Some(res) = resource else {
+                return Ok(DescriptorEntry {
+                    kind: if args.kind == VIEW_KIND_RTV {
+                        DescriptorKind::Rtv
+                    } else {
+                        DescriptorKind::Dsv
+                    },
+                    ..Default::default()
+                });
+            };
             match &res.backing {
                 ResourceBacking::Texture {
                     texture,
@@ -1060,6 +1138,7 @@ pub fn build_descriptor_entry(
                         },
                         resource: Some(res.clone()),
                         texture: Some(view_tex),
+                        texture_type: None,
                         sampler: None,
                         gpu_va: 0,
                         resource_id: rid,

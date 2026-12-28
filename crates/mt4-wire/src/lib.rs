@@ -205,6 +205,7 @@ pub enum CmdOp {
     ResolveQueryData = 56,
     ClearUnorderedAccessView = 57,
     ResolveSubresource = 58,
+    SetPredication = 59,
 }
 
 impl CmdOp {
@@ -243,6 +244,7 @@ impl CmdOp {
             56 => Some(Self::ResolveQueryData),
             57 => Some(Self::ClearUnorderedAccessView),
             58 => Some(Self::ResolveSubresource),
+            59 => Some(Self::SetPredication),
             _ => None,
         }
     }
@@ -602,6 +604,15 @@ pub struct CmdResolveSubresource {
     pub dst_subresource: u32,
     pub src_subresource: u32,
     pub format: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct CmdSetPredication {
+    pub resource: u64,
+    pub offset: u64,
+    pub op: u32,
     pub _pad: u32,
 }
 

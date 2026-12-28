@@ -72,7 +72,7 @@ pub struct RenderPipelineDescriptor<'a> {
 }
 
 pub struct ColorAttachmentPassDesc<'a> {
-    pub texture: &'a Mt4Texture,
+    pub texture: Option<&'a Mt4Texture>,
     pub level: u32,
     pub slice: u32,
     pub depth_plane: u32,

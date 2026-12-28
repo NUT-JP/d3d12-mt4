@@ -69,6 +69,7 @@ typedef enum Mt4CmdOp {
     MT4_CMD_RESOLVE_QUERY_DATA = 56u,
     MT4_CMD_CLEAR_UNORDERED_ACCESS_VIEW = 57u,
     MT4_CMD_RESOLVE_SUBRESOURCE = 58u,
+    MT4_CMD_SET_PREDICATION = 59u,
 } Mt4CmdOp;
 
 typedef enum Mt4UnixOp {
@@ -387,6 +388,13 @@ uint32_t src_subresource;
 uint32_t format;
 uint32_t _pad;
 } Mt4CmdResolveSubresource;
+
+typedef struct Mt4CmdSetPredication {
+uint64_t resource;
+uint64_t offset;
+uint32_t op;
+uint32_t _pad;
+} Mt4CmdSetPredication;
 
 typedef struct Mt4UnixInitArgs {
 uint32_t abi_version;
@@ -954,6 +962,11 @@ _Static_assert(offsetof(Mt4CmdResolveSubresource, dst_subresource) == 16, "offse
 _Static_assert(offsetof(Mt4CmdResolveSubresource, src_subresource) == 20, "offset mismatch: Mt4CmdResolveSubresource.src_subresource");
 _Static_assert(offsetof(Mt4CmdResolveSubresource, format) == 24, "offset mismatch: Mt4CmdResolveSubresource.format");
 _Static_assert(offsetof(Mt4CmdResolveSubresource, _pad) == 28, "offset mismatch: Mt4CmdResolveSubresource._pad");
+_Static_assert(sizeof(Mt4CmdSetPredication) == 24, "size mismatch: Mt4CmdSetPredication");
+_Static_assert(offsetof(Mt4CmdSetPredication, resource) == 0, "offset mismatch: Mt4CmdSetPredication.resource");
+_Static_assert(offsetof(Mt4CmdSetPredication, offset) == 8, "offset mismatch: Mt4CmdSetPredication.offset");
+_Static_assert(offsetof(Mt4CmdSetPredication, op) == 16, "offset mismatch: Mt4CmdSetPredication.op");
+_Static_assert(offsetof(Mt4CmdSetPredication, _pad) == 20, "offset mismatch: Mt4CmdSetPredication._pad");
 _Static_assert(sizeof(Mt4UnixInitArgs) == 152, "size mismatch: Mt4UnixInitArgs");
 _Static_assert(offsetof(Mt4UnixInitArgs, abi_version) == 0, "offset mismatch: Mt4UnixInitArgs.abi_version");
 _Static_assert(offsetof(Mt4UnixInitArgs, out_metal4_supported) == 4, "offset mismatch: Mt4UnixInitArgs.out_metal4_supported");

@@ -527,6 +527,35 @@ impl Mt4Texture {
             .map(|raw| Self { raw })
             .ok_or(HalError::AllocationFailed("MTLTextureView"))
     }
+    pub fn new_view_swizzled(
+        &self,
+        pixel_format: Mt4PixelFormat,
+        texture_type: Mt4TextureType,
+        mip_range: (u32, u32),
+        slice_range: (u32, u32),
+        swizzle: [Mt4TextureSwizzle; 4],
+    ) -> Result<Self, HalError> {
+        let (mip_start, mip_count) = mip_range;
+        let (slice_start, slice_count) = slice_range;
+        let ptr = unsafe {
+            mt4_texture_new_view_swizzled(
+                self.raw.as_ptr(),
+                pixel_format.0,
+                texture_type as u32,
+                mip_start,
+                mip_count,
+                slice_start,
+                slice_count,
+                swizzle[0] as u8,
+                swizzle[1] as u8,
+                swizzle[2] as u8,
+                swizzle[3] as u8,
+            )
+        };
+        NonNull::new(ptr)
+            .map(|raw| Self { raw })
+            .ok_or(HalError::AllocationFailed("MTLTextureViewSwizzled"))
+    }
 }
 
 impl Mt4SamplerState {
@@ -757,7 +786,7 @@ impl Mt4CommandBuffer {
         };
         for (i, ca) in desc.color_attachments.iter().take(8).enumerate() {
             raw_desc.color_attachments[i] = Mt4ColorAttachmentDesc {
-                texture: ca.texture.raw(),
+                texture: ca.texture.map_or(core::ptr::null_mut(), |t| t.raw()),
                 level: ca.level,
                 slice: ca.slice,
                 depth_plane: ca.depth_plane,
@@ -1105,6 +1134,7 @@ impl Mt4Device {
             compare_function: desc.compare_function as u32,
             lod_min_clamp: desc.lod_min_clamp,
             lod_max_clamp: desc.lod_max_clamp,
+            border_color: desc.border_color as u32,
             support_argument_buffers: desc.support_argument_buffers,
         };
         let ptr = unsafe { mt4_device_new_sampler_state(self.raw.as_ptr(), &raw_desc) };

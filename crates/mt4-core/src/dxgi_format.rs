@@ -54,6 +54,7 @@ pub fn dxgi_to_mt4_pixel_format(dxgi: u32) -> Option<Mt4PixelFormat> {
         62 => Some(Mt4PixelFormat::R8_UINT),         // R8_UINT
         63 => Some(Mt4PixelFormat::R8_SNORM),        // R8_SNORM
         64 => Some(Mt4PixelFormat::R8_SINT),         // R8_SINT
+        65 => Some(Mt4PixelFormat::A8_UNORM),        // A8_UNORM
         67 => Some(Mt4PixelFormat::RGB9E5_FLOAT),    // R9G9B9E5_SHAREDEXP
         70 | 71 => Some(Mt4PixelFormat::BC1_RGBA),   // BC1_TYPELESS / BC1_UNORM
         72 => Some(Mt4PixelFormat::BC1_RGBA_SRGB),   // BC1_UNORM_SRGB

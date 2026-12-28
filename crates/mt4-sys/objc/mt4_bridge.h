@@ -119,6 +119,7 @@ typedef struct Mt4SamplerDesc {
     uint32_t compare_function;
     float lod_min_clamp;
     float lod_max_clamp;
+    uint32_t border_color;
     bool support_argument_buffers;
 } Mt4SamplerDesc;
 
@@ -284,6 +285,18 @@ Mt4Obj mt4_texture_new_view(
     uint32_t mip_count,
     uint32_t slice_start,
     uint32_t slice_count);
+Mt4Obj mt4_texture_new_view_swizzled(
+    Mt4Obj texture,
+    uint32_t pixel_format,
+    uint32_t texture_type,
+    uint32_t mip_start,
+    uint32_t mip_count,
+    uint32_t slice_start,
+    uint32_t slice_count,
+    uint8_t swizzle_r,
+    uint8_t swizzle_g,
+    uint8_t swizzle_b,
+    uint8_t swizzle_a);
 uint64_t mt4_texture_gpu_resource_id(Mt4Obj texture);
 uint32_t mt4_texture_width(Mt4Obj texture);
 uint32_t mt4_texture_height(Mt4Obj texture);

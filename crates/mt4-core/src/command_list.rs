@@ -12,8 +12,8 @@ use mt4_hal::{
 };
 use mt4_ir::{
     compile_command_stream, BarrierScope, CompiledComputePass, CompiledPass, CompiledRenderPass,
-    ComputeCmd, ComputeStateSnapshot, GraphicsStateSnapshot, LoadAction, Mt4Barrier, RenderCmd,
-    RootBindingValue, StoreAction,
+    ComputeCmd, ComputeStateSnapshot, GraphicsStateSnapshot, LoadAction, Mt4Barrier,
+    PredicationState, RenderCmd, RootBindingValue, StoreAction,
 };
 use mt4_wire::{
     CmdExecuteIndirect, CommandSignatureTag, Handle, PipelineStateTag, QueryHeapTag, ResourceTag,
@@ -241,15 +241,37 @@ impl PooledEncoderBundle {
     }
 }
 
-#[derive(Default)]
+#[derive(Copy, Clone)]
+struct BoundStaticSampler {
+    slot: u32,
+    visibility: u32,
+    rid: u64,
+}
+
 struct ArgState {
-    buffer_vas: [Option<u64>; 16],
-    root_constants: [Option<Vec<u32>>; 16],
+    buffer_vas: [Option<u64>; 64],
+    root_constants: [Option<Vec<u32>>; 64],
     vb_views: [Option<(u64, u32)>; 15],
     textures: Vec<(u32, u64)>,
     samplers: Vec<(u32, u64)>,
+    static_samplers: Vec<BoundStaticSampler>,
     is_ir_pso: bool,
     dirty: bool,
+}
+
+impl Default for ArgState {
+    fn default() -> Self {
+        Self {
+            buffer_vas: [None; 64],
+            root_constants: [const { None }; 64],
+            vb_views: [None; 15],
+            textures: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            is_ir_pso: false,
+            dirty: false,
+        }
+    }
 }
 
 impl ArgState {
@@ -261,7 +283,7 @@ impl ArgState {
     }
 
     fn set_buffer(&mut self, slot: u32, va: u64) {
-        if (slot as usize) < 16 {
+        if (slot as usize) < 64 {
             self.buffer_vas[slot as usize] = Some(va);
             self.dirty = true;
         }
@@ -299,9 +321,30 @@ impl ArgState {
     }
 
     fn apply_root_signature(&mut self, rs: &RootSignatureState) {
-        for (reg, samp) in &rs.static_samplers {
-            self.set_sampler(*reg, samp.gpu_resource_id());
+        self.static_samplers.clear();
+        for ss in &rs.static_samplers {
+            if ss.metal_slot < MAX_SAMPLER_SLOTS {
+                self.static_samplers.push(BoundStaticSampler {
+                    slot: ss.metal_slot,
+                    visibility: ss.visibility,
+                    rid: ss.sampler.gpu_resource_id(),
+                });
+            }
         }
+        if !self.static_samplers.is_empty() {
+            self.dirty = true;
+        }
+    }
+
+    fn has_disjoint_stage_samplers(&self) -> bool {
+        for (i, s1) in self.static_samplers.iter().enumerate() {
+            for s2 in &self.static_samplers[i + 1..] {
+                if s1.slot == s2.slot && s1.visibility != s2.visibility {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn apply_root_binding(
@@ -315,9 +358,9 @@ impl ArgState {
         let buf_slot = match rs {
             Some(rs_state) => rs_state.slot_plan.root_buffer_slot(root_param)?,
             None => {
-                if root_param >= 16 {
+                if root_param >= 64 {
                     return Err(Mt4Error::InvalidArg(format!(
-                        "root parameter {root_param} exceeds 0..=15"
+                        "root parameter {root_param} exceeds 0..=63"
                     )));
                 }
                 root_param
@@ -368,7 +411,10 @@ impl ArgState {
                                         .saturating_add(i as u32);
                                     if let Some(entry) = heap.get_slot(slot as usize) {
                                         if entry.resource_id != 0 {
-                                            let reg = r.metal_slot_base + i as u32;
+                                            let Some(reg) = r.metal_slot_base.checked_add(i as u32)
+                                            else {
+                                                break;
+                                            };
                                             match entry.kind {
                                                 DescriptorKind::SrvTexture
                                                 | DescriptorKind::UavTexture
@@ -388,7 +434,6 @@ impl ArgState {
                             return Ok(());
                         }
                     }
-                    // Fallback when root signature wasn't set: inspect first slot.
                     if let Some(entry) = heap.get_slot(start_slot) {
                         if entry.resource_id != 0 {
                             match entry.kind {
@@ -459,6 +504,7 @@ impl ArgState {
         scratch: &'a mut EncoderScratch,
         top_va: u64,
         include_vbs: bool,
+        stage_vis: Option<u32>,
     ) -> Mt4Result<&'a mut Mt4ArgumentTable> {
         let table = scratch.next_arg_table(device)?;
         table.set_address(top_va, 2);
@@ -472,6 +518,11 @@ impl ArgState {
         }
         for (slot, rid) in &self.textures {
             table.set_texture_id(*rid, *slot);
+        }
+        for ss in &self.static_samplers {
+            if stage_vis.is_none_or(|sv| ss.visibility == 0 || ss.visibility == sv) {
+                table.set_sampler_id(ss.rid, ss.slot);
+            }
         }
         for (slot, rid) in &self.samplers {
             table.set_sampler_id(*rid, *slot);
@@ -498,7 +549,7 @@ impl ArgState {
                         Some(r) => r.slot_plan.root_buffer_slot(root_param)?,
                         None => root_param,
                     } as usize;
-                    if slot < 16 {
+                    if slot < 64 {
                         let slot_words = self.root_constants[slot].get_or_insert_with(Vec::new);
                         let end = (dest_offset as usize).saturating_add(num_32bit as usize).min(64);
                         if slot_words.len() < end {
@@ -519,7 +570,7 @@ impl ArgState {
                         Some(r) => r.slot_plan.root_buffer_slot(root_param)?,
                         None => root_param,
                     };
-                    if slot < 16 {
+                    if slot < 64 {
                         self.set_buffer(slot, 0);
                         modified = true;
                     }
@@ -539,6 +590,7 @@ impl ArgState {
         scratch: &'a mut EncoderScratch,
         rs: Option<&RootSignatureState>,
         include_vbs: bool,
+        stage_vis: Option<u32>,
     ) -> Mt4Result<&'a mut Mt4ArgumentTable> {
         let ir_top_ab = if self.is_ir_pso {
             if let Some(rs_state) = rs {
@@ -559,7 +611,7 @@ impl ArgState {
                 table.set_address(va, 2);
             }
         } else {
-            for (i, va) in self.buffer_vas.iter().enumerate() {
+            for (i, va) in self.buffer_vas.iter().take(16).enumerate() {
                 if let Some(addr) = va {
                     table.set_address(*addr, i as u32);
                 }
@@ -578,6 +630,11 @@ impl ArgState {
         for (slot, rid) in &self.textures {
             table.set_texture_id(*rid, *slot);
         }
+        for ss in &self.static_samplers {
+            if stage_vis.is_none_or(|sv| ss.visibility == 0 || ss.visibility == sv) {
+                table.set_sampler_id(ss.rid, ss.slot);
+            }
+        }
         for (slot, rid) in &self.samplers {
             table.set_sampler_id(*rid, *slot);
         }
@@ -594,7 +651,7 @@ impl ArgState {
         if !self.dirty {
             return Ok(());
         }
-        let table = self.populate_argument_table(device, scratch, rs, false)?;
+        let table = self.populate_argument_table(device, scratch, rs, false, Some(0))?;
         enc.set_argument_table(Some(table));
         self.dirty = false;
         Ok(())
@@ -610,8 +667,15 @@ impl ArgState {
         if !self.dirty {
             return Ok(());
         }
-        let table = self.populate_argument_table(device, scratch, rs, true)?;
-        enc.set_argument_table(Some(table), Mt4RenderStages::ALL_GRAPHICS);
+        if self.has_disjoint_stage_samplers() {
+            let vs_table = self.populate_argument_table(device, scratch, rs, true, Some(1))?;
+            enc.set_argument_table(Some(vs_table), Mt4RenderStages::VERTEX);
+            let ps_table = self.populate_argument_table(device, scratch, rs, false, Some(5))?;
+            enc.set_argument_table(Some(ps_table), Mt4RenderStages::FRAGMENT);
+        } else {
+            let table = self.populate_argument_table(device, scratch, rs, true, None)?;
+            enc.set_argument_table(Some(table), Mt4RenderStages::ALL_GRAPHICS);
+        }
         self.dirty = false;
         Ok(())
     }
@@ -783,13 +847,26 @@ fn encode_passes_into_bundle(
         .use_residency_set(device.residency.residency_set());
 
     let res = (|| -> Mt4Result<()> {
-        for pass in passes {
+        for (pass_idx, pass) in passes.iter().enumerate() {
+            let is_first_pass = pass_idx == 0;
             match pass {
                 CompiledPass::Compute(cp) => {
-                    encode_compute_pass(device, &mut bundle.cmd_buf, &mut bundle.scratch, cp)?;
+                    encode_compute_pass(
+                        device,
+                        &mut bundle.cmd_buf,
+                        &mut bundle.scratch,
+                        cp,
+                        is_first_pass,
+                    )?;
                 }
                 CompiledPass::Render(rp) => {
-                    encode_render_pass(device, &mut bundle.cmd_buf, &mut bundle.scratch, rp)?;
+                    encode_render_pass(
+                        device,
+                        &mut bundle.cmd_buf,
+                        &mut bundle.scratch,
+                        rp,
+                        is_first_pass,
+                    )?;
                 }
                 CompiledPass::WriteTimestamp { query_heap, index } => {
                     let qh = device
@@ -941,43 +1018,130 @@ fn validate_indirect_arg_buffer(
     Ok(arg_va)
 }
 
+fn resolve_predication_va(
+    device: &DeviceState,
+    pred: PredicationState,
+) -> Mt4Result<u64> {
+    let pred_res = device
+        .tables
+        .resources
+        .get(Handle::<ResourceTag>::from_raw(pred.resource))
+        .ok_or_else(|| Mt4Error::InvalidArg("SetPredication invalid resource".into()))?;
+    let pred_buf = pred_res
+        .as_buffer()
+        .ok_or_else(|| Mt4Error::InvalidArg("SetPredication resource is not a buffer".into()))?;
+    let base_va = pred_res.gpu_va();
+    if base_va == 0 {
+        return Err(Mt4Error::InvalidArg(
+            "SetPredication buffer has no GPU VA".into(),
+        ));
+    }
+    let end = pred
+        .offset
+        .checked_add(8)
+        .ok_or_else(|| Mt4Error::InvalidArg("SetPredication offset overflow".into()))?;
+    if end > pred_buf.len() {
+        return Err(Mt4Error::InvalidArg(format!(
+            "SetPredication range [{}..{}) exceeds buffer len {}",
+            pred.offset,
+            end,
+            pred_buf.len()
+        )));
+    }
+    base_va
+        .checked_add(pred.offset)
+        .ok_or_else(|| Mt4Error::InvalidArg("SetPredication VA overflow".into()))
+}
+
+fn resolve_pred_single_indirect(
+    device: &DeviceState,
+    scratch: &mut EncoderScratch,
+    enc: &mut Mt4ComputeEncoder<'_>,
+    src_words: &[u32],
+    action_kind: u32,
+    pred: PredicationState,
+) -> Mt4Result<u64> {
+    let pred_va = resolve_predication_va(device, pred)?;
+    let src_va = scratch.alloc_constants(device, src_words)?;
+    let dummy_cnt_va = scratch.alloc_zeroed(device, 8)?;
+    let dst_va = scratch.alloc_zeroed(device, 32)?;
+    let params = [1u32, 8u32, 0u32, action_kind, 0u32, 1u32, pred.op, 0u32];
+    let params_va = scratch.alloc_constants(device, &params)?;
+
+    let clamp_pso = device.indirect_clamp_pso()?;
+    let table = scratch.next_arg_table(device)?;
+    table.set_address(params_va, 0);
+    table.set_address(src_va, 1);
+    table.set_address(dummy_cnt_va, 2);
+    table.set_address(dst_va, 3);
+    table.set_address(pred_va, 4);
+
+    enc.set_pipeline_state(clamp_pso);
+    enc.set_argument_table(Some(table));
+    enc.dispatch_threadgroups(
+        Mt4Size {
+            width: 1,
+            height: 1,
+            depth: 1,
+        },
+        Mt4Size {
+            width: 1,
+            height: 1,
+            depth: 1,
+        },
+    );
+    Ok(dst_va)
+}
+
 fn resolve_indirect_clamp(
     device: &DeviceState,
     scratch: &mut EncoderScratch,
     enc: &mut Mt4ComputeEncoder<'_>,
     sig: &CommandSignatureState,
     ind: &CmdExecuteIndirect,
+    pred: Option<PredicationState>,
 ) -> Mt4Result<u64> {
     let arg_va = validate_indirect_arg_buffer(device, sig, ind)?;
-    let cnt_res = device
-        .tables
-        .resources
-        .get(Handle::<ResourceTag>::from_raw(ind.count_buf))
-        .ok_or_else(|| Mt4Error::InvalidArg("ExecuteIndirect invalid count_buf".into()))?;
-    let cnt_buf = cnt_res
-        .as_buffer()
-        .ok_or_else(|| Mt4Error::InvalidArg("ExecuteIndirect count_buf is not a buffer".into()))?;
-    let cnt_base_va = cnt_res.gpu_va();
-    if cnt_base_va == 0 {
-        return Err(Mt4Error::InvalidArg(
-            "ExecuteIndirect count_buf has no GPU VA".into(),
-        ));
-    }
-    let cnt_end = ind
-        .count_off
-        .checked_add(4)
-        .ok_or_else(|| Mt4Error::InvalidArg("ExecuteIndirect count_off overflow".into()))?;
-    if cnt_end > cnt_buf.len() {
-        return Err(Mt4Error::InvalidArg(format!(
-            "ExecuteIndirect count_off range [{}..{}) exceeds count_buf len {}",
-            ind.count_off,
-            cnt_end,
-            cnt_buf.len()
-        )));
-    }
-    let cnt_va = cnt_base_va
-        .checked_add(ind.count_off)
-        .ok_or_else(|| Mt4Error::InvalidArg("ExecuteIndirect count_off VA overflow".into()))?;
+    let (cnt_va, has_count_buf) = if ind.count_buf != 0 {
+        let cnt_res = device
+            .tables
+            .resources
+            .get(Handle::<ResourceTag>::from_raw(ind.count_buf))
+            .ok_or_else(|| Mt4Error::InvalidArg("ExecuteIndirect invalid count_buf".into()))?;
+        let cnt_buf = cnt_res
+            .as_buffer()
+            .ok_or_else(|| Mt4Error::InvalidArg("ExecuteIndirect count_buf is not a buffer".into()))?;
+        let cnt_base_va = cnt_res.gpu_va();
+        if cnt_base_va == 0 {
+            return Err(Mt4Error::InvalidArg(
+                "ExecuteIndirect count_buf has no GPU VA".into(),
+            ));
+        }
+        let cnt_end = ind
+            .count_off
+            .checked_add(4)
+            .ok_or_else(|| Mt4Error::InvalidArg("ExecuteIndirect count_off overflow".into()))?;
+        if cnt_end > cnt_buf.len() {
+            return Err(Mt4Error::InvalidArg(format!(
+                "ExecuteIndirect count_off range [{}..{}) exceeds count_buf len {}",
+                ind.count_off,
+                cnt_end,
+                cnt_buf.len()
+            )));
+        }
+        let va = cnt_base_va
+            .checked_add(ind.count_off)
+            .ok_or_else(|| Mt4Error::InvalidArg("ExecuteIndirect count_off VA overflow".into()))?;
+        (va, 1u32)
+    } else {
+        (scratch.alloc_zeroed(device, 8)?, 0u32)
+    };
+
+    let (pred_va, has_pred, pred_op) = if let Some(p) = pred {
+        (resolve_predication_va(device, p)?, 1u32, p.op)
+    } else {
+        (scratch.alloc_zeroed(device, 8)?, 0u32, 0u32)
+    };
 
     let max_cnt = ind.max_count.max(1);
     let dst_va = scratch.alloc_zeroed(device, (max_cnt as usize) * 32)?;
@@ -991,6 +1155,10 @@ fn resolve_indirect_clamp(
         sig.byte_stride / 4,
         sig.action_offset / 4,
         action_kind,
+        has_count_buf,
+        has_pred,
+        pred_op,
+        0u32,
     ];
     let params_va = scratch.alloc_constants(device, &params)?;
 
@@ -1000,6 +1168,7 @@ fn resolve_indirect_clamp(
     table.set_address(arg_va, 1);
     table.set_address(cnt_va, 2);
     table.set_address(dst_va, 3);
+    table.set_address(pred_va, 4);
 
     enc.set_pipeline_state(clamp_pso);
     enc.set_argument_table(Some(table));
@@ -1148,11 +1317,13 @@ fn encode_compute_pass(
     cmd_buf: &mut Mt4CommandBuffer,
     scratch: &mut EncoderScratch,
     cp: &CompiledComputePass,
+    is_first_pass_in_cl: bool,
 ) -> Mt4Result<()> {
     let mut args = ArgState::default();
     let mut cur_rs: Option<Arc<RootSignatureState>> = None;
     let mut cur_pso: Option<Mt4ComputePipeline> = None;
     let mut cur_tg: [u32; 3] = [1, 1, 1];
+    let mut cur_pred: Option<PredicationState> = cp.initial_state.predication;
     let mut initialized_snapshot = false;
     let mut need_post_resolve_barrier = false;
 
@@ -1211,6 +1382,15 @@ fn encode_compute_pass(
         let mut enc = cmd_buf.compute_encoder()?;
         if !initialized_snapshot {
             initialized_snapshot = true;
+            if is_first_pass_in_cl {
+                // Metal 4 commits execute concurrently on MTL4CommandQueue; enforce D3D12
+                // ExecuteCommandLists / COMMON implicit-promotion visibility across CLs.
+                enc.barrier_after_queue_stages(
+                    Mt4Stages::ALL,
+                    Mt4Stages::ALL_COMPUTE,
+                    Mt4VisibilityOptions::DEVICE,
+                );
+            }
             if let Some(h) = cp.initial_state.pipeline {
                 if let Some(pso) = device
                     .tables
@@ -1332,25 +1512,51 @@ fn encode_compute_pass(
                         },
                     )?;
                 }
+                ComputeCmd::SetPredication(p) => {
+                    cur_pred = *p;
+                }
                 ComputeCmd::Dispatch(d) => {
                     if cur_pso.is_none() {
                         return Err(Mt4Error::InvalidArg(
                             "Dispatch called without bound compute PSO".into(),
                         ));
                     }
-                    args.flush_to_compute(device, scratch, cur_rs.as_deref(), &mut enc)?;
-                    enc.dispatch_threadgroups(
-                        Mt4Size {
-                            width: d.x.max(1) as u64,
-                            height: d.y.max(1) as u64,
-                            depth: d.z.max(1) as u64,
-                        },
-                        Mt4Size {
-                            width: cur_tg[0].max(1) as u64,
-                            height: cur_tg[1].max(1) as u64,
-                            depth: cur_tg[2].max(1) as u64,
-                        },
-                    );
+                    let tg_size = Mt4Size {
+                        width: cur_tg[0].max(1) as u64,
+                        height: cur_tg[1].max(1) as u64,
+                        depth: cur_tg[2].max(1) as u64,
+                    };
+                    if let Some(pred) = cur_pred {
+                        let pred_va = resolve_pred_single_indirect(
+                            device,
+                            scratch,
+                            &mut enc,
+                            &[d.x.max(1), d.y.max(1), d.z.max(1)],
+                            2,
+                            pred,
+                        )?;
+                        enc.barrier_after_encoder_stages(
+                            Mt4Stages::DISPATCH,
+                            Mt4Stages::DISPATCH,
+                            Mt4VisibilityOptions::DEVICE,
+                        );
+                        if let Some(pso) = &cur_pso {
+                            enc.set_pipeline_state(pso);
+                        }
+                        args.dirty = true;
+                        args.flush_to_compute(device, scratch, cur_rs.as_deref(), &mut enc)?;
+                        enc.dispatch_threadgroups_indirect(pred_va, tg_size);
+                    } else {
+                        args.flush_to_compute(device, scratch, cur_rs.as_deref(), &mut enc)?;
+                        enc.dispatch_threadgroups(
+                            Mt4Size {
+                                width: d.x.max(1) as u64,
+                                height: d.y.max(1) as u64,
+                                depth: d.z.max(1) as u64,
+                            },
+                            tg_size,
+                        );
+                    }
                 }
                 ComputeCmd::ExecuteIndirect(ind) => {
                     if cur_pso.is_none() {
@@ -1392,8 +1598,9 @@ fn encode_compute_pass(
                     if patched_top.is_some() {
                         ran_helper = true;
                     }
-                    let (base_va, stride) = if ind.count_buf != 0 {
-                        let clamped_va = resolve_indirect_clamp(device, scratch, &mut enc, &sig, ind)?;
+                    let (base_va, stride) = if ind.count_buf != 0 || cur_pred.is_some() {
+                        let clamped_va =
+                            resolve_indirect_clamp(device, scratch, &mut enc, &sig, ind, cur_pred)?;
                         ran_helper = true;
                         (clamped_va, 32u64)
                     } else {
@@ -1423,6 +1630,7 @@ fn encode_compute_pass(
                                 scratch,
                                 entry_top_va,
                                 false,
+                                Some(0),
                             )?;
                             enc.set_argument_table(Some(table));
                             let addr = base_va
@@ -1474,7 +1682,76 @@ fn encode_compute_pass(
                     let src_buf = src
                         .as_buffer()
                         .ok_or_else(|| Mt4Error::InvalidArg("CopyBufferRegion src not buffer".into()))?;
-                    enc.copy_buffer_to_buffer(src_buf, c.src_off, dst_buf, c.dst_off, c.num_bytes)?;
+                    if let Some(pred) = cur_pred {
+                        if c.num_bytes > 0 {
+                            let src_end = c.src_off.checked_add(c.num_bytes).ok_or_else(|| {
+                                Mt4Error::InvalidArg("CopyBufferRegion src range overflow".into())
+                            })?;
+                            let dst_end = c.dst_off.checked_add(c.num_bytes).ok_or_else(|| {
+                                Mt4Error::InvalidArg("CopyBufferRegion dst range overflow".into())
+                            })?;
+                            if src_end > src_buf.len() || dst_end > dst_buf.len() {
+                                return Err(Mt4Error::InvalidArg(
+                                    "CopyBufferRegion range exceeds buffer size".into(),
+                                ));
+                            }
+                            let src_va = src_buf.gpu_address().checked_add(c.src_off).ok_or_else(|| {
+                                Mt4Error::InvalidArg("CopyBufferRegion src VA overflow".into())
+                            })?;
+                            let dst_va = dst_buf.gpu_address().checked_add(c.dst_off).ok_or_else(|| {
+                                Mt4Error::InvalidArg("CopyBufferRegion dst VA overflow".into())
+                            })?;
+                            let groups = (c.num_bytes.div_ceil(256).clamp(1, 65_536)) as u32;
+                            let grid_threads = groups.saturating_mul(256);
+                            let params = [
+                                (c.num_bytes & 0xFFFF_FFFF) as u32,
+                                (c.num_bytes >> 32) as u32,
+                                grid_threads,
+                                0u32,
+                            ];
+                            let pva = scratch.alloc_constants(device, &params)?;
+                            let ind_va = resolve_pred_single_indirect(
+                                device,
+                                scratch,
+                                &mut enc,
+                                &[groups, 1, 1],
+                                2,
+                                pred,
+                            )?;
+                            enc.barrier_after_encoder_stages(
+                                Mt4Stages::DISPATCH,
+                                Mt4Stages::DISPATCH,
+                                Mt4VisibilityOptions::DEVICE,
+                            );
+                            let copy_pso = device.pred_copy_buf_pso()?;
+                            let table = scratch.next_arg_table(device)?;
+                            table.set_address(pva, 0);
+                            table.set_address(src_va, 1);
+                            table.set_address(dst_va, 2);
+                            enc.set_pipeline_state(copy_pso);
+                            enc.set_argument_table(Some(table));
+                            enc.dispatch_threadgroups_indirect(
+                                ind_va,
+                                Mt4Size {
+                                    width: 256,
+                                    height: 1,
+                                    depth: 1,
+                                },
+                            );
+                            if let Some(pso) = &cur_pso {
+                                enc.set_pipeline_state(pso);
+                            }
+                            args.dirty = true;
+                        }
+                    } else {
+                        enc.copy_buffer_to_buffer(
+                            src_buf,
+                            c.src_off,
+                            dst_buf,
+                            c.dst_off,
+                            c.num_bytes,
+                        )?;
+                    }
                 }
                 ComputeCmd::CopyTextureRegion(c) => {
                     encode_copy_texture_region(device, scratch, &mut enc, c)?;
@@ -1483,18 +1760,32 @@ fn encode_compute_pass(
                     resource,
                     cpu_handle,
                     values,
-                    is_float: _,
+                    is_float,
                     rects,
                 } => {
+                    enc.barrier_after_encoder_stages(
+                        Mt4Stages::ALL_COMPUTE,
+                        Mt4Stages::DISPATCH,
+                        Mt4VisibilityOptions::DEVICE,
+                    );
                     encode_clear_uav(
                         device,
                         scratch,
                         &mut enc,
-                        *resource,
-                        *cpu_handle,
-                        *values,
-                        rects,
+                        ClearUavRequest {
+                            resource_handle: *resource,
+                            cpu_handle: *cpu_handle,
+                            values: *values,
+                            is_float: *is_float,
+                            rects,
+                            pred: cur_pred,
+                        },
                     )?;
+                    enc.barrier_after_encoder_stages(
+                        Mt4Stages::DISPATCH,
+                        Mt4Stages::ALL_COMPUTE,
+                        Mt4VisibilityOptions::DEVICE,
+                    );
                     if let Some(pso) = &cur_pso {
                         enc.set_pipeline_state(pso);
                     }
@@ -1601,25 +1892,200 @@ fn apply_compute_snapshot(
     Ok(())
 }
 
+struct ClearUavRequest<'a> {
+    resource_handle: u64,
+    cpu_handle: u64,
+    values: [u32; 4],
+    is_float: bool,
+    rects: &'a [ScissorWire],
+    pred: Option<PredicationState>,
+}
+
 fn encode_clear_uav(
     device: &DeviceState,
     scratch: &mut EncoderScratch,
     enc: &mut Mt4ComputeEncoder<'_>,
-    resource_handle: u64,
-    cpu_handle: u64,
-    values: [u32; 4],
-    rects: &[ScissorWire],
+    req: ClearUavRequest<'_>,
 ) -> Mt4Result<()> {
+    let ClearUavRequest {
+        resource_handle,
+        cpu_handle,
+        values,
+        is_float,
+        rects,
+        pred,
+    } = req;
     let res = device
         .tables
         .resources
         .get(Handle::<ResourceTag>::from_raw(resource_handle))
         .ok_or_else(|| Mt4Error::InvalidArg("ClearUnorderedAccessView invalid resource".into()))?;
+    let desc_entry = device.resolve_cpu_descriptor(cpu_handle);
     let Some(buf) = res.as_buffer() else {
-        // Texture UAV clear: no-op fallback if not a buffer for now.
+        // Texture UAV clear (Texture1D, Texture1DArray, Texture2D, Texture2DArray, Texture3D)
+        let tex = desc_entry
+            .as_ref()
+            .and_then(|e| e.texture.as_ref())
+            .or_else(|| res.as_texture());
+        let Some(tex) = tex else {
+            return Ok(());
+        };
+        let is_int_fmt = crate::dxgi_format::mt4_format_is_integer(tex.pixel_format());
+        let is_float_tex = !is_int_fmt;
+        let send_vals: [u32; 4] = if is_float_tex && !is_float {
+            [
+                (values[0] as f32).to_bits(),
+                (values[1] as f32).to_bits(),
+                (values[2] as f32).to_bits(),
+                (values[3] as f32).to_bits(),
+            ]
+        } else {
+            values
+        };
+        let layout = res.layout_info();
+        let w = desc_entry
+            .as_ref()
+            .map(|e| e.width)
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| tex.width().max(1));
+        let h = desc_entry
+            .as_ref()
+            .map(|e| e.height)
+            .filter(|&v| v > 0)
+            .unwrap_or_else(|| tex.height().max(1));
+        let tex_type = desc_entry.as_ref().and_then(|e| e.texture_type);
+        let resolve_array_cnt = || -> u32 {
+            let total_s = (layout.depth_or_array as u32).max(1);
+            let first_s = desc_entry.as_ref().map_or(0, |e| e.array_slice);
+            desc_entry
+                .as_ref()
+                .map(|e| e.array_size)
+                .filter(|&s| s > 0 && s != u32::MAX)
+                .unwrap_or_else(|| total_s.saturating_sub(first_s).max(1))
+                .min(total_s.saturating_sub(first_s).max(1))
+        };
+        let (dim_kind, oz, depth, is_1d) = match tex_type {
+            Some(mt4_hal::Mt4TextureType::D1) => (3u32, 0u32, 1u32, true),
+            Some(mt4_hal::Mt4TextureType::D1Array) => (4u32, 0u32, resolve_array_cnt(), true),
+            Some(mt4_hal::Mt4TextureType::D2) => (0u32, 0u32, 1u32, false),
+            Some(mt4_hal::Mt4TextureType::D2Array) => (1u32, 0u32, resolve_array_cnt(), false),
+            Some(mt4_hal::Mt4TextureType::D3) => {
+                let first_w = desc_entry.as_ref().map_or(0, |e| e.array_slice);
+                let total_d = tex.depth().max(1);
+                let d_cnt = desc_entry
+                    .as_ref()
+                    .map(|e| e.array_size)
+                    .filter(|&s| s > 0 && s != u32::MAX)
+                    .unwrap_or_else(|| total_d.saturating_sub(first_w).max(1))
+                    .min(total_d.saturating_sub(first_w).max(1));
+                (2u32, first_w, d_cnt, false)
+            }
+            _ => match layout.kind {
+                mt4_ir::ResourceKind::Texture1D if layout.depth_or_array > 1 => {
+                    (4u32, 0u32, resolve_array_cnt(), true)
+                }
+                mt4_ir::ResourceKind::Texture1D => (3u32, 0u32, 1u32, true),
+                mt4_ir::ResourceKind::Texture3D => {
+                    let first_w = desc_entry.as_ref().map_or(0, |e| e.array_slice);
+                    let total_d = tex.depth().max(1);
+                    let d_cnt = desc_entry
+                        .as_ref()
+                        .map(|e| e.array_size)
+                        .filter(|&s| s > 0 && s != u32::MAX)
+                        .unwrap_or_else(|| total_d.saturating_sub(first_w).max(1))
+                        .min(total_d.saturating_sub(first_w).max(1));
+                    (2u32, first_w, d_cnt, false)
+                }
+                mt4_ir::ResourceKind::Texture2D if layout.depth_or_array > 1 => {
+                    (1u32, 0u32, resolve_array_cnt(), false)
+                }
+                mt4_ir::ResourceKind::Texture2D => (0u32, 0u32, 1u32, false),
+                _ => return Ok(()),
+            },
+        };
+        let eff_h = if is_1d { 1 } else { h };
+        let pso = device.clear_uav_tex_pso(dim_kind, is_float_tex)?;
+        let boxes: Vec<(u32, u32, u32, u32)> = if rects.is_empty() {
+            vec![(0, 0, w, eff_h)]
+        } else {
+            rects
+                .iter()
+                .filter_map(|r| {
+                    let x0 = r.left.max(0) as u32;
+                    let y0 = if is_1d { 0 } else { r.top.max(0) as u32 };
+                    let x1 = (r.right.max(0) as u32).min(w);
+                    let y1 = if is_1d { 1 } else { (r.bottom.max(0) as u32).min(eff_h) };
+                    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+                })
+                .collect()
+        };
+        let rid = tex.gpu_resource_id();
+        for (ox, oy, bw, bh) in boxes {
+            let params: [u32; 12] = [
+                ox, oy, oz, bw, bh, depth, 0, 0, send_vals[0], send_vals[1], send_vals[2],
+                send_vals[3],
+            ];
+            let pva = scratch.alloc_constants(device, &params)?;
+            let (gx, gy, tg) = if is_1d {
+                (
+                    (bw as u64).div_ceil(64).max(1),
+                    1u64,
+                    Mt4Size {
+                        width: 64,
+                        height: 1,
+                        depth: 1,
+                    },
+                )
+            } else {
+                (
+                    (bw as u64).div_ceil(8).max(1),
+                    (bh as u64).div_ceil(8).max(1),
+                    Mt4Size {
+                        width: 8,
+                        height: 8,
+                        depth: 1,
+                    },
+                )
+            };
+            let gz = depth.max(1) as u64;
+            if let Some(p) = pred {
+                let ind_va = resolve_pred_single_indirect(
+                    device,
+                    scratch,
+                    enc,
+                    &[gx as u32, gy as u32, gz as u32],
+                    2,
+                    p,
+                )?;
+                enc.barrier_after_encoder_stages(
+                    Mt4Stages::DISPATCH,
+                    Mt4Stages::DISPATCH,
+                    Mt4VisibilityOptions::DEVICE,
+                );
+                let table = scratch.next_arg_table(device)?;
+                table.set_address(pva, 0);
+                table.set_texture_id(rid, 0);
+                enc.set_pipeline_state(pso);
+                enc.set_argument_table(Some(table));
+                enc.dispatch_threadgroups_indirect(ind_va, tg);
+            } else {
+                let table = scratch.next_arg_table(device)?;
+                table.set_address(pva, 0);
+                table.set_texture_id(rid, 0);
+                enc.set_pipeline_state(pso);
+                enc.set_argument_table(Some(table));
+                enc.dispatch_threadgroups(
+                    Mt4Size {
+                        width: gx,
+                        height: gy,
+                        depth: gz,
+                    },
+                    tg,
+                );
+            }
+        }
         return Ok(());
     };
-    let desc_entry = device.resolve_cpu_descriptor(cpu_handle);
     let (base_va, fmt, total_elems, elem_stride) = if let Some(entry) = desc_entry {
         let va = if entry.gpu_va != 0 {
             entry.gpu_va
@@ -1688,23 +2154,47 @@ fn encode_clear_uav(
             packed_vals[3],
         ];
         let params_va = scratch.alloc_constants(device, &params)?;
-        let table = scratch.next_arg_table(device)?;
-        table.set_address(params_va, 0);
-        table.set_address(base_va, 1);
-        enc.set_argument_table(Some(table));
-        let groups = (count as u64).div_ceil(64);
-        enc.dispatch_threadgroups(
-            Mt4Size {
-                width: groups.max(1),
-                height: 1,
-                depth: 1,
-            },
-            Mt4Size {
-                width: 64,
-                height: 1,
-                depth: 1,
-            },
-        );
+        let groups = (count as u64).div_ceil(64).max(1);
+        let tg = Mt4Size {
+            width: 64,
+            height: 1,
+            depth: 1,
+        };
+        if let Some(p) = pred {
+            let ind_va = resolve_pred_single_indirect(
+                device,
+                scratch,
+                enc,
+                &[groups as u32, 1, 1],
+                2,
+                p,
+            )?;
+            enc.barrier_after_encoder_stages(
+                Mt4Stages::DISPATCH,
+                Mt4Stages::DISPATCH,
+                Mt4VisibilityOptions::DEVICE,
+            );
+            let table = scratch.next_arg_table(device)?;
+            table.set_address(params_va, 0);
+            table.set_address(base_va, 1);
+            enc.set_pipeline_state(clear_pso);
+            enc.set_argument_table(Some(table));
+            enc.dispatch_threadgroups_indirect(ind_va, tg);
+        } else {
+            let table = scratch.next_arg_table(device)?;
+            table.set_address(params_va, 0);
+            table.set_address(base_va, 1);
+            enc.set_pipeline_state(clear_pso);
+            enc.set_argument_table(Some(table));
+            enc.dispatch_threadgroups(
+                Mt4Size {
+                    width: groups,
+                    height: 1,
+                    depth: 1,
+                },
+                tg,
+            );
+        }
     }
     Ok(())
 }
@@ -2047,6 +2537,7 @@ fn encode_render_pass(
     cmd_buf: &mut Mt4CommandBuffer,
     scratch: &mut EncoderScratch,
     rp: &CompiledRenderPass,
+    is_first_pass_in_cl: bool,
 ) -> Mt4Result<()> {
     let resolve_view_slices = |entry: &crate::descriptor_heap::DescriptorEntry| -> u32 {
         let is_3d = entry
@@ -2071,6 +2562,11 @@ fn encode_render_pass(
     let mut color_textures = Vec::with_capacity(rp.color_attachments.len());
     let mut has_3d_rtv_offset_or_multi = false;
     for ca in &rp.color_attachments {
+        if ca.rtv_handle == 0 {
+            // Preserve sparse MRT slot index so subsequent RTVs keep their SV_Target slot.
+            color_textures.push(None);
+            continue;
+        }
         let entry = device
             .resolve_cpu_descriptor(ca.rtv_handle)
             .ok_or_else(|| Mt4Error::InvalidArg("invalid RTV descriptor handle".into()))?;
@@ -2086,23 +2582,30 @@ fn encode_render_pass(
         } else {
             max_array_len = max_array_len.max(slices);
         }
-        let tex = entry
-            .texture
-            .ok_or_else(|| Mt4Error::InvalidArg("RTV descriptor has no texture".into()))?;
-        color_textures.push((tex, ca, is_3d, entry.array_slice, slices));
+        let Some(tex) = entry.texture else {
+            // D3D12 null RTV descriptor (pResource == NULL): keep slot unbound, preserving later slots.
+            color_textures.push(None);
+            continue;
+        };
+        color_textures.push(Some((tex, ca, is_3d, entry.array_slice, slices)));
     }
+    while color_textures.last().is_some_and(|c| c.is_none()) {
+        color_textures.pop();
+    }
+    let has_any_color = color_textures.iter().any(|c| c.is_some());
 
     let depth_tex = match &rp.depth_attachment {
         Some(da) => {
             let entry = device
                 .resolve_cpu_descriptor(da.dsv_handle)
                 .ok_or_else(|| Mt4Error::InvalidArg("invalid DSV descriptor handle".into()))?;
-            let slices = resolve_view_slices(&entry);
-            max_array_len = max_array_len.max(slices);
-            let tex = entry
-                .texture
-                .ok_or_else(|| Mt4Error::InvalidArg("DSV descriptor has no texture".into()))?;
-            Some((tex, da))
+            if let Some(tex) = entry.texture.clone() {
+                let slices = resolve_view_slices(&entry);
+                max_array_len = max_array_len.max(slices);
+                Some((tex, da))
+            } else {
+                None
+            }
         }
         None => None,
     };
@@ -2112,13 +2615,14 @@ fn encode_render_pass(
             let entry = device
                 .resolve_cpu_descriptor(sa.dsv_handle)
                 .ok_or_else(|| Mt4Error::InvalidArg("invalid DSV descriptor handle".into()))?;
-            let slices = resolve_view_slices(&entry);
-            max_array_len = max_array_len.max(slices);
-            let tex = entry
-                .texture
-                .ok_or_else(|| Mt4Error::InvalidArg("DSV descriptor has no texture".into()))?;
-            if mt4_format_has_stencil(tex.pixel_format()) {
-                Some((tex, sa))
+            if let Some(tex) = entry.texture.clone() {
+                let slices = resolve_view_slices(&entry);
+                max_array_len = max_array_len.max(slices);
+                if mt4_format_has_stencil(tex.pixel_format()) {
+                    Some((tex, sa))
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -2126,27 +2630,84 @@ fn encode_render_pass(
         None => None,
     };
 
+    let is_attachmentless = !has_any_color && depth_tex.is_none() && stencil_tex.is_none();
+    let mut inferred_w = 0u32;
+    let mut inferred_h = 0u32;
+    let mut inferred_samples = 1u32;
+    if is_attachmentless {
+        for v in &rp.initial_state.viewports {
+            let ex = (v.x + v.w).ceil().max(0.0) as u32;
+            let ey = (v.y + v.h).ceil().max(0.0) as u32;
+            inferred_w = inferred_w.max(ex);
+            inferred_h = inferred_h.max(ey);
+        }
+        for s in &rp.initial_state.scissors {
+            inferred_w = inferred_w.max(s.right.max(0) as u32);
+            inferred_h = inferred_h.max(s.bottom.max(0) as u32);
+        }
+        let mut saw_initial_samples = false;
+        if let Some(h) = rp.initial_state.pipeline {
+            if let Some(p) = device.tables.pipelines.get(Handle::<PipelineStateTag>::from_raw(h)) {
+                if let PipelineState::Graphics(g) = p.as_ref() {
+                    inferred_samples = g.sample_count.max(1);
+                    saw_initial_samples = true;
+                }
+            }
+        }
+        for cmd in &rp.commands {
+            match cmd {
+                RenderCmd::SetViewports(vps) => {
+                    for v in vps {
+                        let ex = (v.x + v.w).ceil().max(0.0) as u32;
+                        let ey = (v.y + v.h).ceil().max(0.0) as u32;
+                        inferred_w = inferred_w.max(ex);
+                        inferred_h = inferred_h.max(ey);
+                    }
+                }
+                RenderCmd::SetScissorRects(rects) => {
+                    for s in rects {
+                        inferred_w = inferred_w.max(s.right.max(0) as u32);
+                        inferred_h = inferred_h.max(s.bottom.max(0) as u32);
+                    }
+                }
+                RenderCmd::SetPipelineState(h) if !saw_initial_samples => {
+                    if let Some(p) =
+                        device.tables.pipelines.get(Handle::<PipelineStateTag>::from_raw(*h))
+                    {
+                        if let PipelineState::Graphics(g) = p.as_ref() {
+                            inferred_samples = g.sample_count.max(1);
+                            saw_initial_samples = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        inferred_w = inferred_w.clamp(1, 16384);
+        inferred_h = inferred_h.clamp(1, 16384);
+    }
+
     let rt_w = if rp.render_target_width > 0 {
         rp.render_target_width
-    } else if let Some((tex, _, _, _, _)) = color_textures.first() {
+    } else if let Some((tex, _, _, _, _)) = color_textures.iter().flatten().next() {
         tex.width()
     } else if let Some((tex, _)) = &depth_tex {
         tex.width()
     } else if let Some((tex, _)) = &stencil_tex {
         tex.width()
     } else {
-        1
+        inferred_w.max(1)
     };
     let rt_h = if rp.render_target_height > 0 {
         rp.render_target_height
-    } else if let Some((tex, _, _, _, _)) = color_textures.first() {
+    } else if let Some((tex, _, _, _, _)) = color_textures.iter().flatten().next() {
         tex.height()
     } else if let Some((tex, _)) = &depth_tex {
         tex.height()
     } else if let Some((tex, _)) = &stencil_tex {
         tex.height()
     } else {
-        1
+        inferred_h.max(1)
     };
 
     // Fast path for clear-only 3D RTVs with FirstWSlice > 0 or WSize > 1:
@@ -2157,8 +2718,9 @@ fn encode_render_pass(
         && depth_tex.is_none()
         && stencil_tex.is_none()
         && color_textures.len() == 1
+        && color_textures[0].is_some()
     {
-        let (tex, ca, _is_3d, first_w, w_size) = &color_textures[0];
+        let (tex, ca, _is_3d, first_w, w_size) = color_textures[0].as_ref().unwrap();
         let clear_color = if let Some((min_v, max_v)) =
             mt4_format_integer_clear_bounds(tex.pixel_format())
         {
@@ -2180,7 +2742,7 @@ fn encode_render_pass(
         for (idx, z) in (*first_w..(*first_w + total)).enumerate() {
             let slice_pass = RenderPassDesc {
                 color_attachments: vec![ColorAttachmentPassDesc {
-                    texture: tex,
+                    texture: Some(tex),
                     level: 0,
                     slice: 0,
                     depth_plane: z,
@@ -2222,8 +2784,6 @@ fn encode_render_pass(
         return Ok(());
     }
 
-    // Pre-pass: zero any occlusion visibility slots, clamp ExecuteIndirect count_bufs,
-    // and patch per-entry IR top-level arg buffers for indirect root constants/descriptors.
     let mut prepass_clamped_vas: Vec<Option<u64>> = vec![None; rp.commands.len()];
     let mut prepass_patched_top_abs: Vec<Option<(u64, u64)>> = vec![None; rp.commands.len()];
     let mut need_prepass_blit_barrier = false;
@@ -2240,22 +2800,38 @@ fn encode_render_pass(
         None => None,
     };
 
-    let has_indirect_prepass = rp.commands.iter().any(|c| match c {
-        RenderCmd::ExecuteIndirect(ind) if ind.max_count > 0 => {
-            if ind.count_buf != 0 {
-                return true;
+    let has_pred_in_rp = rp.initial_state.predication.is_some()
+        || rp
+            .commands
+            .iter()
+            .any(|c| matches!(c, RenderCmd::SetPredication(Some(_))));
+
+    let has_indirect_prepass = has_pred_in_rp
+        || rp.commands.iter().any(|c| match c {
+            RenderCmd::ExecuteIndirect(ind) if ind.max_count > 0 => {
+                if ind.count_buf != 0 {
+                    return true;
+                }
+                device
+                    .tables
+                    .command_signatures
+                    .get(Handle::<CommandSignatureTag>::from_raw(ind.cmd_sig_handle))
+                    .is_some_and(|s| s.has_root_state_args())
             }
-            device
-                .tables
-                .command_signatures
-                .get(Handle::<CommandSignatureTag>::from_raw(ind.cmd_sig_handle))
-                .is_some_and(|s| s.has_root_state_args())
-        }
-        _ => false,
-    });
+            _ => false,
+        });
 
     if !rp.visibility_zero_slots.is_empty() || has_indirect_prepass {
         let mut pre_enc = cmd_buf.compute_encoder()?;
+        if has_indirect_prepass {
+            // Render pass entry barriers execute on `enc` after `pre_enc` finishes, so wait for
+            // prior queue stages before `pre_enc` reads indirect args, counts, or predication data.
+            pre_enc.barrier_after_queue_stages(
+                Mt4Stages::ALL,
+                Mt4Stages::DISPATCH,
+                Mt4VisibilityOptions::DEVICE,
+            );
+        }
         for &(qh_raw, slot_idx) in &rp.visibility_zero_slots {
             if let Some(qh) = device
                 .tables
@@ -2269,7 +2845,6 @@ fn encode_render_pass(
             }
         }
         if has_indirect_prepass {
-            // Lightweight mirror of graphics root state to seed indirect top-level arg buffers.
             let mut pre_args = ArgState::default();
             let mut pre_rs: Option<Arc<RootSignatureState>> = rp
                 .initial_state
@@ -2289,8 +2864,12 @@ fn encode_render_pass(
             for (param, val) in &rp.initial_state.root_bindings {
                 let _ = pre_args.apply_root_binding(device, scratch, pre_rs.as_deref(), *param, val);
             }
+            let mut pre_pred: Option<PredicationState> = rp.initial_state.predication;
             for (cmd_idx, cmd) in rp.commands.iter().enumerate() {
                 match cmd {
+                    RenderCmd::SetPredication(p) => {
+                        pre_pred = *p;
+                    }
                     RenderCmd::SetPipelineState(h) => {
                         pre_args.set_ir_pso(device.is_ir_pipeline(*h));
                     }
@@ -2357,7 +2936,7 @@ fn encode_render_pass(
                             .ok_or_else(|| {
                                 Mt4Error::InvalidArg("ExecuteIndirect invalid CommandSignature".into())
                             })?;
-                        if sig.has_root_state_args() && ind.max_count <= 256 {
+                        if sig.has_root_state_args() && ind.max_count <= 4096 {
                             let arg_va = validate_indirect_arg_buffer(device, &sig, ind)?;
                             if let Some(patched) = resolve_indirect_patch_top_abs(
                                 device,
@@ -2378,12 +2957,69 @@ fn encode_render_pass(
                                 &sig,
                             );
                         }
-                        if ind.count_buf != 0 {
-                            let clamped_va =
-                                resolve_indirect_clamp(device, scratch, &mut pre_enc, &sig, ind)?;
+                        if ind.count_buf != 0 || pre_pred.is_some() {
+                            let clamped_va = resolve_indirect_clamp(
+                                device,
+                                scratch,
+                                &mut pre_enc,
+                                &sig,
+                                ind,
+                                pre_pred,
+                            )?;
                             prepass_clamped_vas[cmd_idx] = Some(clamped_va);
                             need_prepass_dispatch_barrier = true;
                         }
+                    }
+                    RenderCmd::PredicatedClearRtv { .. } if pre_pred.is_some() => {
+                        let va = resolve_pred_single_indirect(
+                            device,
+                            scratch,
+                            &mut pre_enc,
+                            &[3, 1, 1, 0],
+                            0,
+                            pre_pred.unwrap(),
+                        )?;
+                        prepass_clamped_vas[cmd_idx] = Some(va);
+                        need_prepass_dispatch_barrier = true;
+                    }
+                    RenderCmd::DrawInstanced(d)
+                        if pre_pred.is_some() && d.vertex_count > 0 && d.instance_count > 0 =>
+                    {
+                        let va = resolve_pred_single_indirect(
+                            device,
+                            scratch,
+                            &mut pre_enc,
+                            &[
+                                d.vertex_count,
+                                d.instance_count,
+                                d.start_vertex,
+                                d.start_instance,
+                            ],
+                            0,
+                            pre_pred.unwrap(),
+                        )?;
+                        prepass_clamped_vas[cmd_idx] = Some(va);
+                        need_prepass_dispatch_barrier = true;
+                    }
+                    RenderCmd::DrawIndexedInstanced(d)
+                        if pre_pred.is_some() && d.index_count > 0 && d.instance_count > 0 =>
+                    {
+                        let va = resolve_pred_single_indirect(
+                            device,
+                            scratch,
+                            &mut pre_enc,
+                            &[
+                                d.index_count,
+                                d.instance_count,
+                                d.start_index,
+                                d.base_vertex as u32,
+                                d.start_instance,
+                            ],
+                            1,
+                            pre_pred.unwrap(),
+                        )?;
+                        prepass_clamped_vas[cmd_idx] = Some(va);
+                        need_prepass_dispatch_barrier = true;
                     }
                     _ => {}
                 }
@@ -2394,36 +3030,95 @@ fn encode_render_pass(
 
     let vis_buf_ref = vis_qh.as_ref().and_then(|qh| qh.visibility_buffer());
 
-    let pass_desc = RenderPassDesc {
-        color_attachments: color_textures
+    // Look up active graphics PSO color attachment expectations so unbound D3D12 null RTV slots
+    // (sparse MRT or all-null RTV with concrete PSO RTVFormats) get zero-RAM TBDR memoryless
+    // backing textures instead of violating Metal 4 pixel-format validation.
+    let active_pso_info = rp
+        .initial_state
+        .pipeline
+        .into_iter()
+        .chain(rp.commands.iter().filter_map(|c| match c {
+            RenderCmd::SetPipelineState(h) => Some(*h),
+            _ => None,
+        }))
+        .find_map(|h| {
+            let p = device
+                .tables
+                .pipelines
+                .get(Handle::<PipelineStateTag>::from_raw(h))?;
+            match p.as_ref() {
+                PipelineState::Graphics(g) => Some((g.rtv_formats, g.sample_count.max(1))),
+                _ => None,
+            }
+        });
+    let mut dummy_color_textures: [Option<mt4_hal::Mt4Texture>; 8] = [const { None }; 8];
+    let mut total_color_slots = color_textures.len();
+    if let Some((pso_fmts, pso_samples)) = active_pso_info {
+        let pso_len = pso_fmts
             .iter()
-            .map(|(tex, ca, is_3d, first_slice, _slices)| {
-                let clear_color = if let Some((min_v, max_v)) =
-                    mt4_format_integer_clear_bounds(tex.pixel_format())
-                {
-                    [
-                        (ca.clear_color[0] as f64).trunc().clamp(min_v, max_v),
-                        (ca.clear_color[1] as f64).trunc().clamp(min_v, max_v),
-                        (ca.clear_color[2] as f64).trunc().clamp(min_v, max_v),
-                        (ca.clear_color[3] as f64).trunc().clamp(min_v, max_v),
-                    ]
-                } else {
-                    [
-                        ca.clear_color[0] as f64,
-                        ca.clear_color[1] as f64,
-                        ca.clear_color[2] as f64,
-                        ca.clear_color[3] as f64,
-                    ]
-                };
-                ColorAttachmentPassDesc {
-                    texture: tex,
+            .rposition(|f| *f != mt4_hal::Mt4PixelFormat::INVALID)
+            .map_or(0, |i| i + 1);
+        if pso_len > total_color_slots {
+            total_color_slots = pso_len;
+        }
+        for i in 0..total_color_slots.min(8) {
+            let has_real = color_textures.get(i).is_some_and(|s| s.is_some());
+            if !has_real && pso_fmts[i] != mt4_hal::Mt4PixelFormat::INVALID {
+                dummy_color_textures[i] = Some(device.memoryless_dummy_rt(
+                    rt_w,
+                    rt_h,
+                    max_array_len,
+                    pso_samples,
+                    pso_fmts[i],
+                )?);
+            }
+        }
+    }
+    let has_any_metal_color =
+        has_any_color || dummy_color_textures.iter().any(|t| t.is_some());
+    let effective_attachmentless =
+        !has_any_metal_color && depth_tex.is_none() && stencil_tex.is_none();
+
+    let mut pass_desc = RenderPassDesc {
+        color_attachments: (0..total_color_slots.min(8))
+            .map(|i| match color_textures.get(i).and_then(|s| s.as_ref()) {
+                Some((tex, ca, is_3d, first_slice, _slices)) => {
+                    let clear_color = if let Some((min_v, max_v)) =
+                        mt4_format_integer_clear_bounds(tex.pixel_format())
+                    {
+                        [
+                            (ca.clear_color[0] as f64).trunc().clamp(min_v, max_v),
+                            (ca.clear_color[1] as f64).trunc().clamp(min_v, max_v),
+                            (ca.clear_color[2] as f64).trunc().clamp(min_v, max_v),
+                            (ca.clear_color[3] as f64).trunc().clamp(min_v, max_v),
+                        ]
+                    } else {
+                        [
+                            ca.clear_color[0] as f64,
+                            ca.clear_color[1] as f64,
+                            ca.clear_color[2] as f64,
+                            ca.clear_color[3] as f64,
+                        ]
+                    };
+                    ColorAttachmentPassDesc {
+                        texture: Some(tex),
+                        level: 0,
+                        slice: 0,
+                        depth_plane: if *is_3d { *first_slice } else { 0 },
+                        load_action: to_hal_load(ca.load_action),
+                        store_action: to_hal_store(ca.store_action),
+                        clear_color,
+                    }
+                }
+                None => ColorAttachmentPassDesc {
+                    texture: dummy_color_textures[i].as_ref(),
                     level: 0,
                     slice: 0,
-                    depth_plane: if *is_3d { *first_slice } else { 0 },
-                    load_action: to_hal_load(ca.load_action),
-                    store_action: to_hal_store(ca.store_action),
-                    clear_color,
-                }
+                    depth_plane: 0,
+                    load_action: Mt4LoadAction::DontCare,
+                    store_action: Mt4StoreAction::DontCare,
+                    clear_color: [0.0; 4],
+                },
             })
             .collect(),
         depth_attachment: depth_tex.as_ref().map(|(tex, da)| DepthAttachmentPassDesc {
@@ -2447,11 +3142,8 @@ fn encode_render_pass(
         render_target_width: rt_w,
         render_target_height: rt_h,
         render_target_array_length: if max_array_len > 1 { max_array_len } else { 0 },
-        default_raster_sample_count: if color_textures.is_empty()
-            && depth_tex.is_none()
-            && stencil_tex.is_none()
-        {
-            1
+        default_raster_sample_count: if effective_attachmentless {
+            inferred_samples
         } else {
             0
         },
@@ -2460,7 +3152,55 @@ fn encode_render_pass(
         support_color_attachment_mapping: false,
     };
 
+    let mut cur_sample_count = inferred_samples;
+    let mut cur_viewports: Vec<Mt4Viewport> = if rp.initial_state.viewports.is_empty() {
+        vec![Mt4Viewport {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: rt_w as f64,
+            height: rt_h as f64,
+            z_near: 0.0,
+            z_far: 1.0,
+        }]
+    } else {
+        rp.initial_state
+            .viewports
+            .iter()
+            .map(|v| Mt4Viewport {
+                origin_x: v.x as f64,
+                origin_y: v.y as f64,
+                width: v.w as f64,
+                height: v.h as f64,
+                z_near: v.min_z as f64,
+                z_far: v.max_z as f64,
+            })
+            .collect()
+    };
+    let mut cur_scissors: Vec<Mt4ScissorRect> = if rp.initial_state.scissors.is_empty() {
+        vec![Mt4ScissorRect {
+            x: 0,
+            y: 0,
+            width: rt_w as u64,
+            height: rt_h as u64,
+        }]
+    } else {
+        let mut v = Vec::with_capacity(rp.initial_state.scissors.len());
+        for r in &rp.initial_state.scissors {
+            v.push(scissor_to_hal(r)?);
+        }
+        v
+    };
+    let mut cur_blend_factor: Option<[f32; 4]> = rp.initial_state.blend_factor;
+    let mut cur_stencil_ref: Option<u32> = rp.initial_state.stencil_ref;
+
     let mut enc = cmd_buf.render_encoder(&pass_desc)?;
+    if is_first_pass_in_cl {
+        enc.barrier_after_queue_stages(
+            Mt4Stages::ALL,
+            Mt4Stages::ALL_RENDER,
+            Mt4VisibilityOptions::DEVICE,
+        );
+    }
     if need_prepass_blit_barrier || need_prepass_dispatch_barrier {
         let mut after_stages = Mt4Stages::NONE;
         let mut before_stages = Mt4Stages::NONE;
@@ -2474,39 +3214,30 @@ fn encode_render_pass(
         }
         enc.barrier_after_queue_stages(after_stages, before_stages, Mt4VisibilityOptions::DEVICE);
     }
-    let mut args = ArgState::default();
-    let mut cur_rs: Option<Arc<RootSignatureState>> = None;
-    let mut prim_type = Mt4PrimitiveType::Triangle;
-    let mut index_buf: Option<(u64, u32, u32)> = None;
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum BoundGfxPso {
-        None,
-        Graphics,
-        WrongKind,
-    }
-    let mut pso_state = BoundGfxPso::None;
-
-    let mut has_pso = false;
-    let mut wrong_pso_kind = false;
+    let mut gfx_state = GraphicsPassEncodeState {
+        args: ArgState::default(),
+        cur_rs: None,
+        prim_type: Mt4PrimitiveType::Triangle,
+        index_buf: None,
+        pso_state: BoundGfxPso::None,
+        rt_w,
+        rt_h,
+    };
     apply_graphics_snapshot(
         device,
         scratch,
         &mut enc,
-        &mut args,
-        &mut cur_rs,
-        &mut prim_type,
-        &mut index_buf,
-        &mut has_pso,
-        &mut wrong_pso_kind,
-        rt_w,
-        rt_h,
+        &mut gfx_state,
         &rp.initial_state,
     )?;
-    if has_pso {
-        pso_state = BoundGfxPso::Graphics;
-    } else if wrong_pso_kind {
-        pso_state = BoundGfxPso::WrongKind;
-    }
+    let GraphicsPassEncodeState {
+        mut args,
+        mut cur_rs,
+        mut prim_type,
+        mut index_buf,
+        mut pso_state,
+        ..
+    } = gfx_state;
 
     for (cmd_idx, cmd) in rp.commands.iter().enumerate() {
         match cmd {
@@ -2516,6 +3247,31 @@ fn encode_render_pass(
                     device.tables.pipelines.get(Handle::<PipelineStateTag>::from_raw(*h))
                 {
                     if let PipelineState::Graphics(g) = pso.as_ref() {
+                        let req_samples = g.sample_count.max(1);
+                        if effective_attachmentless && req_samples != cur_sample_count {
+                            enc.end();
+                            cur_sample_count = req_samples;
+                            pass_desc.default_raster_sample_count = cur_sample_count;
+                            enc = cmd_buf.render_encoder(&pass_desc)?;
+                            enc.barrier_after_queue_stages(
+                                Mt4Stages::FRAGMENT,
+                                Mt4Stages::VERTEX | Mt4Stages::FRAGMENT,
+                                Mt4VisibilityOptions::DEVICE,
+                            );
+                            if !cur_viewports.is_empty() {
+                                enc.set_viewports(&cur_viewports);
+                            }
+                            if !cur_scissors.is_empty() {
+                                enc.set_scissor_rects(&cur_scissors);
+                            }
+                            if let Some(c) = cur_blend_factor {
+                                enc.set_blend_color(c[0], c[1], c[2], c[3]);
+                            }
+                            if let Some(sr) = cur_stencil_ref {
+                                enc.set_stencil_reference_value(sr);
+                            }
+                            args.dirty = true;
+                        }
                         enc.set_pipeline_state(&g.pso);
                         enc.set_cull_mode(g.cull_mode);
                         enc.set_triangle_fill_mode(g.fill_mode);
@@ -2614,20 +3370,64 @@ fn encode_render_pass(
                         z_far: v.max_z as f64,
                     })
                     .collect();
-                enc.set_viewports(&hal_vps);
+                cur_viewports = hal_vps;
+                enc.set_viewports(&cur_viewports);
             }
             RenderCmd::SetScissorRects(rects) => {
                 let mut hal_rects = Vec::with_capacity(rects.len());
                 for r in rects {
                     hal_rects.push(scissor_to_hal(r)?);
                 }
-                enc.set_scissor_rects(&hal_rects);
+                cur_scissors = hal_rects;
+                enc.set_scissor_rects(&cur_scissors);
             }
             RenderCmd::SetBlendFactor(c) => {
+                cur_blend_factor = Some(*c);
                 enc.set_blend_color(c[0], c[1], c[2], c[3]);
             }
             RenderCmd::SetStencilRef(v) => {
+                cur_stencil_ref = Some(*v);
                 enc.set_stencil_reference_value(*v);
+            }
+            RenderCmd::SetPredication(_) => {}
+            RenderCmd::PredicatedClearRtv { color, .. } => {
+                if let Some((tex, _, _, _, _)) = color_textures.first().and_then(|s| s.as_ref()) {
+                    let clear_pso = device.pred_clear_rt_pso(tex.pixel_format())?;
+                    enc.set_pipeline_state(&clear_pso);
+                    enc.set_cull_mode(mt4_hal::Mt4CullMode::None);
+                    enc.set_triangle_fill_mode(mt4_hal::Mt4TriangleFillMode::Fill);
+                    enc.set_depth_clip_mode(mt4_hal::Mt4DepthClipMode::Clip);
+                    enc.set_viewport(Mt4Viewport {
+                        origin_x: 0.0,
+                        origin_y: 0.0,
+                        width: rt_w as f64,
+                        height: rt_h as f64,
+                        z_near: 0.0,
+                        z_far: 1.0,
+                    });
+                    enc.set_scissor_rect(Mt4ScissorRect {
+                        x: 0,
+                        y: 0,
+                        width: rt_w as u64,
+                        height: rt_h as u64,
+                    });
+                    let words = [
+                        color[0].to_bits(),
+                        color[1].to_bits(),
+                        color[2].to_bits(),
+                        color[3].to_bits(),
+                    ];
+                    let cva = scratch.alloc_constants(device, &words)?;
+                    let table = scratch.next_arg_table(device)?;
+                    table.set_address(cva, 0);
+                    enc.set_argument_table(Some(table), Mt4RenderStages::FRAGMENT);
+                    if let Some(pred_va) = prepass_clamped_vas[cmd_idx] {
+                        enc.draw_primitives_indirect(Mt4PrimitiveType::Triangle, pred_va);
+                    } else {
+                        enc.draw_primitives(Mt4PrimitiveType::Triangle, 0, 3, 1, 0);
+                    }
+                    args.dirty = true;
+                }
             }
             RenderCmd::DrawInstanced(d) => {
                 if pso_state == BoundGfxPso::WrongKind {
@@ -2640,13 +3440,17 @@ fn encode_render_pass(
                     continue;
                 }
                 args.flush_to_render(device, scratch, cur_rs.as_deref(), &mut enc)?;
-                enc.draw_primitives(
-                    prim_type,
-                    d.start_vertex,
-                    d.vertex_count,
-                    d.instance_count,
-                    d.start_instance,
-                );
+                if let Some(pred_va) = prepass_clamped_vas[cmd_idx] {
+                    enc.draw_primitives_indirect(prim_type, pred_va);
+                } else {
+                    enc.draw_primitives(
+                        prim_type,
+                        d.start_vertex,
+                        d.vertex_count,
+                        d.instance_count,
+                        d.start_instance,
+                    );
+                }
             }
             RenderCmd::DrawIndexedInstanced(d) => {
                 if pso_state == BoundGfxPso::WrongKind {
@@ -2666,20 +3470,24 @@ fn encode_render_pass(
                 } else {
                     (Mt4IndexType::UInt32, 4u32)
                 };
-                let byte_off = d.start_index.saturating_mul(elem_bytes);
-                let addr = ib_va.saturating_add(byte_off as u64);
-                let rem_len = ib_len.saturating_sub(byte_off);
                 args.flush_to_render(device, scratch, cur_rs.as_deref(), &mut enc)?;
-                enc.draw_indexed_primitives(
-                    prim_type,
-                    d.index_count,
-                    idx_type,
-                    addr,
-                    rem_len,
-                    d.instance_count,
-                    d.base_vertex,
-                    d.start_instance,
-                );
+                if let Some(pred_va) = prepass_clamped_vas[cmd_idx] {
+                    enc.draw_indexed_primitives_indirect(prim_type, idx_type, ib_va, ib_len, pred_va);
+                } else {
+                    let byte_off = d.start_index.saturating_mul(elem_bytes);
+                    let addr = ib_va.saturating_add(byte_off as u64);
+                    let rem_len = ib_len.saturating_sub(byte_off);
+                    enc.draw_indexed_primitives(
+                        prim_type,
+                        d.index_count,
+                        idx_type,
+                        addr,
+                        rem_len,
+                        d.instance_count,
+                        d.base_vertex,
+                        d.start_instance,
+                    );
+                }
             }
             RenderCmd::ExecuteIndirect(ind) => {
                 if pso_state != BoundGfxPso::Graphics {
@@ -2722,13 +3530,39 @@ fn encode_render_pass(
                     IndirectActionKind::Draw => {
                         for i in 0..ind.max_count {
                             if let Some((top_abs_va, top_stride)) = patched_top {
-                                let table = args.populate_argument_table_with_top_va(
-                                    device,
-                                    scratch,
-                                    top_abs_va + (i as u64) * top_stride,
-                                    true,
-                                )?;
-                                enc.set_argument_table(Some(table), Mt4RenderStages::VERTEX | Mt4RenderStages::FRAGMENT);
+                                if args.has_disjoint_stage_samplers() {
+                                    let vs_table = args.populate_argument_table_with_top_va(
+                                        device,
+                                        scratch,
+                                        top_abs_va + (i as u64) * top_stride,
+                                        true,
+                                        Some(1),
+                                    )?;
+                                    enc.set_argument_table(Some(vs_table), Mt4RenderStages::VERTEX);
+                                    let ps_table = args.populate_argument_table_with_top_va(
+                                        device,
+                                        scratch,
+                                        top_abs_va + (i as u64) * top_stride,
+                                        false,
+                                        Some(5),
+                                    )?;
+                                    enc.set_argument_table(
+                                        Some(ps_table),
+                                        Mt4RenderStages::FRAGMENT,
+                                    );
+                                } else {
+                                    let table = args.populate_argument_table_with_top_va(
+                                        device,
+                                        scratch,
+                                        top_abs_va + (i as u64) * top_stride,
+                                        true,
+                                        None,
+                                    )?;
+                                    enc.set_argument_table(
+                                        Some(table),
+                                        Mt4RenderStages::VERTEX | Mt4RenderStages::FRAGMENT,
+                                    );
+                                }
                             }
                             let addr = base_va
                                 .checked_add((i as u64) * stride)
@@ -2753,13 +3587,39 @@ fn encode_render_pass(
                         };
                         for i in 0..ind.max_count {
                             if let Some((top_abs_va, top_stride)) = patched_top {
-                                let table = args.populate_argument_table_with_top_va(
-                                    device,
-                                    scratch,
-                                    top_abs_va + (i as u64) * top_stride,
-                                    true,
-                                )?;
-                                enc.set_argument_table(Some(table), Mt4RenderStages::VERTEX | Mt4RenderStages::FRAGMENT);
+                                if args.has_disjoint_stage_samplers() {
+                                    let vs_table = args.populate_argument_table_with_top_va(
+                                        device,
+                                        scratch,
+                                        top_abs_va + (i as u64) * top_stride,
+                                        true,
+                                        Some(1),
+                                    )?;
+                                    enc.set_argument_table(Some(vs_table), Mt4RenderStages::VERTEX);
+                                    let ps_table = args.populate_argument_table_with_top_va(
+                                        device,
+                                        scratch,
+                                        top_abs_va + (i as u64) * top_stride,
+                                        false,
+                                        Some(5),
+                                    )?;
+                                    enc.set_argument_table(
+                                        Some(ps_table),
+                                        Mt4RenderStages::FRAGMENT,
+                                    );
+                                } else {
+                                    let table = args.populate_argument_table_with_top_va(
+                                        device,
+                                        scratch,
+                                        top_abs_va + (i as u64) * top_stride,
+                                        true,
+                                        None,
+                                    )?;
+                                    enc.set_argument_table(
+                                        Some(table),
+                                        Mt4RenderStages::VERTEX | Mt4RenderStages::FRAGMENT,
+                                    );
+                                }
                             }
                             let addr = base_va
                                 .checked_add((i as u64) * stride)
@@ -2852,28 +3712,37 @@ fn scissor_to_hal(r: &ScissorWire) -> Mt4Result<Mt4ScissorRect> {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundGfxPso {
+    None,
+    Graphics,
+    WrongKind,
+}
+
+struct GraphicsPassEncodeState {
+    args: ArgState,
+    cur_rs: Option<Arc<RootSignatureState>>,
+    prim_type: Mt4PrimitiveType,
+    index_buf: Option<(u64, u32, u32)>,
+    pso_state: BoundGfxPso,
+    rt_w: u32,
+    rt_h: u32,
+}
+
 fn apply_graphics_snapshot(
     device: &DeviceState,
     scratch: &mut EncoderScratch,
     enc: &mut Mt4RenderEncoder<'_>,
-    args: &mut ArgState,
-    cur_rs: &mut Option<Arc<RootSignatureState>>,
-    prim_type: &mut Mt4PrimitiveType,
-    index_buf: &mut Option<(u64, u32, u32)>,
-    has_pso: &mut bool,
-    wrong_pso_kind: &mut bool,
-    rt_w: u32,
-    rt_h: u32,
+    state: &mut GraphicsPassEncodeState,
     snap: &GraphicsStateSnapshot,
 ) -> Mt4Result<()> {
     if let Some(h) = snap.root_signature {
-        *cur_rs = device
+        state.cur_rs = device
             .tables
             .root_signatures
             .get(Handle::<RootSignatureTag>::from_raw(h));
-        if let Some(rs) = cur_rs.as_ref() {
-            args.apply_root_signature(rs);
+        if let Some(rs) = state.cur_rs.as_ref() {
+            state.args.apply_root_signature(rs);
         }
     }
     if let Some(h) = snap.pipeline {
@@ -2885,22 +3754,22 @@ fn apply_graphics_snapshot(
                 enc.set_front_facing_winding(g.winding);
                 enc.set_depth_clip_mode(g.depth_clip);
                 enc.set_depth_stencil_state(g.depth_stencil_state.as_ref());
-                args.set_ir_pso(device.is_ir_pipeline(h));
-                *has_pso = true;
+                state.args.set_ir_pso(device.is_ir_pipeline(h));
+                state.pso_state = BoundGfxPso::Graphics;
             } else {
-                *wrong_pso_kind = true;
+                state.pso_state = BoundGfxPso::WrongKind;
             }
         }
     }
     if let Some(t) = snap.primitive_topology {
-        *prim_type = d3d12_topology_to_mt4(t);
+        state.prim_type = d3d12_topology_to_mt4(t);
     }
     if snap.viewports.is_empty() {
         enc.set_viewport(Mt4Viewport {
             origin_x: 0.0,
             origin_y: 0.0,
-            width: rt_w as f64,
-            height: rt_h as f64,
+            width: state.rt_w as f64,
+            height: state.rt_h as f64,
             z_near: 0.0,
             z_far: 1.0,
         });
@@ -2923,8 +3792,8 @@ fn apply_graphics_snapshot(
         enc.set_scissor_rect(Mt4ScissorRect {
             x: 0,
             y: 0,
-            width: rt_w as u64,
-            height: rt_h as u64,
+            width: state.rt_w as u64,
+            height: state.rt_h as u64,
         });
     } else {
         let mut hal_rects = Vec::with_capacity(snap.scissors.len());
@@ -2940,13 +3809,15 @@ fn apply_graphics_snapshot(
         enc.set_stencil_reference_value(sr);
     }
     for (slot, view) in &snap.vertex_buffers {
-        args.set_vb(*slot, view.gpu_va, view.stride_bytes)?;
+        state.args.set_vb(*slot, view.gpu_va, view.stride_bytes)?;
     }
     if let Some(ib) = snap.index_buffer {
-        *index_buf = Some(ib);
+        state.index_buf = Some(ib);
     }
     for (param, val) in &snap.root_bindings {
-        args.apply_root_binding(device, scratch, cur_rs.as_deref(), *param, val)?;
+        state
+            .args
+            .apply_root_binding(device, scratch, state.cur_rs.as_deref(), *param, val)?;
     }
     Ok(())
 }

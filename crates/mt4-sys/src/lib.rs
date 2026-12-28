@@ -120,6 +120,7 @@ pub struct Mt4SamplerDesc {
     pub compare_function: u32,
     pub lod_min_clamp: f32,
     pub lod_max_clamp: f32,
+    pub border_color: u32,
     pub support_argument_buffers: bool,
 }
 
@@ -404,6 +405,19 @@ extern "C" {
         mip_count: u32,
         slice_start: u32,
         slice_count: u32,
+    ) -> Mt4Obj;
+    pub fn mt4_texture_new_view_swizzled(
+        texture: Mt4Obj,
+        pixel_format: u32,
+        texture_type: u32,
+        mip_start: u32,
+        mip_count: u32,
+        slice_start: u32,
+        slice_count: u32,
+        swizzle_r: u8,
+        swizzle_g: u8,
+        swizzle_b: u8,
+        swizzle_a: u8,
     ) -> Mt4Obj;
     pub fn mt4_texture_gpu_resource_id(texture: Mt4Obj) -> u64;
     pub fn mt4_texture_width(texture: Mt4Obj) -> u32;

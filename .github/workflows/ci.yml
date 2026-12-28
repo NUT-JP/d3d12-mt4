@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-pure-rust:
+    name: Pure-Rust checks and Z3 proofs
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify zero LLVM dependencies in workspace
+        run: |
+          if cargo tree --workspace | grep -i llvm; then
+            echo "ERROR: LLVM dependency detected in Rust workspace"
+            exit 1
+          fi
+
+      - name: Run pure-Rust crates clippy and tests (no Metal 4 GPU required)
+        run: |
+          cargo clippy -p mt4-wire -p mt4-ir -p mt4-dxbc -p mt4-dxil --all-targets -- -D warnings
+          cargo test -p mt4-wire -p mt4-ir -p mt4-dxbc -p mt4-dxil
+
+      - name: Verify wire.h matches mt4-wire generator
+        run: |
+          cargo run -p mt4-wire --bin gen-wire-h > /tmp/wire_gen.h
+          diff -u pe/include/wire.h /tmp/wire_gen.h
+
+      - name: Run unbounded Z3 SMT proofs and constant sync
+        run: |
+          python3 -m pip install --quiet z3-solver
+          python3 verification/mt4_ir_z3.py
+
+      - name: Verify standalone crate packaging manifests
+        run: |
+          for crate in mt4-wire mt4-ir mt4-dxbc mt4-dxil; do
+            cargo package -p "$crate" --list --allow-dirty > /dev/null
+          done
+
+  verify-metal4-gpu:
+    name: Metal 4 hardware verification (macOS 26+ Apple Silicon)
+    runs-on: [self-hosted, macOS, ARM64, metal4]
+    if: vars.ENABLE_METAL4_RUNNER == 'true'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Workspace clippy with warnings denied
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Workspace GPU tests (pure Rust, zero Apple shader converter)
+        run: cargo test --workspace
+
+      - name: Metal debug layer validation on HAL and benchmark crates
+        run: MTL_DEBUG_LAYER=1 cargo test -p mt4-sys -p mt4-hal -p mt4-bench
+
+      - name: Verify standalone mt4-hal GPU examples
+        run: |
+          cargo run -p mt4-hal --example hello_compute
+          cargo run -p mt4-hal --example parallel_encode
+
+      - name: Verify mt4-ir formal proofs and operational oracle
+        run: |
+          python3 verification/mt4_ir_z3.py
+          cargo test -p mt4-ir --test formal_oracle

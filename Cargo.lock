@@ -43,6 +43,13 @@ name = "mt4-dxbc"
 version = "0.1.0"
 
 [[package]]
+name = "mt4-dxil"
+version = "0.1.0"
+dependencies = [
+ "mt4-dxbc",
+]
+
+[[package]]
 name = "mt4-hal"
 version = "0.1.0"
 dependencies = [
@@ -61,6 +68,7 @@ name = "mt4-shader"
 version = "0.1.0"
 dependencies = [
  "mt4-dxbc",
+ "mt4-dxil",
  "mt4-hal",
 ]
 

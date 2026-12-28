@@ -1,12 +1,14 @@
-//! Shader translation interface (`DirectMslTranslator`, pure-Rust `DxbcMslTranslator`, and optional `MetalIrConverterTranslator`).
+//! Shader translation interface (`DirectMslTranslator`, pure-Rust `DxbcMslTranslator` & `DxilMslTranslator`, and optional `MetalIrConverterTranslator`).
 
 pub mod dxbc;
+pub mod dxil;
 pub mod irconverter;
 pub mod sha256;
 
 use core::fmt;
 
 pub use dxbc::DxbcMslTranslator;
+pub use dxil::DxilMslTranslator;
 pub use irconverter::{
     is_dxil_container, CompositeTranslator, MetalIrConverterTranslator, ShaderBackendPref,
     IR_STAGE_IN_ATTRIBUTE_START_INDEX,

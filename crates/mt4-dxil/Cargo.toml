@@ -1,0 +1,13 @@
+[package]
+name = "mt4-dxil"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room, zero-LLVM, pure-Rust DXIL (LLVM 3.7 bitcode, SM6.0-6.6) to Apple Metal Shading Language (MSL 4) translator"
+readme = "README.md"
+keywords = ["dxil", "hlsl", "msl", "metal", "shader"]
+categories = ["graphics", "compilers", "rendering"]
+
+[dependencies]
+mt4-dxbc = { version = "0.1.0", path = "../mt4-dxbc" }

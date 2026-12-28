@@ -188,7 +188,8 @@ fn missing_irconverter_library_returns_clear_error_without_crash() {
         "expected LibraryUnavailable, got {err:?}"
     );
 
-    // CompositeTranslator without ir_converter still handles MT4M/MT4A and cleanly rejects DXIL/DXBC.
+    // CompositeTranslator without ir_converter handles MT4M/MT4A, pure-Rust DXBC (SM4/5),
+    // AND pure-Rust DXIL (SM6+) with zero LLVM and zero Apple binaries.
     let comp = CompositeTranslator::new(DirectMslTranslator::default(), None);
     assert!(!comp.has_ir_converter());
     let rs = RootSignatureLayout::default();
@@ -198,9 +199,28 @@ fn missing_irconverter_library_returns_clear_error_without_crash() {
 
     let dxil = include_bytes!("fixtures/cs_u0.dxil");
     assert!(is_dxil_container(dxil));
+    let dxil_rs = RootSignatureLayout {
+        params: vec![RootParameter::Descriptor {
+            kind: RootDescriptorType::Uav,
+            shader_register: 0,
+            register_space: 0,
+            flags: 0,
+            visibility: 0,
+        }],
+        static_samplers: Vec::new(),
+        flags: 0,
+    };
+    let dxil_pure = comp
+        .translate_blob(dxil, &dxil_rs)
+        .expect("pure-Rust mt4-dxil should translate SM6 DXIL without irconverter");
+    assert!(dxil_pure.msl_source.is_some());
+    assert!(dxil_pure.metallib.is_empty());
+    assert_eq!(dxil_pure.threads_per_threadgroup, [4, 1, 1]);
+
+    // Missing root UAV binding still produces a clean TranslationFailed error without crash.
     assert!(matches!(
         comp.translate_blob(dxil, &rs),
-        Err(ShaderError::UnsupportedBytecode(_))
+        Err(ShaderError::TranslationFailed(_))
     ));
 
     let sm5 = build_minimal_sm5_cs_dxbc();
@@ -211,6 +231,115 @@ fn missing_irconverter_library_returns_clear_error_without_crash() {
     assert!(sm5_pure.msl_source.is_some());
     assert!(sm5_pure.metallib.is_empty());
     assert_eq!(sm5_pure.threads_per_threadgroup, [1, 1, 1]);
+}
+
+#[test]
+fn pure_rust_dxil_sm6_compute_runs_on_metal4_gpu_without_irconverter() {
+    let comp = CompositeTranslator::new(DirectMslTranslator::default(), None);
+    assert!(!comp.has_ir_converter());
+
+    let dxil = include_bytes!("fixtures/cs_u0.dxil");
+    let root_sig = RootSignatureLayout {
+        params: vec![RootParameter::Descriptor {
+            kind: RootDescriptorType::Uav,
+            shader_register: 0,
+            register_space: 0,
+            flags: 0,
+            visibility: 0,
+        }],
+        static_samplers: Vec::new(),
+        flags: 0,
+    };
+
+    let translated = comp
+        .translate_blob(dxil, &root_sig)
+        .expect("pure-Rust DXIL -> MSL 4 translation");
+    let msl = translated.msl_source.as_deref().expect("MSL source");
+    assert!(translated.metallib.is_empty());
+    assert_eq!(translated.threads_per_threadgroup, [4, 1, 1]);
+
+    let dev = Mt4Device::create_system_default().expect("Metal 4 device");
+    let compiler = dev.new_compiler(None, Some("pure_dxil_gpu_test")).unwrap();
+    let lib = compiler
+        .new_library_with_source(msl, Some(&translated.entry_point))
+        .unwrap_or_else(|e| panic!("MTL4 compile failed: {e}\n--- MSL ---\n{msl}"));
+    let pso = compiler
+        .new_compute_pipeline(&lib, &translated.entry_point, &[])
+        .expect("new_compute_pipeline from pure-Rust mt4-dxil");
+
+    let out_buf = dev
+        .new_buffer(16, Mt4ResourceOptions::STORAGE_MODE_SHARED)
+        .unwrap();
+    let top_ab = dev
+        .new_buffer_with_bytes(
+            &out_buf.gpu_address().to_le_bytes(),
+            Mt4ResourceOptions::STORAGE_MODE_SHARED,
+        )
+        .unwrap();
+
+    let res_set = dev.new_residency_set(4, Some("pure_dxil_rs")).unwrap();
+    res_set.add_allocations(&[&out_buf, &top_ab]);
+    res_set.commit();
+
+    let queue = dev.new_command_queue(Some("pure_dxil_q")).unwrap();
+    queue.add_residency_set(&res_set);
+    let mut alloc = dev.new_command_allocator(None).unwrap();
+    let mut cb = dev.new_command_buffer().unwrap();
+    let ev = dev.new_shared_event().unwrap();
+
+    let mut arg_table = dev
+        .new_argument_table(&ArgumentTableDescriptor {
+            max_buffer_bind_count: 31,
+            max_texture_bind_count: 16,
+            max_sampler_state_bind_count: 16,
+            initialize_bindings: true,
+            support_attribute_strides: false,
+            label: None,
+        })
+        .unwrap();
+    arg_table.set_address(top_ab.gpu_address(), 2);
+
+    cb.begin(&mut alloc);
+    cb.use_residency_set(&res_set);
+    {
+        let mut enc = cb.compute_encoder().unwrap();
+        enc.set_pipeline_state(&pso);
+        enc.set_argument_table(Some(&arg_table));
+        enc.dispatch_threadgroups(
+            Mt4Size {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+            Mt4Size {
+                width: 4,
+                height: 1,
+                depth: 1,
+            },
+        );
+        enc.end();
+    }
+    cb.end();
+
+    queue.commit(&[&cb]);
+    queue.signal_event(&ev, 1);
+    assert!(ev.wait_until_signaled(1, 5_000), "GPU timeout");
+
+    let out_bytes = unsafe { out_buf.as_slice().unwrap() };
+    for i in 0..4u32 {
+        let got = u32::from_le_bytes(
+            out_bytes[(i * 4) as usize..(i * 4 + 4) as usize]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(
+            got,
+            0x1234_5678u32 + i,
+            "pure-Rust DXIL->MSL 4 compute output mismatch at index {i}\n--- MSL ---\n{msl}"
+        );
+    }
+
+    queue.remove_residency_set(&res_set);
 }
 
 #[test]
@@ -392,7 +521,7 @@ fn pure_rust_dxbc_vs_5_0_and_ps_5_0_runs_on_metal4_gpu_without_irconverter() {
     {
         let rp = RenderPassDesc {
             color_attachments: vec![ColorAttachmentPassDesc {
-                texture: &rt_tex,
+                texture: Some(&rt_tex),
                 level: 0,
                 slice: 0,
                 depth_plane: 0,
@@ -519,7 +648,7 @@ fn dynamic_dxil_and_dxbc_translation_runs_on_metal4_gpu() {
         flags: 0,
     };
 
-    let translated = comp
+    let translated = ir_tr
         .translate_blob(dxil, &root_sig)
         .expect("DXIL -> AIR translation");
     assert_eq!(translated.entry_point, "cs_main");
@@ -982,7 +1111,7 @@ fn dxbc_vs_5_0_and_ps_5_0_with_input_layout_runs_on_metal4_gpu() {
     {
         let rp = RenderPassDesc {
             color_attachments: vec![ColorAttachmentPassDesc {
-                texture: &rt_tex,
+                texture: Some(&rt_tex),
                 level: 0,
                 slice: 0,
                 depth_plane: 0,

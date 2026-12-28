@@ -1110,7 +1110,7 @@ impl MetalIrConverterTranslator {
                 default_entry_point: None,
             }),
             Err(dl_err) => {
-                // On aarch64 macOS, D3DMetal.framework-4.0b2 ships x86_64-only dylibs.
+                // On aarch64 macOS, user-supplied D3DMetal archives may ship x86_64-only dylibs.
                 // If dlopen fails due to incompatible architecture and our x86_64 dlopen bridge
                 // was compiled, transparently delegate across Rosetta 2.
                 if is_arch_mismatch_error(&dl_err) {
@@ -1268,12 +1268,13 @@ impl ShaderBackendPref {
 }
 
 /// Composite translator routing `MT4M`/`MT4A`/`MTLB`/MSL to [`crate::DirectMslTranslator`],
-/// SM4/SM5 `DXBC` to pure-Rust [`crate::DxbcMslTranslator`], and `DXIL` (or fallback) to
-/// [`MetalIrConverterTranslator`] when configured.
+/// SM4/SM5 `DXBC` to pure-Rust [`crate::DxbcMslTranslator`], SM6+ `DXIL` to pure-Rust
+/// [`crate::DxilMslTranslator`], and optional fallback to [`MetalIrConverterTranslator`].
 #[derive(Clone, Debug, Default)]
 pub struct CompositeTranslator {
     pub direct: crate::DirectMslTranslator,
     pub dxbc: crate::DxbcMslTranslator,
+    pub dxil: crate::DxilMslTranslator,
     pub ir_converter: Option<MetalIrConverterTranslator>,
     pub backend: ShaderBackendPref,
 }
@@ -1286,13 +1287,14 @@ impl CompositeTranslator {
         Self {
             direct,
             dxbc: crate::DxbcMslTranslator,
+            dxil: crate::DxilMslTranslator,
             ir_converter,
             backend: ShaderBackendPref::Auto,
         }
     }
 
-    /// Creates a `CompositeTranslator` using pure-Rust `mt4-dxbc` for SM4/SM5 DXBC and optionally
-    /// loading [`MetalIrConverterTranslator`] from `MT4_IRCONVERTER_PATH` for DXIL/fallback.
+    /// Creates a `CompositeTranslator` using pure-Rust `mt4-dxbc` (SM4/5) and `mt4-dxil` (SM6+)
+    /// and optionally loading [`MetalIrConverterTranslator`] from `MT4_IRCONVERTER_PATH` as fallback.
     pub fn from_env() -> Self {
         let backend = ShaderBackendPref::from_env();
         let ir_converter = if backend == ShaderBackendPref::DxbcOnly {
@@ -1311,6 +1313,7 @@ impl CompositeTranslator {
         Self {
             direct: crate::DirectMslTranslator::default(),
             dxbc: crate::DxbcMslTranslator,
+            dxil: crate::DxilMslTranslator,
             ir_converter,
             backend,
         }
@@ -1356,20 +1359,31 @@ impl ShaderTranslator for CompositeTranslator {
                     }
                 },
             },
-            ShaderBytecode::Dxil(_) => {
-                if self.backend == ShaderBackendPref::DxbcOnly {
-                    return Err(ShaderError::UnsupportedBytecode(
-                        "DXIL (SM6+) is disabled under MT4_SHADER_BACKEND=dxbc",
-                    ));
+            ShaderBytecode::Dxil(_) => match self.backend {
+                ShaderBackendPref::DxbcOnly => self.dxil.translate(input, root_sig),
+                ShaderBackendPref::IrConvFirst => {
+                    if let Some(ref ir) = self.ir_converter {
+                        ir.translate(input, root_sig)
+                    } else {
+                        self.dxil.translate(input, root_sig)
+                    }
                 }
-                if let Some(ref ir) = self.ir_converter {
-                    ir.translate(input, root_sig)
-                } else {
-                    Err(ShaderError::UnsupportedBytecode(
-                        "DXIL (SM6+) translation requires MT4_IRCONVERTER_PATH (pure-Rust mt4-dxbc handles SM4.0/SM5.0/SM5.1)",
-                    ))
-                }
-            }
+                ShaderBackendPref::Auto => match self.dxil.translate(input, root_sig) {
+                    Ok(tr) => Ok(tr),
+                    Err(dxil_err) => {
+                        if let Some(ref ir) = self.ir_converter {
+                            if std::env::var_os("MT4_LOG_ERRORS").is_some() {
+                                eprintln!(
+                                    "[mt4-shader] mt4-dxil fallback to irconverter: {dxil_err}"
+                                );
+                            }
+                            ir.translate(input, root_sig)
+                        } else {
+                            Err(dxil_err)
+                        }
+                    }
+                },
+            },
         }
     }
 
@@ -1441,7 +1455,9 @@ pub fn is_dxil_container(bytes: &[u8]) -> bool {
                 bytes[off_pos + 2],
                 bytes[off_pos + 3],
             ]) as usize;
-            if off.saturating_add(8) <= bytes.len() && &bytes[off..off + 4] == b"DXIL" {
+            if off.saturating_add(8) <= bytes.len()
+                && (&bytes[off..off + 4] == b"DXIL" || &bytes[off..off + 4] == b"ILDB")
+            {
                 return true;
             }
         }

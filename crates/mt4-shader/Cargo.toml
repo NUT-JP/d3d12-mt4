@@ -6,6 +6,7 @@ build = "build.rs"
 
 [dependencies]
 mt4-dxbc = { version = "0.1.0", path = "../mt4-dxbc" }
+mt4-dxil = { version = "0.1.0", path = "../mt4-dxil" }
 
 [dev-dependencies]
 mt4-hal = { path = "../mt4-hal" }

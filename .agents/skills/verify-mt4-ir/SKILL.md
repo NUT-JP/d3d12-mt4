@@ -19,7 +19,7 @@ This skill checks the three highest-harm correctness promises of `crates/mt4-ir`
 - **Verification artifacts**:
   - Unbounded Z3 SMT proof (`BitVec(32)` / `BitVec(64)` / `BitVec(128)`) with automated 68-constant Rust source parity check: `verification/mt4_ir_z3.py` (tested with `z3 5.1.0`)
   - Bounded executable operational oracle on real `mt4_ir::compile_command_stream`: `crates/mt4-ir/tests/formal_oracle.rs`
-- **Last synced commit**: Synced on Wave 2C commit (verify with `git log -n 1 -- crates/mt4-ir/src/pass.rs crates/mt4-ir/src/barrier.rs`).
+- **Last synced commit**: Synced on Wave 4 commit (verify with `git log -n 1 -- crates/mt4-ir/src/pass.rs crates/mt4-ir/src/barrier.rs`).
 
 ## Run the Check
 
@@ -30,7 +30,7 @@ python3 verification/mt4_ir_z3.py && cargo test -p mt4-ir --test formal_oracle
 ```
 
 Expected output:
-- `verification/mt4_ir_z3.py` prints `[SYNCED] 68 D3D12 constants match crates/mt4-ir/src/barrier.rs`, `[PROVEN]` for all 13 theorems (`T1a`–`T5`), and exits `0`.
+- `verification/mt4_ir_z3.py` prints `[SYNCED] 68 D3D12 constants match crates/mt4-ir/src/barrier.rs`, `[PROVEN]` for all 16 theorems (`T1a`-`T5`), and exits `0`.
 - `cargo test -p mt4-ir --test formal_oracle` passes all 3 tests (`formal_oracle_tbdr_store_action_soundness_exhaustive`, `formal_oracle_copy_buffer_waw_raw_war_hazards_exhaustive`, and `formal_oracle_clear_order_planes_copy_overflow_and_barriers`) and exits `0`.
 
 ## Reading Failures (Real Bug vs Modeling Drift)

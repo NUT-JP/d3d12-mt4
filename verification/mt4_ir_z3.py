@@ -485,6 +485,26 @@ def prove_target_aliasing() -> bool:
         "T2b_mixed_resource_view_never_drops_store_and_always_aliases",
         z3.Implies(z3.Xor(is_res_a, is_res_b), z3.And(z3.Not(st), ov)),
     )
+    disjoint_concrete = z3.And(
+        is_res_a,
+        is_res_b,
+        ra == rb,
+        ma == mb,
+        sa != bv32(U32_MAX),
+        sb != bv32(U32_MAX),
+        ca != bv32(0),
+        ca != bv32(U32_MAX),
+        cb != bv32(0),
+        cb != bv32(U32_MAX),
+        z3.Or(
+            z3.ULE(zext64(sa) + zext64(ca), zext64(sb)),
+            z3.ULE(zext64(sb) + zext64(cb), zext64(sa)),
+        ),
+    )
+    ok &= check_property(
+        "T2c_disjoint_concrete_slices_never_alias_or_overwrite",
+        z3.Implies(disjoint_concrete, z3.And(z3.Not(ov), z3.Not(st))),
+    )
     return ok
 
 
@@ -573,6 +593,28 @@ def prove_barrier_soundness() -> bool:
         z3.Implies(
             z3.Or(lay_v == bv32(LAY_RESOLVE_SRC), lay_v == bv32(LAY_RESOLVE_DEST)),
             (stages_from_barrier_layout(lay_v) & bv64(STAGE_FRAGMENT)) != 0,
+        ),
+    )
+    ok &= check_property(
+        "T4f_legacy_uav_includes_all_shader_stages",
+        z3.Implies(
+            z3.And((sb & ~valid_legacy_mask) == 0, (sb & bv32(S_UAV)) != 0),
+            (stages_from_legacy_state(sb) & bv64(STAGE_VERTEX | STAGE_FRAGMENT | STAGE_DISPATCH))
+            == bv64(STAGE_VERTEX | STAGE_FRAGMENT | STAGE_DISPATCH),
+        ),
+    )
+    ok &= check_property(
+        "T4g_legacy_copy_and_indirect_stages_sound",
+        z3.And(
+            z3.Implies(
+                z3.And((sb & ~valid_legacy_mask) == 0, (sb & bv32(S_COPY_DEST | S_COPY_SRC)) != 0),
+                (stages_from_legacy_state(sb) & bv64(STAGE_BLIT)) != 0,
+            ),
+            z3.Implies(
+                z3.And((sb & ~valid_legacy_mask) == 0, (sb & bv32(S_INDIRECT)) != 0),
+                (stages_from_legacy_state(sb) & bv64(STAGE_VERTEX | STAGE_DISPATCH))
+                == bv64(STAGE_VERTEX | STAGE_DISPATCH),
+            ),
         ),
     )
     return ok

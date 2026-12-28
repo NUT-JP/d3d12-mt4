@@ -2,6 +2,7 @@
 """Run external vkd3d-proton d3d12.exe conformance tests against d3d12-mt4 under isolated Wine 12."""
 
 import argparse
+import concurrent.futures
 import json
 import os
 import re
@@ -9,11 +10,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
-# Curated core subset matching Phase 1-3 scope (device, queues, allocators, lists, heaps,
-# resources, barriers, copy, clear, sync/fences, descriptors, root sigs, PSO, basic draw/compute, queries).
 CORE_PATTERNS = [
     r"^test_create_device$",
     r"^test_node_count$",
@@ -84,7 +84,9 @@ def classify_output(rc: int, out: str) -> tuple[str, str]:
     lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
     fail_lines = [ln for ln in lines if "Test failed:" in ln or "failed:" in ln.lower()]
     skip_lines = [ln for ln in lines if "Test skipped:" in ln or "skipped:" in ln.lower()]
-    summary_re = re.compile(r"(\d+)\s+tests executed \((\d+)\s+marked as todo,\s*(\d+)\s+as todo failures?,\s*(\d+)\s+failures?\)")
+    summary_re = re.compile(
+        r"(\d+)\s+tests executed \((\d+)\s+marked as todo,\s*(\d+)\s+as todo failures?,\s*(\d+)\s+failures?\)"
+    )
     m = None
     for ln in reversed(lines):
         m = summary_re.search(ln)
@@ -113,6 +115,35 @@ def classify_output(rc: int, out: str) -> tuple[str, str]:
     return "CRASH", f"rc={rc}: {tail[:160]}"
 
 
+def run_one_test(wine_bin: Path, vkd3d_exe: Path, base_env: dict[str, str], name: str, timeout: float) -> dict:
+    env = base_env.copy()
+    env["VKD3D_TEST_MATCH"] = name
+    ts = time.monotonic()
+    try:
+        p = subprocess.run(
+            [str(wine_bin), str(vkd3d_exe)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        combined = (p.stdout or "") + "\n" + (p.stderr or "")
+        status, detail = classify_output(p.returncode, combined)
+        rc = p.returncode
+    except subprocess.TimeoutExpired:
+        status = "TIMEOUT"
+        rc = -1
+        detail = f"exceeded {timeout:.1f}s"
+    elapsed = time.monotonic() - ts
+    return {
+        "name": name,
+        "status": status,
+        "rc": rc,
+        "elapsed_s": round(elapsed, 3),
+        "detail": detail,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run vkd3d-proton d3d12.exe tests on d3d12-mt4")
     parser.add_argument(
@@ -137,6 +168,7 @@ def main() -> int:
     parser.add_argument("--filter", default=None, help="Optional regex filter on test names")
     parser.add_argument("--timeout", type=float, default=15.0, help="Per-test timeout seconds")
     parser.add_argument("--limit", type=int, default=0, help="Max number of tests to run (0=unlimited)")
+    parser.add_argument("--jobs", type=int, default=1, help="Parallel Wine prefix shards (default: 1)")
     parser.add_argument("--json-out", default=None, help="Optional path to save full JSON report")
     args = parser.parse_args()
 
@@ -160,11 +192,13 @@ def main() -> int:
         )
         return 2
 
+    jobs = max(1, args.jobs)
     wine_app = Path(args.wine_src) / "lib/wine/aarch64-unix/wine.app"
     tmp_dir = Path(tempfile.mkdtemp(prefix="d3d12-mt4-vkd3d-"))
     wine_bin = tmp_dir / "wine/bin/wine"
     wineserver_bin = tmp_dir / "wine/bin/wineserver"
     prefix_dir = tmp_dir / "prefix"
+    shard_prefixes: list[Path] = []
 
     try:
         subprocess.run(["cp", "-Rcp", args.wine_src, str(tmp_dir / "wine")], check=True)
@@ -207,7 +241,6 @@ def main() -> int:
             check=True,
         )
 
-        # Enumerate tests via --list-tests
         list_proc = subprocess.run(
             [str(wine_bin), str(vkd3d_exe), "--list-tests"],
             env=base_env,
@@ -239,46 +272,61 @@ def main() -> int:
 
         print(
             f"vkd3d-proton total={len(all_tests)}, selected={len(selected)} "
-            f"(suite={args.suite}, irconv={'yes' if irconv else 'no'})"
+            f"(suite={args.suite}, jobs={jobs}, irconv={'yes' if irconv else 'no'})"
         )
 
         counts = {"PASS": 0, "FAIL": 0, "SKIP": 0, "CRASH": 0, "TIMEOUT": 0}
-        results = []
+        results: list[dict] = []
         t0 = time.monotonic()
 
-        for idx, name in enumerate(selected, 1):
-            env = base_env.copy()
-            env["VKD3D_TEST_MATCH"] = name
-            ts = time.monotonic()
-            try:
-                p = subprocess.run(
-                    [str(wine_bin), str(vkd3d_exe)],
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=args.timeout,
+        if jobs == 1:
+            for idx, name in enumerate(selected, 1):
+                r = run_one_test(wine_bin, vkd3d_exe, base_env, name, args.timeout)
+                counts[r["status"]] += 1
+                results.append(r)
+                print(
+                    f"[{idx:3d}/{len(selected):3d}] {r['status']:7s} {r['elapsed_s']:5.2f}s  "
+                    f"{name}  -- {r['detail'][:100]}"
                 )
-                combined = (p.stdout or "") + "\n" + (p.stderr or "")
-                status, detail = classify_output(p.returncode, combined)
-                rc = p.returncode
-            except subprocess.TimeoutExpired as exc:
-                status = "TIMEOUT"
-                rc = -1
-                detail = f"exceeded {args.timeout:.1f}s"
-                combined = ((exc.stdout or b"").decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
-            elapsed = time.monotonic() - ts
-            counts[status] += 1
-            results.append(
-                {
-                    "name": name,
-                    "status": status,
-                    "rc": rc,
-                    "elapsed_s": round(elapsed, 3),
-                    "detail": detail,
-                }
-            )
-            print(f"[{idx:3d}/{len(selected):3d}] {status:7s} {elapsed:5.2f}s  {name}  -- {detail[:100]}")
-            sys.stdout.flush()
+                sys.stdout.flush()
+        else:
+            subprocess.run([str(wineserver_bin), "-w"], env=base_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run([str(wineserver_bin), "-k"], env=base_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            shards: list[list[str]] = [[] for _ in range(jobs)]
+            for i, name in enumerate(selected):
+                shards[i % jobs].append(name)
+            for wid in range(jobs):
+                sp = tmp_dir / f"prefix_{wid}"
+                subprocess.run(["cp", "-Rcp", str(prefix_dir), str(sp)], check=True)
+                shard_prefixes.append(sp)
+
+            lock = threading.Lock()
+            done_n = [0]
+
+            def worker(wid: int, items: list[str]) -> list[dict]:
+                w_env = base_env.copy()
+                w_env["WINEPREFIX"] = str(shard_prefixes[wid])
+                out = []
+                for name in items:
+                    r = run_one_test(wine_bin, vkd3d_exe, w_env, name, args.timeout)
+                    out.append(r)
+                    with lock:
+                        done_n[0] += 1
+                        counts[r["status"]] += 1
+                        print(
+                            f"[{done_n[0]:3d}/{len(selected):3d}] {r['status']:7s} {r['elapsed_s']:5.2f}s  "
+                            f"{name}  -- {r['detail'][:100]}"
+                        )
+                        sys.stdout.flush()
+                subprocess.run([str(wineserver_bin), "-k"], env=w_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                return out
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+                futs = [ex.submit(worker, wid, shards[wid]) for wid in range(jobs)]
+                for f in futs:
+                    results.extend(f.result())
+            order = {name: i for i, name in enumerate(selected)}
+            results.sort(key=lambda r: order[r["name"]])
 
         total_s = time.monotonic() - t0
         print("\n=== SUMMARY ===")
@@ -296,6 +344,7 @@ def main() -> int:
                         "total_available": len(all_tests),
                         "selected": len(selected),
                         "suite": args.suite,
+                        "jobs": jobs,
                         "counts": counts,
                         "elapsed_s": round(total_s, 2),
                         "results": results,
@@ -311,12 +360,13 @@ def main() -> int:
         return 0
     finally:
         if wineserver_bin.exists():
-            subprocess.run(
-                [str(wineserver_bin), "-k"],
-                env={"WINEPREFIX": str(prefix_dir), "PATH": os.environ.get("PATH", "")},
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            for pfx in [prefix_dir, *shard_prefixes]:
+                subprocess.run(
+                    [str(wineserver_bin), "-k"],
+                    env={"WINEPREFIX": str(pfx), "PATH": os.environ.get("PATH", "")},
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 

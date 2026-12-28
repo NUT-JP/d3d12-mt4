@@ -24,7 +24,7 @@ use mt4_ir::barrier::{
     D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_SYNC_RENDER_TARGET,
     D3D12_BARRIER_SYNC_SPLIT, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
     D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_STATE_COPY_SOURCE, D3D12_STATE_RENDER_TARGET,
-    D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+    D3D12_STATE_UNORDERED_ACCESS, D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
 };
 use mt4_ir::{
     compile_command_stream, BarrierScope, CompiledPass, ComputeCmd, LoadAction, Mt4Stages,
@@ -1122,4 +1122,84 @@ fn formal_oracle_clear_order_planes_copy_overflow_and_barriers() {
     assert!(uav_after.intersects(Mt4Stages::BLIT));
     assert!(uav_before.intersects(Mt4Stages::VERTEX));
     assert!(uav_before.intersects(Mt4Stages::BLIT));
+
+    // 7: Render(UAV) -> Compute(Dispatch) -> Transition(UAV -> COPY_SOURCE) -> CopyBufferRegion
+    // must preserve AfterQueue(FRAGMENT -> BLIT) in addition to IntraEncoder(DISPATCH -> BLIT).
+    {
+        let mut pod = Vec::new();
+        push_cmd(
+            &mut pod,
+            CmdOp::DrawInstanced,
+            &CmdDrawInstanced {
+                vertex_count: 3,
+                instance_count: 1,
+                start_vertex: 0,
+                start_instance: 0,
+            },
+        );
+        push_cmd(
+            &mut pod,
+            CmdOp::Dispatch,
+            &mt4_wire::CmdDispatch {
+                x: 1,
+                y: 1,
+                z: 1,
+                _pad: 0,
+            },
+        );
+        let mut bar_payload = Vec::new();
+        let hdr = CmdResourceBarrier { count: 1, _pad: 0 };
+        let lb = LegacyBarrierWire {
+            kind: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            flags: 0,
+            resource: 1,
+            resource_after: 0,
+            subresource: u32::MAX,
+            state_before: D3D12_STATE_UNORDERED_ACCESS,
+            state_after: D3D12_STATE_COPY_SOURCE,
+            _pad: 0,
+        };
+        unsafe {
+            bar_payload.extend_from_slice(core::slice::from_raw_parts(
+                &hdr as *const _ as *const u8,
+                size_of::<CmdResourceBarrier>(),
+            ));
+            bar_payload.extend_from_slice(core::slice::from_raw_parts(
+                &lb as *const _ as *const u8,
+                size_of::<LegacyBarrierWire>(),
+            ));
+        }
+        push_bytes_cmd(&mut pod, CmdOp::ResourceBarrier, &bar_payload);
+        push_cmd(
+            &mut pod,
+            CmdOp::CopyBufferRegion,
+            &CmdCopyBufferRegion {
+                dst: 2,
+                dst_off: 0,
+                src: 1,
+                src_off: 0,
+                num_bytes: 36,
+            },
+        );
+        let passes = compile_command_stream(&[&pod], &lookup).expect("compile render+compute uav");
+        let CompiledPass::Compute(cp) = passes.last().expect("compute pass") else {
+            panic!("expected trailing compute pass");
+        };
+        assert!(cp.commands.iter().any(|c| matches!(
+            c,
+            ComputeCmd::Barrier(b)
+                if b.scope == BarrierScope::AfterQueue
+                    && b.after_stages.intersects(Mt4Stages::FRAGMENT)
+                    && b.before_stages.intersects(Mt4Stages::BLIT)
+                    && b.visibility_device
+        )));
+        assert!(cp.commands.iter().any(|c| matches!(
+            c,
+            ComputeCmd::Barrier(b)
+                if b.scope == BarrierScope::IntraEncoder
+                    && b.after_stages.intersects(Mt4Stages::DISPATCH)
+                    && b.before_stages.intersects(Mt4Stages::BLIT)
+                    && b.visibility_device
+        )));
+    }
 }

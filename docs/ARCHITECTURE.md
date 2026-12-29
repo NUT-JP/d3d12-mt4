@@ -10,7 +10,7 @@
 4. **Zero LLVM dependencies.** The Rust workspace links no LLVM libraries. Both DXBC (SM4.0-5.1) and DXIL (SM6.0-6.6) translate directly to MSL 4 in pure Rust under `#![forbid(unsafe_code)]`.
 5. **Native-first verification.** Core D3D12 logic, IR optimization, shader translation, and live Metal 4 GPU execution run under `cargo test --workspace` without launching Wine.
 
-## System dataflow (Shape A)
+## System dataflow
 
 `d3d12-mt4` splits the Wine boundary into a thin ARM64EC C PE shim and a native `aarch64-apple-darwin` Rust engine connected over `__wine_unix_call`.
 

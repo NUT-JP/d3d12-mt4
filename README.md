@@ -91,10 +91,8 @@ dxil2msl shader.dxil -o shader.msl
 ```
 
 Published crates and API docs:
-- [`mt4-wire`](https://crates.io/crates/mt4-wire) ([docs.rs](https://docs.rs/mt4-wire))
-- [`mt4-ir`](https://crates.io/crates/mt4-ir) ([docs.rs](https://docs.rs/mt4-ir))
-- [`mt4-dxbc`](https://crates.io/crates/mt4-dxbc) ([docs.rs](https://docs.rs/mt4-dxbc))
-- [`mt4-dxil`](https://crates.io/crates/mt4-dxil) ([docs.rs](https://docs.rs/mt4-dxil))
+- Pure-Rust (macOS, Linux, Windows): [`mt4-wire`](https://crates.io/crates/mt4-wire) ([docs.rs](https://docs.rs/mt4-wire)), [`mt4-ir`](https://crates.io/crates/mt4-ir) ([docs.rs](https://docs.rs/mt4-ir)), [`mt4-dxbc`](https://crates.io/crates/mt4-dxbc) ([docs.rs](https://docs.rs/mt4-dxbc)), [`mt4-dxil`](https://crates.io/crates/mt4-dxil) ([docs.rs](https://docs.rs/mt4-dxil))
+- Apple Silicon Metal 4 (macOS 26+): [`mt4-sys`](https://crates.io/crates/mt4-sys) ([docs.rs](https://docs.rs/mt4-sys)), [`mt4-hal`](https://crates.io/crates/mt4-hal) ([docs.rs](https://docs.rs/mt4-hal)), [`mt4-shader`](https://crates.io/crates/mt4-shader) ([docs.rs](https://docs.rs/mt4-shader)), [`mt4-core`](https://crates.io/crates/mt4-core) ([docs.rs](https://docs.rs/mt4-core))
 
 ### Native Rust core and Metal 4 GPU tests
 

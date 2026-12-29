@@ -36,10 +36,13 @@ UNIX_SO_DEPS := \
 	$(wildcard ../crates/mt4-core/src/*.rs) \
 	$(wildcard ../crates/mt4-hal/src/*.rs) \
 	$(wildcard ../crates/mt4-sys/src/*.rs) \
+	$(wildcard ../crates/mt4-sys/objc/*.m) \
+	$(wildcard ../crates/mt4-sys/objc/*.h) \
 	$(wildcard ../crates/mt4-wire/src/*.rs) \
 	$(wildcard ../crates/mt4-ir/src/*.rs) \
 	$(wildcard ../crates/mt4-shader/src/*.rs) \
-	$(wildcard ../crates/mt4-dxbc/src/*.rs)
+	$(wildcard ../crates/mt4-dxbc/src/*.rs) \
+	$(wildcard ../crates/mt4-dxil/src/*.rs)
 
 $(UNIX_SO): $(UNIX_SO_DEPS) | $(UNIX_DIR)
 	cargo build --manifest-path $(RUST_ROOT)/Cargo.toml -p mt4-wine --release
@@ -74,7 +77,10 @@ dlls: $(WIN_DIR)/d3d12mt4.dll $(WIN_DIR)/d3d12.dll $(WIN_DIR)/dxgi.dll
 $(TEST_DIR)/d3d12_smoke.exe: tests/d3d12_smoke.c | $(TEST_DIR)
 	$(X64_CC) $(TEST_CFLAGS) $< -ld3d12 -ldxgi -ldxguid -luuid -luser32 -lkernel32 -o $@
 
-test: $(TEST_DIR)/d3d12_smoke.exe
+$(TEST_DIR)/d3d12_cube.exe: samples/d3d12_cube.c | $(TEST_DIR)
+	$(X64_CC) $(TEST_CFLAGS) $< -ld3d12 -ldxgi -ldxguid -luuid -luser32 -lkernel32 -lm -o $@
+
+test: $(TEST_DIR)/d3d12_smoke.exe $(TEST_DIR)/d3d12_cube.exe
 
 clean:
 	rm -rf $(BUILD_DIR)

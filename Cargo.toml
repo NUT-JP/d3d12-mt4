@@ -20,4 +20,3 @@ rust-version = "1.87"
 license = "MIT OR Apache-2.0"
 authors = ["d3d12-mt4 contributors"]
 repository = "https://github.com/NUT-JP/d3d12-mt4"
-homepage = "https://github.com/NUT-JP/d3d12-mt4"

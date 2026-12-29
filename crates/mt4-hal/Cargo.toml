@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Safe RAII Rust Metal 4 HAL with compiler-checked Send/Sync contracts for parallel command encoding, unified compute/blit encoders, argument tables, and residency sets"
 readme = "README.md"
 keywords = ["metal", "metal4", "gpu", "graphics", "macos"]

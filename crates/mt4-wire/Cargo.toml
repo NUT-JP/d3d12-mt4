@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Shared repr(C) Direct3D 12 command stream, generational handles, and Wine unixlib wire ABI for d3d12-mt4"
 readme = "README.md"
 keywords = ["d3d12", "metal", "abi", "wire"]

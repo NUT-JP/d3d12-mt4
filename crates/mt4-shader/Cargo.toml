@@ -6,7 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Unified Direct3D shader translation layer dispatching pure-Rust DXBC/DXIL to MSL 4 with optional dynamic Apple Metal Shader Converter fallback"
 readme = "README.md"
 keywords = ["dxbc", "dxil", "msl", "metal", "shader"]

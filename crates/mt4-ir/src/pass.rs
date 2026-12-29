@@ -1589,10 +1589,10 @@ impl<'a> PassBuilder<'a> {
             DecodedCmd::SoSetTargets(so) => {
                 let start = so.start_slot as usize;
                 let count = so.num_views as usize;
-                for i in 0..count {
+                for (i, &view) in so.views.iter().enumerate().take(count) {
                     let slot = start + i;
-                    if slot < 4 && i < 4 {
-                        self.gfx_state.so_targets[slot] = so.views[i];
+                    if slot < 4 {
+                        self.gfx_state.so_targets[slot] = view;
                     }
                 }
                 if let Some(rp) = self.open_render.as_mut() {

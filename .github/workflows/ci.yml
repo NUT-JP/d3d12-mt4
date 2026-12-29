@@ -43,8 +43,9 @@ jobs:
 
       - name: Run unbounded Z3 SMT proofs and constant sync
         run: |
-          python3 -m pip install --quiet z3-solver
-          python3 verification/mt4_ir_z3.py
+          python3 -m venv /tmp/z3-venv
+          /tmp/z3-venv/bin/pip install --quiet z3-solver
+          /tmp/z3-venv/bin/python verification/mt4_ir_z3.py
 
       - name: Verify standalone crate packaging manifests and helper scripts
         run: |

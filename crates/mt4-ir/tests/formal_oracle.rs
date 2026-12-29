@@ -337,7 +337,9 @@ fn encode_ops(ops: &[Op]) -> Vec<u8> {
                     &CmdClearRenderTargetView {
                         rtv_handle: h,
                         color: [r, 0.0, 0.0, 1.0],
-                    },
+                        rect_count: 0,
+                        _pad_rect: 0,
+        },
                 );
             }
             Op::DrawOn(h) => {
@@ -369,7 +371,9 @@ fn encode_ops(ops: &[Op]) -> Vec<u8> {
                     &CmdClearRenderTargetView {
                         rtv_handle: h_clear,
                         color: [9.0, 0.0, 0.0, 1.0],
-                    },
+                        rect_count: 0,
+                        _pad_rect: 0,
+        },
                 );
                 push_cmd(
                     &mut pod,
@@ -859,7 +863,9 @@ fn formal_oracle_clear_order_planes_copy_overflow_and_barriers() {
             &CmdClearRenderTargetView {
                 rtv_handle: 0x100,
                 color: [1.0, 0.0, 0.0, 1.0],
-            },
+                rect_count: 0,
+                _pad_rect: 0,
+        },
         );
         push_cmd(
             &mut pod,
@@ -867,7 +873,9 @@ fn formal_oracle_clear_order_planes_copy_overflow_and_barriers() {
             &CmdClearRenderTargetView {
                 rtv_handle: 0x101,
                 color: [0.0, 0.0, 1.0, 1.0],
-            },
+                rect_count: 0,
+                _pad_rect: 0,
+        },
         );
         push_cmd(
             &mut pod,
@@ -903,7 +911,9 @@ fn formal_oracle_clear_order_planes_copy_overflow_and_barriers() {
             &CmdClearRenderTargetView {
                 rtv_handle: 0x100,
                 color: [1.0, 0.0, 0.0, 1.0],
-            },
+                rect_count: 0,
+                _pad_rect: 0,
+        },
         );
         push_cmd(
             &mut pod,
@@ -911,7 +921,9 @@ fn formal_oracle_clear_order_planes_copy_overflow_and_barriers() {
             &CmdClearRenderTargetView {
                 rtv_handle: 0x101,
                 color: [0.0, 0.0, 1.0, 1.0],
-            },
+                rect_count: 0,
+                _pad_rect: 0,
+        },
         );
         push_cmd(
             &mut pod,
@@ -919,7 +931,9 @@ fn formal_oracle_clear_order_planes_copy_overflow_and_barriers() {
             &CmdClearRenderTargetView {
                 rtv_handle: 0x100,
                 color: [0.0, 1.0, 0.0, 1.0],
-            },
+                rect_count: 0,
+                _pad_rect: 0,
+        },
         );
         let passes = compile_command_stream(&[&pod], &lookup).expect("compile 1d");
         let rps: Vec<_> = passes
@@ -949,7 +963,7 @@ fn formal_oracle_clear_order_planes_copy_overflow_and_barriers() {
                 stencil: 1,
                 _pad: [0; 3],
                 depth: 0.5,
-                _pad2: 0,
+                rect_count: 0,
             },
         );
         push_tex_enhanced_barrier(
@@ -989,7 +1003,9 @@ fn formal_oracle_clear_order_planes_copy_overflow_and_barriers() {
             &CmdClearRenderTargetView {
                 rtv_handle: 0x100,
                 color: [1.0, 0.0, 0.0, 1.0],
-            },
+                rect_count: 0,
+                _pad_rect: 0,
+        },
         );
         push_tex_enhanced_barrier(
             &mut pod,

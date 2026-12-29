@@ -146,6 +146,96 @@ pub fn mt4_format_integer_clear_bounds(fmt: Mt4PixelFormat) -> Option<(f64, f64)
     }
 }
 
+/// Sanitizes a D3D12 float4 `ClearRenderTargetView` color for `fmt`, clamping extreme finite
+/// values on float16/packed-float/integer targets and converting `NaN` to `0.0` on integer,
+/// normalized, and `RGB9E5_FLOAT` targets (`RG11B10_FLOAT` passes `NaN` through).
+pub fn sanitize_rtv_clear_color(fmt: Mt4PixelFormat, c: [f32; 4]) -> [f64; 4] {
+    if let Some((min_v, max_v)) = mt4_format_integer_clear_bounds(fmt) {
+        let f = |v: f32| -> f64 {
+            if v.is_nan() {
+                0.0
+            } else if v.is_infinite() {
+                if v.is_sign_negative() { min_v } else { max_v }
+            } else {
+                (v as f64).trunc().clamp(min_v, max_v)
+            }
+        };
+        return [f(c[0]), f(c[1]), f(c[2]), f(c[3])];
+    }
+    match fmt {
+        Mt4PixelFormat::R16_FLOAT | Mt4PixelFormat::RG16_FLOAT | Mt4PixelFormat::RGBA16_FLOAT => {
+            let f = |v: f32| -> f64 {
+                if v.is_finite() {
+                    (v as f64).clamp(-65504.0, 65504.0)
+                } else {
+                    v as f64
+                }
+            };
+            [f(c[0]), f(c[1]), f(c[2]), f(c[3])]
+        }
+        Mt4PixelFormat::RG11B10_FLOAT => {
+            let f_ch = |v: f32, max_v: f64| -> f64 {
+                if v.is_nan() {
+                    v as f64
+                } else if v.is_sign_negative() {
+                    0.0
+                } else if v.is_infinite() {
+                    f64::INFINITY
+                } else {
+                    (v as f64).clamp(0.0, max_v)
+                }
+            };
+            [f_ch(c[0], 65024.0), f_ch(c[1], 65024.0), f_ch(c[2], 64512.0), c[3] as f64]
+        }
+        Mt4PixelFormat::RGB9E5_FLOAT => {
+            let f = |v: f32| -> f64 {
+                if v.is_nan() || v.is_sign_negative() {
+                    0.0
+                } else {
+                    (v as f64).clamp(0.0, 65408.0)
+                }
+            };
+            [f(c[0]), f(c[1]), f(c[2]), c[3] as f64]
+        }
+        Mt4PixelFormat::R8_UNORM
+        | Mt4PixelFormat::R8_SNORM
+        | Mt4PixelFormat::A8_UNORM
+        | Mt4PixelFormat::R16_UNORM
+        | Mt4PixelFormat::R16_SNORM
+        | Mt4PixelFormat::RG8_UNORM
+        | Mt4PixelFormat::RG8_SNORM
+        | Mt4PixelFormat::RG16_UNORM
+        | Mt4PixelFormat::RG16_SNORM
+        | Mt4PixelFormat::RGBA8_UNORM
+        | Mt4PixelFormat::RGBA8_UNORM_SRGB
+        | Mt4PixelFormat::RGBA8_SNORM
+        | Mt4PixelFormat::BGRA8_UNORM
+        | Mt4PixelFormat::BGRA8_UNORM_SRGB
+        | Mt4PixelFormat::RGB10A2_UNORM
+        | Mt4PixelFormat::RGBA16_UNORM
+        | Mt4PixelFormat::RGBA16_SNORM => {
+            let f = |v: f32| -> f64 { if v.is_nan() { 0.0 } else { v as f64 } };
+            [f(c[0]), f(c[1]), f(c[2]), f(c[3])]
+        }
+        _ => [c[0] as f64, c[1] as f64, c[2] as f64, c[3] as f64],
+    }
+}
+
+/// Returns `true` if `dxgi` is a block-compressed, typeless, or depth/stencil format that
+/// cannot be rendered to as a Metal color attachment.
+pub fn dxgi_is_non_renderable_rtv(dxgi: u32) -> bool {
+    matches!(
+        dxgi,
+        1 | 5 | 9 | 15 | 19 | 20 | 21 | 22 | 23 | 27 | 33 | 39 | 40 | 44 | 45 | 46 | 47 | 48
+            | 53 | 55 | 60 | 70..=84 | 90 | 92 | 94..=99
+    )
+}
+
+/// Returns `true` if `dxgi` is a concrete depth/stencil DSV format.
+pub fn dxgi_is_valid_dsv(dxgi: u32) -> bool {
+    matches!(dxgi, 20 | 40 | 45 | 55)
+}
+
 pub fn mt4_integer_to_same_width_float(fmt: Mt4PixelFormat) -> Option<Mt4PixelFormat> {
     match fmt {
         Mt4PixelFormat::R8_UINT | Mt4PixelFormat::R8_SINT => Some(Mt4PixelFormat::R8_UNORM),
@@ -186,15 +276,49 @@ pub fn dxgi_bytes_per_pixel(dxgi: u32) -> u32 {
 
 pub fn dxgi_to_mt4_vertex_format(dxgi: u32) -> Option<(Mt4VertexFormat, u32)> {
     match dxgi {
-        2 => Some((Mt4VertexFormat::Float4, 16)), // R32G32B32A32_FLOAT
-        3 => Some((Mt4VertexFormat::UInt4, 16)),  // R32G32B32A32_UINT
-        6 => Some((Mt4VertexFormat::Float3, 12)), // R32G32B32_FLOAT
-        7 => Some((Mt4VertexFormat::UInt3, 12)),  // R32G32B32_UINT
-        16 => Some((Mt4VertexFormat::Float2, 8)), // R32G32_FLOAT
-        17 => Some((Mt4VertexFormat::UInt2, 8)),  // R32G32_UINT
-        28 => Some((Mt4VertexFormat::UChar4Normalized, 4)), // R8G8B8A8_UNORM
-        41 => Some((Mt4VertexFormat::Float, 4)),  // R32_FLOAT
-        42 => Some((Mt4VertexFormat::UInt, 4)),   // R32_UINT
+        2 => Some((Mt4VertexFormat::Float4, 16)),                // R32G32B32A32_FLOAT
+        3 => Some((Mt4VertexFormat::UInt4, 16)),                 // R32G32B32A32_UINT
+        4 => Some((Mt4VertexFormat::Int4, 16)),                  // R32G32B32A32_SINT
+        6 => Some((Mt4VertexFormat::Float3, 12)),                // R32G32B32_FLOAT
+        7 => Some((Mt4VertexFormat::UInt3, 12)),                 // R32G32B32_UINT
+        8 => Some((Mt4VertexFormat::Int3, 12)),                  // R32G32B32_SINT
+        10 => Some((Mt4VertexFormat::Half4, 8)),                 // R16G16B16A16_FLOAT
+        11 => Some((Mt4VertexFormat::UShort4Normalized, 8)),     // R16G16B16A16_UNORM
+        12 => Some((Mt4VertexFormat::UShort4, 8)),               // R16G16B16A16_UINT
+        13 => Some((Mt4VertexFormat::Short4Normalized, 8)),      // R16G16B16A16_SNORM
+        14 => Some((Mt4VertexFormat::Short4, 8)),                // R16G16B16A16_SINT
+        16 => Some((Mt4VertexFormat::Float2, 8)),                // R32G32_FLOAT
+        17 => Some((Mt4VertexFormat::UInt2, 8)),                 // R32G32_UINT
+        18 => Some((Mt4VertexFormat::Int2, 8)),                  // R32G32_SINT
+        24 => Some((Mt4VertexFormat::UInt1010102Normalized, 4)),  // R10G10B10A2_UNORM
+        26 => Some((Mt4VertexFormat::FloatRg11B10, 4)),          // R11G11B10_FLOAT
+        28 => Some((Mt4VertexFormat::UChar4Normalized, 4)),      // R8G8B8A8_UNORM
+        30 => Some((Mt4VertexFormat::UChar4, 4)),                // R8G8B8A8_UINT
+        31 => Some((Mt4VertexFormat::Char4Normalized, 4)),       // R8G8B8A8_SNORM
+        32 => Some((Mt4VertexFormat::Char4, 4)),                 // R8G8B8A8_SINT
+        34 => Some((Mt4VertexFormat::Half2, 4)),                 // R16G16_FLOAT
+        35 => Some((Mt4VertexFormat::UShort2Normalized, 4)),     // R16G16_UNORM
+        36 => Some((Mt4VertexFormat::UShort2, 4)),               // R16G16_UINT
+        37 => Some((Mt4VertexFormat::Short2Normalized, 4)),      // R16G16_SNORM
+        38 => Some((Mt4VertexFormat::Short2, 4)),                // R16G16_SINT
+        41 => Some((Mt4VertexFormat::Float, 4)),                 // R32_FLOAT
+        42 => Some((Mt4VertexFormat::UInt, 4)),                  // R32_UINT
+        43 => Some((Mt4VertexFormat::Int, 4)),                   // R32_SINT
+        49 => Some((Mt4VertexFormat::UChar2Normalized, 2)),      // R8G8_UNORM
+        50 => Some((Mt4VertexFormat::UChar2, 2)),                // R8G8_UINT
+        51 => Some((Mt4VertexFormat::Char2Normalized, 2)),       // R8G8_SNORM
+        52 => Some((Mt4VertexFormat::Char2, 2)),                 // R8G8_SINT
+        54 => Some((Mt4VertexFormat::Half, 2)),                  // R16_FLOAT
+        56 => Some((Mt4VertexFormat::UShortNormalized, 2)),      // R16_UNORM
+        57 => Some((Mt4VertexFormat::UShort, 2)),                // R16_UINT
+        58 => Some((Mt4VertexFormat::ShortNormalized, 2)),       // R16_SNORM
+        59 => Some((Mt4VertexFormat::Short, 2)),                 // R16_SINT
+        61 => Some((Mt4VertexFormat::UCharNormalized, 1)),       // R8_UNORM
+        62 => Some((Mt4VertexFormat::UChar, 1)),                 // R8_UINT
+        63 => Some((Mt4VertexFormat::CharNormalized, 1)),        // R8_SNORM
+        64 => Some((Mt4VertexFormat::Char, 1)),                  // R8_SINT
+        67 => Some((Mt4VertexFormat::FloatRgb9E5, 4)),           // R9G9B9E5_SHAREDEXP
+        87 => Some((Mt4VertexFormat::UChar4NormalizedBgra, 4)),  // B8G8R8A8_UNORM
         _ => None,
     }
 }
@@ -214,6 +338,10 @@ pub fn d3d12_blend_to_mt4(b: u32) -> Mt4BlendFactor {
         11 => Mt4BlendFactor::SourceAlphaSaturated,
         14 => Mt4BlendFactor::BlendColor,
         15 => Mt4BlendFactor::OneMinusBlendColor,
+        16 => Mt4BlendFactor::Source1Color,
+        17 => Mt4BlendFactor::OneMinusSource1Color,
+        18 => Mt4BlendFactor::Source1Alpha,
+        19 => Mt4BlendFactor::OneMinusSource1Alpha,
         _ => Mt4BlendFactor::One,
     }
 }
@@ -257,6 +385,34 @@ pub fn d3d12_cmp_to_mt4(c: u32) -> Mt4CompareFunction {
         7 => Mt4CompareFunction::GreaterEqual,
         8 => Mt4CompareFunction::Always,
         _ => Mt4CompareFunction::Less,
+    }
+}
+
+pub fn d3d12_stencil_cmp_to_mt4(c: u32) -> Mt4CompareFunction {
+    match c {
+        1 => Mt4CompareFunction::Never,
+        2 => Mt4CompareFunction::Less,
+        3 => Mt4CompareFunction::Equal,
+        4 => Mt4CompareFunction::LessEqual,
+        5 => Mt4CompareFunction::Greater,
+        6 => Mt4CompareFunction::NotEqual,
+        7 => Mt4CompareFunction::GreaterEqual,
+        8 => Mt4CompareFunction::Always,
+        _ => Mt4CompareFunction::Always,
+    }
+}
+
+pub fn d3d12_stencil_op_to_mt4(op: u32) -> mt4_hal::Mt4StencilOperation {
+    match op {
+        1 => mt4_hal::Mt4StencilOperation::Keep,
+        2 => mt4_hal::Mt4StencilOperation::Zero,
+        3 => mt4_hal::Mt4StencilOperation::Replace,
+        4 => mt4_hal::Mt4StencilOperation::IncrementClamp,
+        5 => mt4_hal::Mt4StencilOperation::DecrementClamp,
+        6 => mt4_hal::Mt4StencilOperation::Invert,
+        7 => mt4_hal::Mt4StencilOperation::IncrementWrap,
+        8 => mt4_hal::Mt4StencilOperation::DecrementWrap,
+        _ => mt4_hal::Mt4StencilOperation::Keep,
     }
 }
 

@@ -115,10 +115,18 @@ def classify_output(rc: int, out: str) -> tuple[str, str]:
     return "CRASH", f"rc={rc}: {tail[:160]}"
 
 
-def run_one_test(wine_bin: Path, vkd3d_exe: Path, base_env: dict[str, str], name: str, timeout: float) -> dict:
+def run_one_test(
+    wine_bin: Path,
+    vkd3d_exe: Path,
+    base_env: dict[str, str],
+    name: str,
+    timeout: float,
+    verbose: bool = False,
+) -> dict:
     env = base_env.copy()
     env["VKD3D_TEST_MATCH"] = name
     ts = time.monotonic()
+    combined = ""
     try:
         p = subprocess.run(
             [str(wine_bin), str(vkd3d_exe)],
@@ -130,11 +138,16 @@ def run_one_test(wine_bin: Path, vkd3d_exe: Path, base_env: dict[str, str], name
         combined = (p.stdout or "") + "\n" + (p.stderr or "")
         status, detail = classify_output(p.returncode, combined)
         rc = p.returncode
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        out = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        combined = out + "\n" + err
         status = "TIMEOUT"
         rc = -1
         detail = f"exceeded {timeout:.1f}s"
     elapsed = time.monotonic() - ts
+    if verbose:
+        sys.stderr.write(f"--- verbose output: {name} ({status}) ---\n{combined}\n--- end {name} ---\n")
     return {
         "name": name,
         "status": status,
@@ -170,6 +183,7 @@ def main() -> int:
     parser.add_argument("--limit", type=int, default=0, help="Max number of tests to run (0=unlimited)")
     parser.add_argument("--jobs", type=int, default=1, help="Parallel Wine prefix shards (default: 1)")
     parser.add_argument("--json-out", default=None, help="Optional path to save full JSON report")
+    parser.add_argument("--verbose", action="store_true", help="Print full test stdout/stderr")
     args = parser.parse_args()
 
     vkd3d_exe = Path(args.vkd3d_exe).resolve()
@@ -210,7 +224,7 @@ def main() -> int:
         base_env = os.environ.copy()
         base_env["WINEPREFIX"] = str(prefix_dir)
         base_env["WINEDEBUG"] = "-all"
-        base_env["WINEDLLOVERRIDES"] = "d3d12,dxgi,d3d12mt4=b"
+        base_env["WINEDLLOVERRIDES"] = "d3d12,dxgi,d3d12mt4=b;winedbg.exe=d"
         if irconv:
             base_env["MT4_IRCONVERTER_PATH"] = irconv
 
@@ -240,6 +254,19 @@ def main() -> int:
             stderr=subprocess.DEVNULL,
             check=True,
         )
+        # Route unhandled exceptions in Wine to an immediate exit so faulting tests report CRASH/FAIL in <1s instead of hanging winedbg.
+        for reg_args in [
+            [r"HKCU\Software\Wine\WineDbg", "/v", "ShowCrashDialog", "/t", "REG_DWORD", "/d", "0", "/f"],
+            [r"HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug", "/v", "Auto", "/t", "REG_SZ", "/d", "1", "/f", "/reg:64"],
+            [r"HKLM\Software\Microsoft\Windows NT\CurrentVersion\AeDebug", "/v", "Debugger", "/t", "REG_SZ", "/d", r"C:\windows\system32\cmd.exe /c exit 1", "/f", "/reg:64"],
+        ]:
+            subprocess.run(
+                [str(wine_bin), "reg", "add", *reg_args],
+                env=base_env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
 
         list_proc = subprocess.run(
             [str(wine_bin), str(vkd3d_exe), "--list-tests"],
@@ -281,7 +308,7 @@ def main() -> int:
 
         if jobs == 1:
             for idx, name in enumerate(selected, 1):
-                r = run_one_test(wine_bin, vkd3d_exe, base_env, name, args.timeout)
+                r = run_one_test(wine_bin, vkd3d_exe, base_env, name, args.timeout, args.verbose)
                 counts[r["status"]] += 1
                 results.append(r)
                 print(
@@ -290,8 +317,8 @@ def main() -> int:
                 )
                 sys.stdout.flush()
         else:
-            subprocess.run([str(wineserver_bin), "-w"], env=base_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run([str(wineserver_bin), "-k"], env=base_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run([str(wineserver_bin), "-w"], env=base_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             shards: list[list[str]] = [[] for _ in range(jobs)]
             for i, name in enumerate(selected):
                 shards[i % jobs].append(name)
@@ -306,9 +333,27 @@ def main() -> int:
             def worker(wid: int, items: list[str]) -> list[dict]:
                 w_env = base_env.copy()
                 w_env["WINEPREFIX"] = str(shard_prefixes[wid])
+                # Keep wineserver persistent per shard and warm up wine services before timed tests.
+                subprocess.Popen(
+                    [str(wineserver_bin), "-p120"],
+                    env=w_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
+                subprocess.run(
+                    [str(wine_bin), "cmd", "/c", "exit", "0"],
+                    env=w_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                    check=False,
+                )
                 out = []
                 for name in items:
-                    r = run_one_test(wine_bin, vkd3d_exe, w_env, name, args.timeout)
+                    r = run_one_test(wine_bin, vkd3d_exe, w_env, name, args.timeout, args.verbose)
                     out.append(r)
                     with lock:
                         done_n[0] += 1

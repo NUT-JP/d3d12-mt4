@@ -29,6 +29,8 @@ pub const D3D12_RESOURCE_DIMENSION_TEXTURE1D: u32 = 2;
 pub const D3D12_RESOURCE_DIMENSION_TEXTURE2D: u32 = 3;
 pub const D3D12_RESOURCE_DIMENSION_TEXTURE3D: u32 = 4;
 
+pub const D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH: u32 = 0x100;
+
 pub const D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET: u32 = 0x1;
 pub const D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: u32 = 0x2;
 pub const D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS: u32 = 0x4;
@@ -255,6 +257,13 @@ impl ResourceState {
                 return Err(Mt4Error::InvalidArg(format!("invalid heap_type {other}")));
             }
         };
+        if (args.heap_flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH) != 0
+            && args.heap_type == D3D12_HEAP_TYPE_DEFAULT
+        {
+            return Err(Mt4Error::InvalidArg(
+                "D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH is not valid on DEFAULT heap".into(),
+            ));
+        }
         validate_initial_state(args.heap_type, args.resource_flags, args.initial_state)?;
 
         match args.dimension {
@@ -281,21 +290,23 @@ impl ResourceState {
                     ));
                 }
                 if (args.resource_flags
-                    & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
-                        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                    & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
                         | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS))
                     != 0
                 {
                     return Err(Mt4Error::InvalidArg(
-                        "buffer has invalid resource flags (RT/DS/SIMULTANEOUS_ACCESS)".into(),
+                        "buffer has invalid resource flags (DS/SIMULTANEOUS_ACCESS)".into(),
                     ));
                 }
                 if (args.heap_type == D3D12_HEAP_TYPE_UPLOAD
                     || args.heap_type == D3D12_HEAP_TYPE_READBACK)
-                    && (args.resource_flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
+                    && (args.resource_flags
+                        & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                            | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
+                        != 0
                 {
                     return Err(Mt4Error::InvalidArg(
-                        "buffer on UPLOAD/READBACK heap cannot have ALLOW_UNORDERED_ACCESS".into(),
+                        "buffer on UPLOAD/READBACK heap cannot have ALLOW_UNORDERED_ACCESS or ALLOW_RENDER_TARGET".into(),
                     ));
                 }
                 let len = args.width;
@@ -303,8 +314,12 @@ impl ResourceState {
                     Mt4StorageMode::Shared => Mt4ResourceOptions::STORAGE_MODE_SHARED,
                     _ => Mt4ResourceOptions::STORAGE_MODE_PRIVATE,
                 };
-                // Pad underlying Metal allocation to 16B so linear texture buffers always fit minimum alignment.
-                let buffer = device.new_buffer(len.max(16), opts)?;
+                // Pad underlying Metal allocation to 256B so linear/texture-buffer views always fit alignment.
+                let alloc_len = len
+                    .max(16)
+                    .checked_next_multiple_of(256)
+                    .ok_or_else(|| Mt4Error::InvalidArg("buffer size overflow".into()))?;
+                let buffer = device.new_buffer(alloc_len, opts)?;
                 let gpu_va = buffer.gpu_address();
                 let cpu_ptr_raw = if storage_mode == Mt4StorageMode::Shared {
                     buffer.cpu_ptr().map_or(0, |p| p as usize)
@@ -467,22 +482,24 @@ impl ResourceState {
                     ));
                 }
                 if (args.resource_flags
-                    & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
-                        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
+                    & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL
                         | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS))
                     != 0
                 {
                     return Err(Mt4Error::InvalidArg(
-                        "placed buffer has invalid resource flags (RT/DS/SIMULTANEOUS_ACCESS)"
+                        "placed buffer has invalid resource flags (DS/SIMULTANEOUS_ACCESS)"
                             .into(),
                     ));
                 }
                 if (heap.heap_type == D3D12_HEAP_TYPE_UPLOAD
                     || heap.heap_type == D3D12_HEAP_TYPE_READBACK)
-                    && (args.resource_flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0
+                    && (args.resource_flags
+                        & (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                            | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))
+                        != 0
                 {
                     return Err(Mt4Error::InvalidArg(
-                        "placed buffer on UPLOAD/READBACK heap cannot have ALLOW_UNORDERED_ACCESS"
+                        "placed buffer on UPLOAD/READBACK heap cannot have ALLOW_UNORDERED_ACCESS or ALLOW_RENDER_TARGET"
                             .into(),
                     ));
                 }
@@ -586,6 +603,19 @@ impl ResourceState {
                         args.mip_levels,
                         args.sample_count,
                     )?;
+                let effective_alignment = if args.alignment != 0 {
+                    args.alignment
+                } else if sample_count > 1 {
+                    4_194_304
+                } else {
+                    65536
+                };
+                if effective_alignment > heap.alignment {
+                    return Err(Mt4Error::InvalidArg(format!(
+                        "placed texture alignment {:#x} exceeds heap alignment {:#x}",
+                        effective_alignment, heap.alignment
+                    )));
+                }
                 let (bw, bh, bpp) = dxgi_block_info(args.format);
                 if args.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && bw > 1 {
                     return Err(Mt4Error::InvalidArg(format!(
@@ -655,11 +685,47 @@ impl ResourceState {
                     usage,
                 };
                 let sa = device.heap_texture_size_and_align(&desc);
-                let align = sa.align.max(1);
+                let align = sa.align.max(effective_alignment).max(1);
                 if !args.heap_offset.is_multiple_of(align) {
                     return Err(Mt4Error::InvalidArg(format!(
                         "placed texture offset {:#x} not aligned to {:#x}",
                         args.heap_offset, align
+                    )));
+                }
+                let logical_min = {
+                    let mut total = 0u64;
+                    let slices = if args.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                        1u64
+                    } else {
+                        depth_or_array as u64
+                    };
+                    for m in 0..(mip_levels as u32) {
+                        let mw = (w >> m).max(1) as u64;
+                        let mh = (h >> m).max(1) as u64;
+                        let md = if args.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                            (depth >> m).max(1) as u64
+                        } else {
+                            1u64
+                        };
+                        let blocks_x = mw.div_ceil(bw as u64);
+                        let blocks_y = mh.div_ceil(bh as u64);
+                        total = total.saturating_add(
+                            blocks_x
+                                .saturating_mul(blocks_y)
+                                .saturating_mul(md)
+                                .saturating_mul(bpp as u64),
+                        );
+                    }
+                    total
+                        .saturating_mul(slices)
+                        .saturating_mul(sample_count as u64)
+                };
+                if args.heap_offset.saturating_add(logical_min) > heap.size_in_bytes {
+                    return Err(Mt4Error::InvalidArg(format!(
+                        "placed texture logical range [{:#x}..{:#x}) exceeds logical heap size {:#x}",
+                        args.heap_offset,
+                        args.heap_offset.saturating_add(logical_min),
+                        heap.size_in_bytes
                     )));
                 }
                 if args.heap_offset.saturating_add(sa.size) > heap.hal.size() {
@@ -763,10 +829,24 @@ impl ResourceState {
         }
     }
 
+    pub fn logical_buffer_len(&self) -> Option<u64> {
+        match &self.backing {
+            ResourceBacking::Buffer { len, .. } => Some(*len),
+            _ => None,
+        }
+    }
+
     pub fn as_texture(&self) -> Option<&Mt4Texture> {
         match &self.backing {
             ResourceBacking::Texture { texture, .. } => Some(texture),
             _ => None,
+        }
+    }
+
+    pub fn sample_count(&self) -> u32 {
+        match &self.backing {
+            ResourceBacking::Texture { sample_count, .. } => (*sample_count).max(1),
+            ResourceBacking::Buffer { .. } => 1,
         }
     }
 

@@ -206,6 +206,9 @@ pub enum CmdOp {
     ClearUnorderedAccessView = 57,
     ResolveSubresource = 58,
     SetPredication = 59,
+    SoSetTargets = 60,
+    EndRenderPass = 61,
+    WriteBufferImmediate = 62,
 }
 
 impl CmdOp {
@@ -245,6 +248,9 @@ impl CmdOp {
             57 => Some(Self::ClearUnorderedAccessView),
             58 => Some(Self::ResolveSubresource),
             59 => Some(Self::SetPredication),
+            60 => Some(Self::SoSetTargets),
+            61 => Some(Self::EndRenderPass),
+            62 => Some(Self::WriteBufferImmediate),
             _ => None,
         }
     }
@@ -303,13 +309,17 @@ pub struct CmdOmSetRenderTargets {
     pub dsv_handle: u64,
 }
 
+/// Followed inline by `rect_count` `ScissorWire` entries.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct CmdClearRenderTargetView {
     pub rtv_handle: u64,
     pub color: [f32; 4],
+    pub rect_count: u32,
+    pub _pad_rect: u32,
 }
 
+/// Followed inline by `rect_count` `ScissorWire` entries.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct CmdClearDepthStencilView {
@@ -318,7 +328,7 @@ pub struct CmdClearDepthStencilView {
     pub stencil: u8,
     pub _pad: [u8; 3],
     pub depth: f32,
-    pub _pad2: u32,
+    pub rect_count: u32,
 }
 
 #[repr(C)]
@@ -616,6 +626,38 @@ pub struct CmdSetPredication {
     pub _pad: u32,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct StreamOutputViewWire {
+    pub buffer_location: u64,
+    pub size_in_bytes: u64,
+    pub buffer_filled_size_location: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct CmdSoSetTargets {
+    pub start_slot: u32,
+    pub num_views: u32,
+    pub views: [StreamOutputViewWire; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct WriteBufferImmediateParamWire {
+    pub dest_gpu_va: u64,
+    pub value: u32,
+    pub mode: u32,
+}
+
+/// Followed inline by `count` `WriteBufferImmediateParamWire` entries.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+pub struct CmdWriteBufferImmediate {
+    pub count: u32,
+    pub _pad: u32,
+}
+
 // =============================================================================
 // Wine Unixlib ABI (`Mt4UnixOp`)
 // =============================================================================
@@ -883,7 +925,7 @@ pub struct UnixCreateViewArgs {
     pub sampler_min_lod: f32,
     pub sampler_max_lod: f32,
     pub sampler_border_color: [f32; 4],
-    pub _pad: u32,
+    pub dsv_flags: u32,
 }
 
 #[repr(C)]
@@ -922,6 +964,18 @@ pub struct InputElementWire {
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
+pub struct SoDeclarationEntryWire {
+    pub semantic_name: [u8; 64],
+    pub stream: u32,
+    pub semantic_index: u32,
+    pub start_component: u8,
+    pub component_count: u8,
+    pub output_slot: u8,
+    pub _pad: u8,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
 pub struct UnixCreateGraphicsPipelineStateArgs {
     pub device: u64,
     pub root_signature: u64,
@@ -952,6 +1006,14 @@ pub struct UnixCreateGraphicsPipelineStateArgs {
     pub stencil_write_mask: u8,
     pub has_stream_output: u8,
     pub _pad_st: [u8; 1],
+    pub front_stencil_fail_op: u8,
+    pub front_stencil_depth_fail_op: u8,
+    pub front_stencil_pass_op: u8,
+    pub front_stencil_func: u8,
+    pub back_stencil_fail_op: u8,
+    pub back_stencil_depth_fail_op: u8,
+    pub back_stencil_pass_op: u8,
+    pub back_stencil_func: u8,
     pub blend_enable: [u32; 8],
     pub src_blend: [u32; 8],
     pub dst_blend: [u32; 8],
@@ -960,6 +1022,12 @@ pub struct UnixCreateGraphicsPipelineStateArgs {
     pub dst_blend_alpha: [u32; 8],
     pub blend_op_alpha: [u32; 8],
     pub render_target_write_mask: [u8; 8],
+    pub so_entries_ptr: *const SoDeclarationEntryWire,
+    pub num_so_entries: u32,
+    pub so_num_strides: u32,
+    pub so_strides: [u32; 4],
+    pub so_rasterized_stream: u32,
+    pub ib_strip_cut_value: u32,
     pub out_pso: u64,
 }
 

@@ -235,6 +235,8 @@ fn compile_compute_copy_render_copy_passes_and_barriers() {
         &CmdClearRenderTargetView {
             rtv_handle: 0x1000,
             color: [0.1, 0.2, 0.3, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(&mut chunk2, CmdOp::SetGraphicsRootSignature, &CmdSetHandle { handle: 0x55 });
@@ -501,6 +503,8 @@ fn tbdr_clear_folding_before_om_multiple_partial_and_clear_only() {
         &CmdClearRenderTargetView {
             rtv_handle: 0x1000,
             color: [1.0, 0.0, 0.0, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -509,6 +513,8 @@ fn tbdr_clear_folding_before_om_multiple_partial_and_clear_only() {
         &CmdClearRenderTargetView {
             rtv_handle: 0x1000,
             color: [0.2, 0.4, 0.6, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -520,7 +526,7 @@ fn tbdr_clear_folding_before_om_multiple_partial_and_clear_only() {
             stencil: 7,
             _pad: [0; 3],
             depth: 0.75,
-            _pad2: 0,
+            rect_count: 0,
         },
     );
     push_cmd(
@@ -580,6 +586,8 @@ fn tbdr_clear_folding_before_om_multiple_partial_and_clear_only() {
         &CmdClearRenderTargetView {
             rtv_handle: 0x1000,
             color: [0.5, 0.5, 0.5, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -591,7 +599,7 @@ fn tbdr_clear_folding_before_om_multiple_partial_and_clear_only() {
             stencil: 4,
             _pad: [0; 3],
             depth: 1.0,
-            _pad2: 0,
+            rect_count: 0,
         },
     );
 
@@ -617,6 +625,8 @@ fn tbdr_clear_folding_before_om_multiple_partial_and_clear_only() {
         &CmdClearRenderTargetView {
             rtv_handle: 0x3000,
             color: [0.1, 0.1, 0.1, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -672,7 +682,7 @@ fn transient_store_action_dont_care_positive_and_negative() {
     push_cmd(
         &mut pos,
         CmdOp::ClearRenderTargetView,
-        &CmdClearRenderTargetView { rtv_handle: 0x1000, color: [0.0; 4] },
+        &CmdClearRenderTargetView { rtv_handle: 0x1000, color: [0.0; 4], rect_count: 0, _pad_rect: 0 },
     );
     push_cmd(
         &mut pos,
@@ -683,7 +693,7 @@ fn transient_store_action_dont_care_positive_and_negative() {
             stencil: 0,
             _pad: [0; 3],
             depth: 1.0,
-            _pad2: 0,
+            rect_count: 0,
         },
     );
     push_cmd(
@@ -706,7 +716,7 @@ fn transient_store_action_dont_care_positive_and_negative() {
     push_cmd(
         &mut pos,
         CmdOp::ClearRenderTargetView,
-        &CmdClearRenderTargetView { rtv_handle: 0x2000, color: [0.0; 4] },
+        &CmdClearRenderTargetView { rtv_handle: 0x2000, color: [0.0; 4], rect_count: 0, _pad_rect: 0 },
     );
     push_cmd(
         &mut pos,
@@ -728,7 +738,7 @@ fn transient_store_action_dont_care_positive_and_negative() {
     push_cmd(
         &mut pos,
         CmdOp::ClearRenderTargetView,
-        &CmdClearRenderTargetView { rtv_handle: 0x1001, color: [1.0; 4] },
+        &CmdClearRenderTargetView { rtv_handle: 0x1001, color: [1.0; 4], rect_count: 0, _pad_rect: 0 },
     );
     push_cmd(
         &mut pos,
@@ -739,7 +749,7 @@ fn transient_store_action_dont_care_positive_and_negative() {
             stencil: 0,
             _pad: [0; 3],
             depth: 1.0,
-            _pad2: 0,
+            rect_count: 0,
         },
     );
     push_cmd(
@@ -779,7 +789,7 @@ fn transient_store_action_dont_care_positive_and_negative() {
     push_cmd(
         &mut discard_stream,
         CmdOp::ClearRenderTargetView,
-        &CmdClearRenderTargetView { rtv_handle: 0x1000, color: [0.0; 4] },
+        &CmdClearRenderTargetView { rtv_handle: 0x1000, color: [0.0; 4], rect_count: 0, _pad_rect: 0 },
     );
     push_cmd(
         &mut discard_stream,
@@ -831,7 +841,7 @@ fn transient_store_action_dont_care_positive_and_negative() {
     push_cmd(
         &mut neg_load,
         CmdOp::ClearRenderTargetView,
-        &CmdClearRenderTargetView { rtv_handle: 0x1000, color: [0.0; 4] },
+        &CmdClearRenderTargetView { rtv_handle: 0x1000, color: [0.0; 4], rect_count: 0, _pad_rect: 0 },
     );
     push_cmd(
         &mut neg_load,
@@ -873,7 +883,7 @@ fn transient_store_action_dont_care_positive_and_negative() {
     push_cmd(
         &mut neg_load,
         CmdOp::ClearRenderTargetView,
-        &CmdClearRenderTargetView { rtv_handle: 0x1000, color: [1.0; 4] },
+        &CmdClearRenderTargetView { rtv_handle: 0x1000, color: [1.0; 4], rect_count: 0, _pad_rect: 0 },
     );
     push_cmd(
         &mut neg_load,
@@ -910,7 +920,7 @@ fn transient_store_action_dont_care_positive_and_negative() {
     push_cmd(
         &mut neg_read,
         CmdOp::ClearRenderTargetView,
-        &CmdClearRenderTargetView { rtv_handle: 0x1000, color: [0.0; 4] },
+        &CmdClearRenderTargetView { rtv_handle: 0x1000, color: [0.0; 4], rect_count: 0, _pad_rect: 0 },
     );
     push_cmd(
         &mut neg_read,
@@ -979,7 +989,7 @@ fn transient_store_action_dont_care_positive_and_negative() {
     push_cmd(
         &mut neg_read,
         CmdOp::ClearRenderTargetView,
-        &CmdClearRenderTargetView { rtv_handle: 0x1000, color: [1.0; 4] },
+        &CmdClearRenderTargetView { rtv_handle: 0x1000, color: [1.0; 4], rect_count: 0, _pad_rect: 0 },
     );
     push_cmd(
         &mut neg_read,
@@ -1017,7 +1027,7 @@ fn transient_store_action_dont_care_positive_and_negative() {
     push_cmd(
         &mut present_stream,
         CmdOp::ClearRenderTargetView,
-        &CmdClearRenderTargetView { rtv_handle: 0x1000, color: [0.0; 4] },
+        &CmdClearRenderTargetView { rtv_handle: 0x1000, color: [0.0; 4], rect_count: 0, _pad_rect: 0 },
     );
     push_cmd(
         &mut present_stream,
@@ -1384,6 +1394,8 @@ fn cubemap_array_slice_isolation_preserves_store_action() {
         &CmdClearRenderTargetView {
             rtv_handle: 0xA000,
             color: [0.0; 4],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1395,7 +1407,7 @@ fn cubemap_array_slice_isolation_preserves_store_action() {
             stencil: 0,
             _pad: [0; 3],
             depth: 1.0,
-            _pad2: 0,
+            rect_count: 0,
         },
     );
     push_cmd(
@@ -1426,6 +1438,8 @@ fn cubemap_array_slice_isolation_preserves_store_action() {
         &CmdClearRenderTargetView {
             rtv_handle: 0xA001,
             color: [1.0; 4],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1437,7 +1451,7 @@ fn cubemap_array_slice_isolation_preserves_store_action() {
             stencil: 0,
             _pad: [0; 3],
             depth: 0.5,
-            _pad2: 0,
+            rect_count: 0,
         },
     );
     push_cmd(
@@ -1522,6 +1536,8 @@ fn full_resource_render_followed_by_single_slice_clear_preserves_store() {
         &CmdClearRenderTargetView {
             rtv_handle: 0xA0FF,
             color: [0.0; 4],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1550,6 +1566,8 @@ fn full_resource_render_followed_by_single_slice_clear_preserves_store() {
         &CmdClearRenderTargetView {
             rtv_handle: 0xA000,
             color: [1.0; 4],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1594,6 +1612,8 @@ fn full_resource_render_followed_by_single_slice_clear_preserves_store() {
         &CmdClearRenderTargetView {
             rtv_handle: 0xA0FF,
             color: [0.0; 4],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1642,6 +1662,8 @@ fn full_resource_render_followed_by_single_slice_clear_preserves_store() {
         &CmdClearRenderTargetView {
             rtv_handle: 0xA0FF,
             color: [1.0; 4],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1686,6 +1708,8 @@ fn full_resource_render_followed_by_single_slice_clear_preserves_store() {
         &CmdClearRenderTargetView {
             rtv_handle: 0xA0FF,
             color: [0.0; 4],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1704,6 +1728,8 @@ fn full_resource_render_followed_by_single_slice_clear_preserves_store() {
         &CmdClearRenderTargetView {
             rtv_handle: 0xA0FF,
             color: [1.0; 4],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1827,6 +1853,8 @@ fn multi_slice_range_overlap_and_overwrite_soundness() {
         &CmdClearRenderTargetView {
             rtv_handle: 0xA001,
             color: [0.0; 4],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1879,6 +1907,8 @@ fn multi_slice_range_overlap_and_overwrite_soundness() {
         &CmdClearRenderTargetView {
             rtv_handle: 0xA001,
             color: [1.0; 4],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1923,6 +1953,8 @@ fn multi_slice_range_overlap_and_overwrite_soundness() {
         &CmdClearRenderTargetView {
             rtv_handle: 0xA020,
             color: [0.0; 4],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1951,6 +1983,8 @@ fn multi_slice_range_overlap_and_overwrite_soundness() {
         &CmdClearRenderTargetView {
             rtv_handle: 0xA001,
             color: [1.0; 4],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1994,6 +2028,8 @@ fn multi_slice_range_overlap_and_overwrite_soundness() {
         &CmdClearRenderTargetView {
             rtv_handle: 0xA001,
             color: [0.0; 4],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -2022,6 +2058,8 @@ fn multi_slice_range_overlap_and_overwrite_soundness() {
         &CmdClearRenderTargetView {
             rtv_handle: 0xA020,
             color: [1.0; 4],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(

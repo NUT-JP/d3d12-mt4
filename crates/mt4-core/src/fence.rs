@@ -16,6 +16,7 @@ enum SignalSource {
 }
 
 struct FenceInner {
+    destroyed: bool,
     next_hw_seq: u64,
     pending_gpu_signals: VecDeque<(SignalSource, u64)>, // (source, D3D12 target value)
     pending_gpu_waits: Vec<(u64, Mt4SharedEvent)>, // (D3D12 target value, per-wait event signaled to 1)
@@ -36,6 +37,7 @@ impl FenceState {
             current_value: AtomicU64::new(initial_value),
             hw_event,
             inner: Mutex::new(FenceInner {
+                destroyed: false,
                 next_hw_seq: 0,
                 pending_gpu_signals: VecDeque::new(),
                 pending_gpu_waits: Vec::new(),
@@ -61,32 +63,56 @@ impl FenceState {
     }
 
     fn poll_locked(&self, inner: &mut FenceInner) -> u64 {
+        if inner.destroyed {
+            return u64::MAX;
+        }
         let mut own_done: Option<u64> = None;
         let mut updated = false;
-        while let Some((src, d3d_val)) = inner.pending_gpu_signals.front() {
-            let done = match src {
+        let mut cur_val = self.current_value.load(Ordering::Acquire);
+        let mut blocked_own = false;
+        let mut blocked_trackers: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < inner.pending_gpu_signals.len() {
+            let (done, is_blocked) = match &inner.pending_gpu_signals[i].0 {
                 SignalSource::OwnEvent(seq) => {
-                    let cur = *own_done.get_or_insert_with(|| self.hw_event.signaled_value());
-                    *seq <= cur
+                    if blocked_own {
+                        (false, true)
+                    } else {
+                        let hw = *own_done.get_or_insert_with(|| self.hw_event.signaled_value());
+                        if *seq <= hw {
+                            (true, false)
+                        } else {
+                            blocked_own = true;
+                            (false, true)
+                        }
+                    }
                 }
                 SignalSource::QueueTracker(tracker, epoch) => {
-                    tracker.event.signaled_value() >= *epoch
+                    let key = Arc::as_ptr(tracker) as usize;
+                    if blocked_trackers.contains(&key) {
+                        (false, true)
+                    } else if tracker.event.signaled_value() >= *epoch {
+                        (true, false)
+                    } else {
+                        blocked_trackers.push(key);
+                        (false, true)
+                    }
                 }
             };
-            if done {
-                let d3d_val = *d3d_val;
-                inner.pending_gpu_signals.pop_front();
-                self.current_value.store(d3d_val, Ordering::Release);
-                self.satisfy_gpu_waits_locked(inner, d3d_val);
+            if done && !is_blocked {
+                let (_, d3d_val) = inner.pending_gpu_signals.remove(i).unwrap();
+                cur_val = d3d_val;
+                self.current_value.store(cur_val, Ordering::Release);
+                self.satisfy_gpu_waits_locked(inner, cur_val);
                 updated = true;
             } else {
-                break;
+                i += 1;
             }
         }
         if updated {
             self.cvar.notify_all();
         }
-        self.current_value.load(Ordering::Acquire)
+        cur_val
     }
 
     pub fn poll_and_notify(&self) -> u64 {
@@ -101,9 +127,21 @@ impl FenceState {
 
     pub fn signal_cpu(&self, value: u64) {
         let mut inner = self.inner.lock().unwrap();
+        if inner.destroyed {
+            return;
+        }
         self.poll_locked(&mut inner);
         self.current_value.store(value, Ordering::Release);
         self.satisfy_gpu_waits_locked(&mut inner, value);
+        self.cvar.notify_all();
+    }
+
+    pub fn destroy_signal_max(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.destroyed = true;
+        inner.pending_gpu_signals.clear();
+        self.current_value.store(u64::MAX, Ordering::Release);
+        self.satisfy_gpu_waits_locked(&mut inner, u64::MAX);
         self.cvar.notify_all();
     }
 

@@ -13,6 +13,10 @@ pub use irconverter::{
     is_dxil_container, CompositeTranslator, MetalIrConverterTranslator, ShaderBackendPref,
     IR_STAGE_IN_ATTRIBUTE_START_INDEX,
 };
+pub use mt4_dxbc::{
+    PixelShaderOptions, RtvFormatClass, StageOutputVar, StreamOutputEntry, StreamOutputPlan,
+    StreamOutputVertexElem,
+};
 pub use sha256::{sha256 as hash_sha256, Sha256};
 
 /// Magic prefix for tagged MSL test/bring-up shader containers:
@@ -120,8 +124,10 @@ pub struct TranslatedShader {
     pub metallib: Vec<u8>,
     pub msl_source: Option<String>,
     pub entry_point: String,
+    pub so_entry_point: Option<String>,
     pub content_hash: [u8; 32],
     pub stage_in_attributes: Vec<StageInAttribute>,
+    pub stage_out_vars: Vec<StageOutputVar>,
     pub threads_per_threadgroup: [u32; 3],
 }
 
@@ -192,6 +198,27 @@ pub trait ShaderTranslator: Send + Sync {
         bytes: &[u8],
         root_sig: &RootSignatureLayout,
         _input_elements: &[VertexInputDesc],
+    ) -> Result<TranslatedShader, ShaderError> {
+        self.translate_blob(bytes, root_sig)
+    }
+
+    /// Translates a graphics vertex shader with optional StreamOutput compute entry point.
+    fn translate_graphics_vs_with_so(
+        &self,
+        bytes: &[u8],
+        root_sig: &RootSignatureLayout,
+        input_elements: &[VertexInputDesc],
+        _so_plan: Option<&StreamOutputPlan>,
+    ) -> Result<TranslatedShader, ShaderError> {
+        self.translate_graphics_vs(bytes, root_sig, input_elements)
+    }
+
+    /// Translates a graphics pixel shader with RTV format-class, sample-count, and VS-output metadata.
+    fn translate_graphics_ps(
+        &self,
+        bytes: &[u8],
+        root_sig: &RootSignatureLayout,
+        _ps_opts: Option<&PixelShaderOptions>,
     ) -> Result<TranslatedShader, ShaderError> {
         self.translate_blob(bytes, root_sig)
     }
@@ -276,8 +303,10 @@ impl DirectMslTranslator {
                         metallib: Vec::new(),
                         msl_source: Some(source.to_string()),
                         entry_point: entry_point.to_string(),
+                        so_entry_point: None,
                         content_hash,
                         stage_in_attributes: Vec::new(),
+                        stage_out_vars: Vec::new(),
                         threads_per_threadgroup: [1, 1, 1],
                     })
                 }
@@ -287,8 +316,10 @@ impl DirectMslTranslator {
                         metallib: metallib.to_vec(),
                         msl_source: None,
                         entry_point: entry_point.to_string(),
+                        so_entry_point: None,
                         content_hash,
                         stage_in_attributes: Vec::new(),
+                        stage_out_vars: Vec::new(),
                         threads_per_threadgroup: [1, 1, 1],
                     })
                 }
@@ -331,8 +362,10 @@ impl ShaderTranslator for DirectMslTranslator {
                     metallib: Vec::new(),
                     msl_source: Some(src.to_string()),
                     entry_point: entry,
+                    so_entry_point: None,
                     content_hash,
                     stage_in_attributes: Vec::new(),
+                    stage_out_vars: Vec::new(),
                     threads_per_threadgroup: [1, 1, 1],
                 })
             }
@@ -346,8 +379,10 @@ impl ShaderTranslator for DirectMslTranslator {
                                 metallib: metallib.to_vec(),
                                 msl_source: None,
                                 entry_point: entry_point.to_string(),
+                                so_entry_point: None,
                                 content_hash,
                                 stage_in_attributes: Vec::new(),
+                                stage_out_vars: Vec::new(),
                                 threads_per_threadgroup: [1, 1, 1],
                             })
                         }
@@ -363,8 +398,10 @@ impl ShaderTranslator for DirectMslTranslator {
                     metallib: bytes.to_vec(),
                     msl_source: None,
                     entry_point: entry,
+                    so_entry_point: None,
                     content_hash,
                     stage_in_attributes: Vec::new(),
+                    stage_out_vars: Vec::new(),
                     threads_per_threadgroup: [1, 1, 1],
                 })
             }

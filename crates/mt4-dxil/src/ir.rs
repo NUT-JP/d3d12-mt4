@@ -89,6 +89,7 @@ pub enum InstKind {
         op: u32,
         lhs: usize,
         rhs: usize,
+        fast_math_flags: u32,
     },
     Cast {
         op: u32,
@@ -845,13 +846,19 @@ fn decode_func_record(rec: &Record, ctx: &mut FnDecodeCtx<'_>) -> Result<(Inst, 
             pos += 1;
             let rhs = resolve_rel_val(cur_vid, rhs_raw)?;
             let op = *ops.get(pos).ok_or_else(|| DxilError::IrDecodeError("BINOP op".into()))? as u32;
+            let fast_math_flags = ops.get(pos + 1).copied().unwrap_or(0) as u32;
             *next_vid += 1;
             value_types.insert(cur_vid, ty);
             Ok((
                 Inst {
                     value_id: Some(cur_vid),
                     ty,
-                    kind: InstKind::BinOp { op, lhs, rhs },
+                    kind: InstKind::BinOp {
+                        op,
+                        lhs,
+                        rhs,
+                        fast_math_flags,
+                    },
                 },
                 false,
             ))

@@ -97,9 +97,14 @@ impl HeapState {
             }
         };
 
-        // Round size up to at least 64 KB if smaller than Metal's page granularity so
-        // placement resources work cleanly.
-        let aligned_size = args.size_in_bytes.max(65536);
+        let expanded_size = args
+            .size_in_bytes
+            .checked_add(args.size_in_bytes / 2)
+            .ok_or_else(|| Mt4Error::InvalidArg("heap size_in_bytes overflow".into()))?;
+        let aligned_size = expanded_size
+            .max(65536)
+            .checked_next_multiple_of(65536)
+            .ok_or_else(|| Mt4Error::InvalidArg("heap aligned size overflow".into()))?;
 
         let desc = HeapDescriptor {
             size: aligned_size,

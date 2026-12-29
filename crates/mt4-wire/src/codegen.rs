@@ -142,6 +142,9 @@ pub fn generate_c_header() -> String {
         ("MT4_CMD_CLEAR_UNORDERED_ACCESS_VIEW", CmdOp::ClearUnorderedAccessView as u16),
         ("MT4_CMD_RESOLVE_SUBRESOURCE", CmdOp::ResolveSubresource as u16),
         ("MT4_CMD_SET_PREDICATION", CmdOp::SetPredication as u16),
+        ("MT4_CMD_SO_SET_TARGETS", CmdOp::SoSetTargets as u16),
+        ("MT4_CMD_END_RENDER_PASS", CmdOp::EndRenderPass as u16),
+        ("MT4_CMD_WRITE_BUFFER_IMMEDIATE", CmdOp::WriteBufferImmediate as u16),
     ] {
         writeln!(s, "    {} = {}u,", name, val).unwrap();
     }
@@ -235,6 +238,8 @@ pub fn generate_c_header() -> String {
          typedef struct Mt4CmdClearRenderTargetView {\n\
              uint64_t rtv_handle;\n\
              float color[4];\n\
+             uint32_t rect_count;\n\
+             uint32_t _pad_rect;\n\
          } Mt4CmdClearRenderTargetView;\n\n\
          typedef struct Mt4CmdClearDepthStencilView {\n\
              uint64_t dsv_handle;\n\
@@ -242,7 +247,7 @@ pub fn generate_c_header() -> String {
              uint8_t stencil;\n\
              uint8_t _pad[3];\n\
              float depth;\n\
-             uint32_t _pad2;\n\
+             uint32_t rect_count;\n\
          } Mt4CmdClearDepthStencilView;\n\n\
          typedef struct Mt4CmdIaSetPrimitiveTopology {\n\
              uint32_t topology;\n\
@@ -441,6 +446,25 @@ pub fn generate_c_header() -> String {
              uint32_t op;\n\
              uint32_t _pad;\n\
          } Mt4CmdSetPredication;\n\n\
+         typedef struct Mt4StreamOutputViewWire {\n\
+             uint64_t buffer_location;\n\
+             uint64_t size_in_bytes;\n\
+             uint64_t buffer_filled_size_location;\n\
+         } Mt4StreamOutputViewWire;\n\n\
+         typedef struct Mt4CmdSoSetTargets {\n\
+             uint32_t start_slot;\n\
+             uint32_t num_views;\n\
+             Mt4StreamOutputViewWire views[4];\n\
+         } Mt4CmdSoSetTargets;\n\n\
+         typedef struct Mt4WriteBufferImmediateParamWire {\n\
+             uint64_t dest_gpu_va;\n\
+             uint32_t value;\n\
+             uint32_t mode;\n\
+         } Mt4WriteBufferImmediateParamWire;\n\n\
+         typedef struct Mt4CmdWriteBufferImmediate {\n\
+             uint32_t count;\n\
+             uint32_t _pad;\n\
+         } Mt4CmdWriteBufferImmediate;\n\n\
          typedef struct Mt4UnixInitArgs {\n\
              uint32_t abi_version;\n\
              uint32_t out_metal4_supported;\n\
@@ -606,7 +630,7 @@ pub fn generate_c_header() -> String {
              float sampler_min_lod;\n\
              float sampler_max_lod;\n\
              float sampler_border_color[4];\n\
-             uint32_t _pad;\n\
+             uint32_t dsv_flags;\n\
          } Mt4UnixCreateViewArgs;\n\n\
          typedef struct Mt4UnixCopyDescriptorsSimpleArgs {\n\
              uint64_t device;\n\
@@ -633,6 +657,15 @@ pub fn generate_c_header() -> String {
              uint32_t input_slot_class;\n\
              uint32_t instance_data_step_rate;\n\
          } Mt4InputElementWire;\n\n\
+         typedef struct Mt4SoDeclarationEntryWire {\n\
+             uint8_t semantic_name[64];\n\
+             uint32_t stream;\n\
+             uint32_t semantic_index;\n\
+             uint8_t start_component;\n\
+             uint8_t component_count;\n\
+             uint8_t output_slot;\n\
+             uint8_t _pad;\n\
+         } Mt4SoDeclarationEntryWire;\n\n\
          typedef struct Mt4UnixCreateGraphicsPipelineStateArgs {\n\
              uint64_t device;\n\
              uint64_t root_signature;\n\
@@ -663,6 +696,14 @@ pub fn generate_c_header() -> String {
              uint8_t stencil_write_mask;\n\
              uint8_t has_stream_output;\n\
              uint8_t _pad_st[1];\n\
+             uint8_t front_stencil_fail_op;\n\
+             uint8_t front_stencil_depth_fail_op;\n\
+             uint8_t front_stencil_pass_op;\n\
+             uint8_t front_stencil_func;\n\
+             uint8_t back_stencil_fail_op;\n\
+             uint8_t back_stencil_depth_fail_op;\n\
+             uint8_t back_stencil_pass_op;\n\
+             uint8_t back_stencil_func;\n\
              uint32_t blend_enable[8];\n\
              uint32_t src_blend[8];\n\
              uint32_t dst_blend[8];\n\
@@ -671,6 +712,12 @@ pub fn generate_c_header() -> String {
              uint32_t dst_blend_alpha[8];\n\
              uint32_t blend_op_alpha[8];\n\
              uint8_t render_target_write_mask[8];\n\
+             const Mt4SoDeclarationEntryWire *so_entries_ptr;\n\
+             uint32_t num_so_entries;\n\
+             uint32_t so_num_strides;\n\
+             uint32_t so_strides[4];\n\
+             uint32_t so_rasterized_stream;\n\
+             uint32_t ib_strip_cut_value;\n\
              uint64_t out_pso;\n\
          } Mt4UnixCreateGraphicsPipelineStateArgs;\n\n\
          typedef struct Mt4UnixCreateComputePipelineStateArgs {\n\
@@ -817,13 +864,13 @@ pub fn generate_c_header() -> String {
         &mut s,
         "Mt4CmdClearRenderTargetView",
         CmdClearRenderTargetView,
-        [rtv_handle, color]
+        [rtv_handle, color, rect_count, _pad_rect]
     );
     check_struct!(
         &mut s,
         "Mt4CmdClearDepthStencilView",
         CmdClearDepthStencilView,
-        [dsv_handle, flags, stencil, _pad, depth, _pad2]
+        [dsv_handle, flags, stencil, _pad, depth, rect_count]
     );
     check_struct!(
         &mut s,
@@ -975,6 +1022,30 @@ pub fn generate_c_header() -> String {
         CmdSetPredication,
         [resource, offset, op, _pad]
     );
+    check_struct!(
+        &mut s,
+        "Mt4StreamOutputViewWire",
+        StreamOutputViewWire,
+        [buffer_location, size_in_bytes, buffer_filled_size_location]
+    );
+    check_struct!(
+        &mut s,
+        "Mt4CmdSoSetTargets",
+        CmdSoSetTargets,
+        [start_slot, num_views, views]
+    );
+    check_struct!(
+        &mut s,
+        "Mt4WriteBufferImmediateParamWire",
+        WriteBufferImmediateParamWire,
+        [dest_gpu_va, value, mode]
+    );
+    check_struct!(
+        &mut s,
+        "Mt4CmdWriteBufferImmediate",
+        CmdWriteBufferImmediate,
+        [count, _pad]
+    );
 
     check_struct!(
         &mut s,
@@ -1115,7 +1186,7 @@ pub fn generate_c_header() -> String {
             view_dimension, shader_4_comp_mapping, tex_most_detailed_mip, tex_mip_levels,
             tex_first_array_slice, tex_array_size, tex_plane_slice, resource_min_lod_clamp,
             sampler_filter, sampler_addr, sampler_mip_lod_bias, sampler_max_aniso,
-            sampler_cmp_func, sampler_min_lod, sampler_max_lod, sampler_border_color, _pad
+            sampler_cmp_func, sampler_min_lod, sampler_max_lod, sampler_border_color, dsv_flags
         ]
     );
     check_struct!(
@@ -1141,6 +1212,15 @@ pub fn generate_c_header() -> String {
     );
     check_struct!(
         &mut s,
+        "Mt4SoDeclarationEntryWire",
+        SoDeclarationEntryWire,
+        [
+            semantic_name, stream, semantic_index, start_component, component_count, output_slot,
+            _pad
+        ]
+    );
+    check_struct!(
+        &mut s,
         "Mt4UnixCreateGraphicsPipelineStateArgs",
         UnixCreateGraphicsPipelineStateArgs,
         [
@@ -1149,8 +1229,12 @@ pub fn generate_c_header() -> String {
             dsv_format, rtv_formats, sample_count, sample_quality, sample_mask, cull_mode,
             fill_mode, front_counter_clockwise, depth_clip_enable, depth_enable, depth_write_mask,
             depth_func, stencil_enable, stencil_read_mask, stencil_write_mask, has_stream_output,
-            _pad_st, blend_enable, src_blend, dst_blend, blend_op, src_blend_alpha,
-            dst_blend_alpha, blend_op_alpha, render_target_write_mask, out_pso
+            _pad_st, front_stencil_fail_op, front_stencil_depth_fail_op, front_stencil_pass_op,
+            front_stencil_func, back_stencil_fail_op, back_stencil_depth_fail_op,
+            back_stencil_pass_op, back_stencil_func, blend_enable, src_blend, dst_blend, blend_op,
+            src_blend_alpha, dst_blend_alpha, blend_op_alpha, render_target_write_mask,
+            so_entries_ptr, num_so_entries, so_num_strides, so_strides, so_rasterized_stream,
+            ib_strip_cut_value, out_pso
         ]
     );
     check_struct!(

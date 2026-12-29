@@ -491,7 +491,7 @@ fn extract_rts0_chunk(blob: &[u8]) -> Mt4Result<&[u8]> {
                 return Ok(&blob[data_start..data_end]);
             }
         }
-        return Err(Mt4Error::InvalidArg("DXBC container has no RTS0 chunk".into()));
+        return Err(Mt4Error::Fail("DXBC container has no RTS0 chunk".into()));
     }
     Ok(blob)
 }

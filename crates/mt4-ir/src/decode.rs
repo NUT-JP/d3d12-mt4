@@ -10,12 +10,12 @@ use mt4_wire::{
     CmdIaSetIndexBuffer, CmdIaSetPrimitiveTopology, CmdIaSetVertexBuffers, CmdOmSetBlendFactor,
     CmdOmSetRenderTargets, CmdOmSetStencilRef, CmdOp, CmdQueryOp, CmdResolveQueryData,
     CmdResolveSubresource, CmdResourceBarrier, CmdRsSetScissorRects, CmdRsSetViewports,
-    CmdSetDescriptorHeaps,
-    CmdSetHandle, CmdSetPredication, CmdSetRoot32BitConstants, CmdSetRootCbvSrvUav,
-    CmdSetRootDescriptorTable,
+    CmdSetDescriptorHeaps, CmdSetHandle, CmdSetPredication, CmdSetRoot32BitConstants,
+    CmdSetRootCbvSrvUav, CmdSetRootDescriptorTable, CmdSoSetTargets, CmdWriteBufferImmediate,
     EnhancedBarrierGroupWire, GlobalBarrierWire, LegacyBarrierWire, ScissorWire,
-    TextureBarrierWire, VertexBufferViewWire, ViewportWire, ENHANCED_BARRIER_BUFFER,
-    ENHANCED_BARRIER_GLOBAL, ENHANCED_BARRIER_TEXTURE,
+    StreamOutputViewWire, TextureBarrierWire, VertexBufferViewWire, ViewportWire,
+    WriteBufferImmediateParamWire, ENHANCED_BARRIER_BUFFER, ENHANCED_BARRIER_GLOBAL,
+    ENHANCED_BARRIER_TEXTURE,
 };
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -103,12 +103,14 @@ pub enum DecodedCmd {
     ClearRenderTargetView {
         rtv_handle: u64,
         color: [f32; 4],
+        rects: Vec<ScissorWire>,
     },
     ClearDepthStencilView {
         dsv_handle: u64,
         flags: u32,
         stencil: u8,
         depth: f32,
+        rects: Vec<ScissorWire>,
     },
     IaSetPrimitiveTopology(u32),
     IaSetVertexBuffers {
@@ -148,6 +150,9 @@ pub enum DecodedCmd {
     },
     ResolveSubresource(CmdResolveSubresource),
     SetPredication(CmdSetPredication),
+    SoSetTargets(CmdSoSetTargets),
+    EndRenderPass,
+    WriteBufferImmediate(Vec<WriteBufferImmediateParamWire>),
 }
 
 struct Cursor<'a> {
@@ -437,7 +442,37 @@ fn decode_single(op: CmdOp, cur: &mut Cursor<'_>) -> Result<DecodedCmd, DecodeEr
             let _ = size_of::<CmdClearRenderTargetView>();
             let rtv_handle = cur.read_u64()?;
             let color = cur.read_f32x4()?;
-            Ok(DecodedCmd::ClearRenderTargetView { rtv_handle, color })
+            let rect_count = cur.read_u32()?;
+            let _pad_rect = cur.read_u32()?;
+            let need = (rect_count as usize)
+                .checked_mul(size_of::<ScissorWire>())
+                .ok_or(DecodeError::InvalidCount {
+                    chunk,
+                    offset,
+                    detail: "ClearRenderTargetView rect count overflow",
+                })?;
+            if need > cur.remaining() {
+                return Err(DecodeError::TruncatedPayload {
+                    chunk,
+                    offset,
+                    expected: need,
+                    available: cur.remaining(),
+                });
+            }
+            let mut rects = Vec::with_capacity(rect_count as usize);
+            for _ in 0..rect_count {
+                rects.push(ScissorWire {
+                    left: cur.read_i32()?,
+                    top: cur.read_i32()?,
+                    right: cur.read_i32()?,
+                    bottom: cur.read_i32()?,
+                });
+            }
+            Ok(DecodedCmd::ClearRenderTargetView {
+                rtv_handle,
+                color,
+                rects,
+            })
         }
         CmdOp::ClearDepthStencilView => {
             let _ = size_of::<CmdClearDepthStencilView>();
@@ -448,12 +483,37 @@ fn decode_single(op: CmdOp, cur: &mut Cursor<'_>) -> Result<DecodedCmd, DecodeEr
             let _p1 = cur.read_u8()?;
             let _p2 = cur.read_u8()?;
             let depth = cur.read_f32()?;
-            let _pad2 = cur.read_u32()?;
+            let rect_count = cur.read_u32()?;
+            let need = (rect_count as usize)
+                .checked_mul(size_of::<ScissorWire>())
+                .ok_or(DecodeError::InvalidCount {
+                    chunk,
+                    offset,
+                    detail: "ClearDepthStencilView rect count overflow",
+                })?;
+            if need > cur.remaining() {
+                return Err(DecodeError::TruncatedPayload {
+                    chunk,
+                    offset,
+                    expected: need,
+                    available: cur.remaining(),
+                });
+            }
+            let mut rects = Vec::with_capacity(rect_count as usize);
+            for _ in 0..rect_count {
+                rects.push(ScissorWire {
+                    left: cur.read_i32()?,
+                    top: cur.read_i32()?,
+                    right: cur.read_i32()?,
+                    bottom: cur.read_i32()?,
+                });
+            }
             Ok(DecodedCmd::ClearDepthStencilView {
                 dsv_handle,
                 flags,
                 stencil,
                 depth,
+                rects,
             })
         }
         CmdOp::IaSetPrimitiveTopology => {
@@ -894,6 +954,52 @@ fn decode_single(op: CmdOp, cur: &mut Cursor<'_>) -> Result<DecodedCmd, DecodeEr
                 op: cur.read_u32()?,
                 _pad: cur.read_u32()?,
             }))
+        }
+        CmdOp::SoSetTargets => {
+            let _ = size_of::<CmdSoSetTargets>();
+            let start_slot = cur.read_u32()?;
+            let num_views = cur.read_u32()?;
+            let mut views = [StreamOutputViewWire::default(); 4];
+            for v in &mut views {
+                v.buffer_location = cur.read_u64()?;
+                v.size_in_bytes = cur.read_u64()?;
+                v.buffer_filled_size_location = cur.read_u64()?;
+            }
+            Ok(DecodedCmd::SoSetTargets(CmdSoSetTargets {
+                start_slot,
+                num_views,
+                views,
+            }))
+        }
+        CmdOp::EndRenderPass => Ok(DecodedCmd::EndRenderPass),
+        CmdOp::WriteBufferImmediate => {
+            let _ = size_of::<CmdWriteBufferImmediate>();
+            let count = cur.read_u32()?;
+            let _pad = cur.read_u32()?;
+            let need = (count as usize)
+                .checked_mul(size_of::<WriteBufferImmediateParamWire>())
+                .ok_or(DecodeError::InvalidCount {
+                    chunk,
+                    offset,
+                    detail: "WriteBufferImmediate param count overflow",
+                })?;
+            if need > cur.remaining() {
+                return Err(DecodeError::TruncatedPayload {
+                    chunk,
+                    offset,
+                    expected: need,
+                    available: cur.remaining(),
+                });
+            }
+            let mut params = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                params.push(WriteBufferImmediateParamWire {
+                    dest_gpu_va: cur.read_u64()?,
+                    value: cur.read_u32()?,
+                    mode: cur.read_u32()?,
+                });
+            }
+            Ok(DecodedCmd::WriteBufferImmediate(params))
         }
     }
 }

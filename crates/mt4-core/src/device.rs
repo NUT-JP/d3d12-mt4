@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use mt4_hal::{
-    Mt4ComputePipeline, Mt4Device, Mt4PixelFormat, Mt4PrimitiveTopologyClass, Mt4RenderPipeline,
-    Mt4StorageMode, Mt4Texture, Mt4TextureType, Mt4TextureUsage, RenderColorAttachmentDesc,
-    RenderPipelineDescriptor, TextureDescriptor,
+    Mt4Buffer, Mt4ComputePipeline, Mt4Device, Mt4PixelFormat, Mt4PrimitiveTopologyClass,
+    Mt4RenderPipeline, Mt4ResourceOptions, Mt4StorageMode, Mt4Texture, Mt4TextureType,
+    Mt4TextureUsage, RenderColorAttachmentDesc, RenderPipelineDescriptor, TextureDescriptor,
 };
 use mt4_ir::{ResourceLayoutInfo, ResourceLayoutLookup};
 use mt4_shader::CompositeTranslator;
@@ -100,8 +100,13 @@ pub struct DeviceState {
     view_snapshots: RwLock<HashMap<u64, DescriptorEntry>>,
     indirect_clamp_pso: OnceLock<Mt4ComputePipeline>,
     indirect_patch_pso: OnceLock<Mt4ComputePipeline>,
+    so_prepare_pso: OnceLock<Mt4ComputePipeline>,
     pred_copy_buf_pso: OnceLock<Mt4ComputePipeline>,
-    pred_clear_rt_psos: RwLock<HashMap<u32, Arc<Mt4RenderPipeline>>>,
+    pred_clear_rt_psos: RwLock<HashMap<(u32, u32, bool), Arc<Mt4RenderPipeline>>>,
+    clear_dsv_psos: RwLock<HashMap<u32, Arc<Mt4RenderPipeline>>>,
+    clear_dsv_dss: RwLock<HashMap<u32, Arc<mt4_hal::Mt4DepthStencilState>>>,
+    write_buf_imm_pso: OnceLock<Mt4ComputePipeline>,
+    null_vbv_buffer: OnceLock<Mt4Buffer>,
     memoryless_dummy_rts: RwLock<HashMap<[u32; 5], Mt4Texture>>,
     clear_uav_buf_pso: OnceLock<Mt4ComputePipeline>,
     clear_uav_tex1d_u_pso: OnceLock<Mt4ComputePipeline>,
@@ -157,8 +162,13 @@ impl DeviceState {
             view_snapshots: RwLock::new(HashMap::new()),
             indirect_clamp_pso: OnceLock::new(),
             indirect_patch_pso: OnceLock::new(),
+            so_prepare_pso: OnceLock::new(),
             pred_copy_buf_pso: OnceLock::new(),
             pred_clear_rt_psos: RwLock::new(HashMap::new()),
+            clear_dsv_psos: RwLock::new(HashMap::new()),
+            clear_dsv_dss: RwLock::new(HashMap::new()),
+            write_buf_imm_pso: OnceLock::new(),
+            null_vbv_buffer: OnceLock::new(),
             memoryless_dummy_rts: RwLock::new(HashMap::new()),
             clear_uav_buf_pso: OnceLock::new(),
             clear_uav_tex1d_u_pso: OnceLock::new(),
@@ -172,6 +182,23 @@ impl DeviceState {
             clear_uav_tex3d_u_pso: OnceLock::new(),
             clear_uav_tex3d_f_pso: OnceLock::new(),
         })
+    }
+
+    pub fn null_vbv_va(&self) -> Mt4Result<u64> {
+        if let Some(buf) = self.null_vbv_buffer.get() {
+            return Ok(buf.gpu_address());
+        }
+        let buf = self
+            .hal
+            .new_buffer(65536, Mt4ResourceOptions::STORAGE_MODE_SHARED)?;
+        if let Some(ptr) = buf.cpu_ptr() {
+            unsafe { core::ptr::write_bytes(ptr, 0, 65536) };
+        }
+        if self.null_vbv_buffer.set(buf).is_ok() {
+            self.residency
+                .add_allocation(self.null_vbv_buffer.get().unwrap());
+        }
+        Ok(self.null_vbv_buffer.get().unwrap().gpu_address())
     }
 
     pub fn indirect_clamp_pso(&self) -> Mt4Result<&Mt4ComputePipeline> {
@@ -315,8 +342,328 @@ kernel void mt4_pred_copy_buf(
         Ok(self.pred_copy_buf_pso.get().unwrap())
     }
 
-    pub fn pred_clear_rt_pso(&self, pixel_format: Mt4PixelFormat) -> Mt4Result<Arc<Mt4RenderPipeline>> {
-        if let Some(pso) = self.pred_clear_rt_psos.read().unwrap().get(&pixel_format.0) {
+    pub fn so_prepare_pso(&self) -> Mt4Result<&Mt4ComputePipeline> {
+        if let Some(pso) = self.so_prepare_pso.get() {
+            return Ok(pso);
+        }
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Mt4SoTarget {
+    uint64_t buf_va;
+    uint64_t buf_size;
+    uint64_t base_offset;
+    uint32_t stride;
+    uint32_t max_verts;
+};
+struct Mt4SoVb {
+    uint64_t va;
+    uint32_t size;
+    uint32_t stride;
+};
+struct Mt4SoDrawInfo {
+    uint32_t total_verts;
+    uint32_t emitted_per_inst;
+    uint32_t start_vertex;
+    uint32_t start_instance;
+    uint32_t topology;
+    uint32_t is_indexed;
+    uint32_t ib_is_u16;
+    uint32_t start_index;
+    uint64_t ib_va;
+    uint32_t ib_size;
+    uint32_t strip_cut;
+    uint64_t expanded_va;
+    uint32_t use_expanded;
+    uint32_t _pad0;
+    Mt4SoTarget targets[4];
+    Mt4SoVb vbs[16];
+};
+struct Mt4SoPrepareParams {
+    uint32_t mode;
+    uint32_t cmd_index;
+    uint32_t max_count;
+    uint32_t byte_stride;
+    uint32_t action_offset;
+    uint32_t has_count_buf;
+    uint32_t has_pred;
+    uint32_t pred_op;
+    uint32_t topology;
+    uint32_t strip_cut;
+    uint32_t direct_a0;
+    uint32_t direct_a1;
+    uint32_t direct_a2;
+    uint32_t direct_a3;
+    uint32_t direct_a4;
+    uint32_t has_ib_override;
+    uint32_t ib_override_off;
+    uint32_t num_vb_overrides;
+    uint64_t arg_buf_va;
+    uint64_t count_buf_va;
+    uint64_t pred_buf_va;
+    uint64_t ib_va;
+    uint32_t ib_size;
+    uint32_t ib_is_u16;
+    uint64_t expanded_va;
+    uint32_t expanded_cap;
+    uint32_t _pad_exp;
+    uint64_t so_buf_va[4];
+    uint64_t so_buf_size[4];
+    uint64_t so_filled_va[4];
+    uint32_t so_stride[4];
+    uint32_t vb_override_slot[16];
+    uint32_t vb_override_off[16];
+    uint64_t cpu_vb_va[16];
+    uint32_t cpu_vb_size[16];
+    uint32_t cpu_vb_stride[16];
+};
+
+static inline uint32_t so_load_u32(uint64_t addr) {
+    const device uchar* p = reinterpret_cast<const device uchar*>(addr);
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8u) | (uint32_t(p[2]) << 16u) | (uint32_t(p[3]) << 24u);
+}
+static inline uint64_t so_load_u64(uint64_t addr) {
+    return uint64_t(so_load_u32(addr)) | (uint64_t(so_load_u32(addr + 4ul)) << 32ul);
+}
+static inline void so_store_u64(uint64_t addr, uint64_t v) {
+    device uchar* p = reinterpret_cast<device uchar*>(addr);
+    for (uint i = 0u; i < 8u; ++i) p[i] = uchar((v >> (i * 8u)) & 0xFFul);
+}
+
+kernel void mt4_so_prepare(
+    constant Mt4SoPrepareParams& p [[buffer(0)]],
+    device Mt4SoDrawInfo& out_info [[buffer(1)]],
+    device uint32_t* out_dispatch [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid != 0u) return;
+    bool skip = false;
+    if (p.has_pred != 0u && p.pred_buf_va != 0ul) {
+        uint64_t pv = so_load_u64(p.pred_buf_va);
+        skip = (p.pred_op == 0u) ? (pv == 0ul) : (pv != 0ul);
+    }
+    if (!skip && p.mode >= 2u && p.has_count_buf != 0u && p.count_buf_va != 0ul) {
+        uint32_t actual = min(so_load_u32(p.count_buf_va), p.max_count);
+        if (p.cmd_index >= actual) skip = true;
+    }
+
+    for (uint i = 0u; i < 16u; ++i) {
+        out_info.vbs[i].va = p.cpu_vb_va[i];
+        out_info.vbs[i].size = p.cpu_vb_size[i];
+        out_info.vbs[i].stride = p.cpu_vb_stride[i];
+    }
+    uint64_t ib_va = p.ib_va;
+    uint32_t ib_size = p.ib_size;
+    uint32_t ib_is_u16 = p.ib_is_u16;
+
+    uint32_t count = 0u, inst_count = 0u, start_vert = 0u, start_idx = 0u, start_inst = 0u;
+    uint32_t is_indexed = (p.mode == 1u || p.mode == 3u) ? 1u : 0u;
+    if (!skip) {
+        if (p.mode == 0u) {
+            count = p.direct_a0;
+            inst_count = p.direct_a1;
+            start_vert = p.direct_a2;
+            start_inst = p.direct_a3;
+        } else if (p.mode == 1u) {
+            count = p.direct_a0;
+            inst_count = p.direct_a1;
+            start_idx = p.direct_a2;
+            start_vert = p.direct_a3;
+            start_inst = p.direct_a4;
+        } else if (p.arg_buf_va != 0ul) {
+            uint64_t entry_va = p.arg_buf_va + uint64_t(p.cmd_index) * uint64_t(p.byte_stride);
+            for (uint k = 0u; k < p.num_vb_overrides && k < 16u; ++k) {
+                uint slot = p.vb_override_slot[k];
+                if (slot < 16u) {
+                    uint64_t v_va = entry_va + uint64_t(p.vb_override_off[k]);
+                    out_info.vbs[slot].va = so_load_u64(v_va);
+                    out_info.vbs[slot].size = so_load_u32(v_va + 8ul);
+                    out_info.vbs[slot].stride = so_load_u32(v_va + 12ul);
+                }
+            }
+            if (p.has_ib_override != 0u) {
+                uint64_t i_va = entry_va + uint64_t(p.ib_override_off);
+                ib_va = so_load_u64(i_va);
+                ib_size = so_load_u32(i_va + 8ul);
+                uint32_t fmt = so_load_u32(i_va + 12ul);
+                ib_is_u16 = (fmt != 42u) ? 1u : 0u;
+            }
+            uint64_t act_va = entry_va + uint64_t(p.action_offset);
+            if (p.mode == 2u) {
+                count = so_load_u32(act_va + 0ul);
+                inst_count = so_load_u32(act_va + 4ul);
+                start_vert = so_load_u32(act_va + 8ul);
+                start_inst = so_load_u32(act_va + 12ul);
+            } else {
+                count = so_load_u32(act_va + 0ul);
+                inst_count = so_load_u32(act_va + 4ul);
+                start_idx = so_load_u32(act_va + 8ul);
+                start_vert = so_load_u32(act_va + 12ul);
+                start_inst = so_load_u32(act_va + 16ul);
+            }
+        }
+    }
+
+    uint32_t vpp = 1u;
+    uint32_t emitted_per_inst = 0u;
+    uint32_t use_expanded = 0u;
+    if (p.topology == 1u) {
+        vpp = 1u; emitted_per_inst = count;
+    } else if (p.topology == 2u) {
+        vpp = 2u; emitted_per_inst = (count / 2u) * 2u;
+    } else if (p.topology == 3u) {
+        vpp = 2u;
+        if (is_indexed != 0u && p.strip_cut != 0u && ib_va != 0ul && p.expanded_va != 0ul) {
+            use_expanded = 1u;
+            uint32_t cut = (p.strip_cut == 1u) ? 0xFFFFu : 0xFFFFFFFFu;
+            device uint32_t* exp = reinterpret_cast<device uint32_t*>(p.expanded_va);
+            bool has_prev = false;
+            uint32_t prev = 0u;
+            for (uint32_t i = 0u; i < count; ++i) {
+                uint32_t idx = 0u;
+                uint32_t pos = start_idx + i;
+                if (ib_is_u16 != 0u) {
+                    if (uint64_t(pos) * 2ul + 2ul <= uint64_t(ib_size)) {
+                        const device uchar* q = reinterpret_cast<const device uchar*>(ib_va + uint64_t(pos) * 2ul);
+                        idx = uint32_t(q[0]) | (uint32_t(q[1]) << 8u);
+                    }
+                } else {
+                    if (uint64_t(pos) * 4ul + 4ul <= uint64_t(ib_size)) idx = so_load_u32(ib_va + uint64_t(pos) * 4ul);
+                }
+                if (idx == cut) { has_prev = false; continue; }
+                if (has_prev && emitted_per_inst + 2u <= p.expanded_cap) {
+                    exp[emitted_per_inst++] = prev;
+                    exp[emitted_per_inst++] = idx;
+                }
+                prev = idx;
+                has_prev = true;
+            }
+        } else {
+            emitted_per_inst = (count >= 2u) ? (count - 1u) * 2u : 0u;
+        }
+    } else if (p.topology == 4u) {
+        vpp = 3u; emitted_per_inst = (count / 3u) * 3u;
+    } else if (p.topology == 5u) {
+        vpp = 3u;
+        if (is_indexed != 0u && p.strip_cut != 0u && ib_va != 0ul && p.expanded_va != 0ul) {
+            use_expanded = 1u;
+            uint32_t cut = (p.strip_cut == 1u) ? 0xFFFFu : 0xFFFFFFFFu;
+            device uint32_t* exp = reinterpret_cast<device uint32_t*>(p.expanded_va);
+            uint32_t run = 0u, v0 = 0u, v1 = 0u;
+            for (uint32_t i = 0u; i < count; ++i) {
+                uint32_t idx = 0u;
+                uint32_t pos = start_idx + i;
+                if (ib_is_u16 != 0u) {
+                    if (uint64_t(pos) * 2ul + 2ul <= uint64_t(ib_size)) {
+                        const device uchar* q = reinterpret_cast<const device uchar*>(ib_va + uint64_t(pos) * 2ul);
+                        idx = uint32_t(q[0]) | (uint32_t(q[1]) << 8u);
+                    }
+                } else {
+                    if (uint64_t(pos) * 4ul + 4ul <= uint64_t(ib_size)) idx = so_load_u32(ib_va + uint64_t(pos) * 4ul);
+                }
+                if (idx == cut) { run = 0u; continue; }
+                if (run >= 2u && emitted_per_inst + 3u <= p.expanded_cap) {
+                    if ((run & 1u) == 0u) {
+                        exp[emitted_per_inst++] = v0;
+                        exp[emitted_per_inst++] = v1;
+                        exp[emitted_per_inst++] = idx;
+                    } else {
+                        exp[emitted_per_inst++] = v1;
+                        exp[emitted_per_inst++] = v0;
+                        exp[emitted_per_inst++] = idx;
+                    }
+                }
+                v0 = v1;
+                v1 = idx;
+                run++;
+            }
+        } else {
+            emitted_per_inst = (count >= 3u) ? (count - 2u) * 3u : 0u;
+        }
+    } else {
+        vpp = 1u; emitted_per_inst = count;
+    }
+
+    uint64_t total_verts64 = uint64_t(emitted_per_inst) * uint64_t(inst_count);
+    uint32_t total_verts = (total_verts64 > 0xFFFFFFFFul) ? 0xFFFFFFFFu : uint32_t(total_verts64);
+
+    out_info.total_verts = total_verts;
+    out_info.emitted_per_inst = emitted_per_inst;
+    out_info.start_vertex = start_vert;
+    out_info.start_instance = start_inst;
+    out_info.topology = p.topology;
+    out_info.is_indexed = is_indexed;
+    out_info.ib_is_u16 = ib_is_u16;
+    out_info.start_index = start_idx;
+    out_info.ib_va = ib_va;
+    out_info.ib_size = ib_size;
+    out_info.strip_cut = p.strip_cut;
+    out_info.expanded_va = p.expanded_va;
+    out_info.use_expanded = use_expanded;
+    out_info._pad0 = 0u;
+
+    uint64_t total_prims = (vpp > 0u) ? (uint64_t(total_verts) / uint64_t(vpp)) : 0ul;
+    uint64_t global_fit_prims = total_prims;
+    uint64_t old_filled_arr[4] = { 0ul, 0ul, 0ul, 0ul };
+    uint64_t prim_bytes_arr[4] = { 0ul, 0ul, 0ul, 0ul };
+    bool slot_active[4] = { false, false, false, false };
+    for (uint s = 0u; s < 4u; ++s) {
+        if (p.so_buf_va[s] != 0ul && p.so_buf_size[s] > 0ul && p.so_stride[s] > 0u && total_prims > 0ul) {
+            slot_active[s] = true;
+            old_filled_arr[s] = (p.so_filled_va[s] != 0ul) ? so_load_u64(p.so_filled_va[s]) : 0ul;
+            uint64_t rem = (old_filled_arr[s] < p.so_buf_size[s]) ? (p.so_buf_size[s] - old_filled_arr[s]) : 0ul;
+            prim_bytes_arr[s] = uint64_t(vpp) * uint64_t(p.so_stride[s]);
+            uint64_t slot_fit = (prim_bytes_arr[s] > 0ul) ? min(total_prims, rem / prim_bytes_arr[s]) : 0ul;
+            global_fit_prims = min(global_fit_prims, slot_fit);
+        }
+    }
+    uint32_t global_fit_verts = uint32_t(global_fit_prims * uint64_t(vpp));
+    for (uint s = 0u; s < 4u; ++s) {
+        if (slot_active[s]) {
+            out_info.targets[s].buf_va = p.so_buf_va[s];
+            out_info.targets[s].buf_size = p.so_buf_size[s];
+            out_info.targets[s].base_offset = old_filled_arr[s];
+            out_info.targets[s].stride = p.so_stride[s];
+            out_info.targets[s].max_verts = global_fit_verts;
+            if (p.so_filled_va[s] != 0ul) {
+                so_store_u64(p.so_filled_va[s], old_filled_arr[s] + global_fit_prims * prim_bytes_arr[s]);
+            }
+        } else {
+            out_info.targets[s].buf_va = 0ul;
+            out_info.targets[s].buf_size = 0ul;
+            out_info.targets[s].base_offset = 0ul;
+            out_info.targets[s].stride = 0u;
+            out_info.targets[s].max_verts = 0u;
+        }
+    }
+
+    if (total_verts > 0u) {
+        out_dispatch[0] = (total_verts + 63u) / 64u;
+        out_dispatch[1] = 1u;
+        out_dispatch[2] = 1u;
+    } else {
+        out_dispatch[0] = 0u;
+        out_dispatch[1] = 0u;
+        out_dispatch[2] = 0u;
+    }
+}
+"#;
+        let compiler = self.hal.new_compiler(None, Some("mt4_so_prepare"))?;
+        let lib = compiler.new_library_with_source(msl, Some("mt4_so_prepare"))?;
+        let pso = compiler.new_compute_pipeline(&lib, "mt4_so_prepare", &[])?;
+        let _ = self.so_prepare_pso.set(pso);
+        Ok(self.so_prepare_pso.get().unwrap())
+    }
+
+    pub fn pred_clear_rt_pso(
+        &self,
+        pixel_format: Mt4PixelFormat,
+        sample_count: u32,
+        layered: bool,
+    ) -> Mt4Result<Arc<Mt4RenderPipeline>> {
+        let sc = sample_count.max(1);
+        let key = (pixel_format.0, sc, layered);
+        if let Some(pso) = self.pred_clear_rt_psos.read().unwrap().get(&key) {
             return Ok(pso.clone());
         }
         let int_bounds = crate::dxgi_format::mt4_format_integer_clear_bounds(pixel_format);
@@ -325,13 +672,28 @@ kernel void mt4_pred_copy_buf(
             Some(_) => ("uint4", "uint4(trunc(max(c, float4(0.0f))))"),
             None => ("float4", "c"),
         };
+        let vs_code = if layered {
+            r#"struct Mt4ClearVsOut {
+    float4 pos [[position]];
+    uint layer [[render_target_array_index]];
+};
+vertex Mt4ClearVsOut mt4_pred_clear_vs(uint vid [[vertex_id]], uint iid [[instance_id]]) {
+    float2 pos[3] = { float2(-1.0f, -1.0f), float2(3.0f, -1.0f), float2(-1.0f, 3.0f) };
+    Mt4ClearVsOut out;
+    out.pos = float4(pos[vid], 0.0f, 1.0f);
+    out.layer = iid;
+    return out;
+}"#
+        } else {
+            r#"vertex float4 mt4_pred_clear_vs(uint vid [[vertex_id]]) {
+    float2 pos[3] = { float2(-1.0f, -1.0f), float2(3.0f, -1.0f), float2(-1.0f, 3.0f) };
+    return float4(pos[vid], 0.0f, 1.0f);
+}"#
+        };
         let msl = format!(
             r#"#include <metal_stdlib>
 using namespace metal;
-vertex float4 mt4_pred_clear_vs(uint vid [[vertex_id]]) {{
-    float2 pos[3] = {{ float2(-1.0f, -1.0f), float2(3.0f, -1.0f), float2(-1.0f, 3.0f) }};
-    return float4(pos[vid], 0.0f, 1.0f);
-}}
+{vs_code}
 fragment {ret_ty} mt4_pred_clear_ps(constant float4 &c [[buffer(0)]]) {{
     return {ret_expr};
 }}"#
@@ -347,7 +709,7 @@ fragment {ret_ty} mt4_pred_clear_ps(constant float4 &c [[buffer(0)]]) {{
                 pixel_format,
                 ..Default::default()
             }],
-            raster_sample_count: 1,
+            raster_sample_count: sc,
             rasterization_enabled: true,
             input_primitive_topology: Mt4PrimitiveTopologyClass::Triangle,
             vertex_attributes: Vec::new(),
@@ -358,8 +720,88 @@ fragment {ret_ty} mt4_pred_clear_ps(constant float4 &c [[buffer(0)]]) {{
         self.pred_clear_rt_psos
             .write()
             .unwrap()
-            .insert(pixel_format.0, pso.clone());
+            .insert(key, pso.clone());
         Ok(pso)
+    }
+
+    pub fn clear_dsv_pso(&self, sample_count: u32) -> Mt4Result<Arc<Mt4RenderPipeline>> {
+        let sc = sample_count.max(1);
+        if let Some(pso) = self.clear_dsv_psos.read().unwrap().get(&sc) {
+            return Ok(pso.clone());
+        }
+        let msl = r#"#include <metal_stdlib>
+using namespace metal;
+vertex float4 mt4_clear_dsv_vs(uint vid [[vertex_id]], constant float &depth [[buffer(0)]]) {
+    float2 pos[3] = { float2(-1.0f, -1.0f), float2(3.0f, -1.0f), float2(-1.0f, 3.0f) };
+    return float4(pos[vid], depth, 1.0f);
+}
+fragment void mt4_clear_dsv_ps() {}
+"#;
+        let compiler = self.hal.new_compiler(None, Some("mt4_clear_dsv"))?;
+        let lib = compiler.new_library_with_source(msl, Some("mt4_clear_dsv"))?;
+        let rp_desc = RenderPipelineDescriptor {
+            vertex_library: &lib,
+            vertex_function: "mt4_clear_dsv_vs",
+            fragment_library: Some(&lib),
+            fragment_function: Some("mt4_clear_dsv_ps"),
+            color_attachments: Vec::new(),
+            raster_sample_count: sc,
+            rasterization_enabled: true,
+            input_primitive_topology: Mt4PrimitiveTopologyClass::Triangle,
+            vertex_attributes: Vec::new(),
+            vertex_layouts: Vec::new(),
+            label: Some("mt4_clear_dsv"),
+        };
+        let pso = Arc::new(compiler.new_render_pipeline(&rp_desc, &[])?);
+        self.clear_dsv_psos.write().unwrap().insert(sc, pso.clone());
+        Ok(pso)
+    }
+
+    pub fn clear_dsv_dss(&self, clear_flags: u32) -> Mt4Result<Arc<mt4_hal::Mt4DepthStencilState>> {
+        let key = clear_flags & 3;
+        if let Some(dss) = self.clear_dsv_dss.read().unwrap().get(&key) {
+            return Ok(dss.clone());
+        }
+        let write_depth = (key & 1) != 0;
+        let write_stencil = (key & 2) != 0;
+        let st_op = mt4_sys::Mt4StencilOpDesc {
+            stencil_compare_function: mt4_hal::Mt4CompareFunction::Always as u32,
+            stencil_failure_operation: mt4_hal::Mt4StencilOperation::Replace as u32,
+            depth_failure_operation: mt4_hal::Mt4StencilOperation::Replace as u32,
+            depth_stencil_pass_operation: mt4_hal::Mt4StencilOperation::Replace as u32,
+            read_mask: 0xFF,
+            write_mask: if write_stencil { 0xFF } else { 0 },
+        };
+        let dsd = mt4_sys::Mt4DepthStencilDesc {
+            depth_compare_function: mt4_hal::Mt4CompareFunction::Always as u32,
+            depth_write_enabled: write_depth,
+            stencil_enabled: write_stencil,
+            front_face: st_op,
+            back_face: st_op,
+        };
+        let dss = Arc::new(self.hal.new_depth_stencil_state(&dsd)?);
+        self.clear_dsv_dss.write().unwrap().insert(key, dss.clone());
+        Ok(dss)
+    }
+
+    pub fn write_buf_imm_pso(&self) -> Mt4Result<&Mt4ComputePipeline> {
+        if let Some(pso) = self.write_buf_imm_pso.get() {
+            return Ok(pso);
+        }
+        let msl = r#"#include <metal_stdlib>
+using namespace metal;
+kernel void mt4_write_buf_imm(
+    constant uint &val [[buffer(0)]],
+    device uint *dst [[buffer(1)]])
+{
+    dst[0] = val;
+}
+"#;
+        let compiler = self.hal.new_compiler(None, Some("mt4_write_buf_imm"))?;
+        let lib = compiler.new_library_with_source(msl, Some("mt4_write_buf_imm"))?;
+        let pso = compiler.new_compute_pipeline(&lib, "mt4_write_buf_imm", &[])?;
+        let _ = self.write_buf_imm_pso.set(pso);
+        Ok(self.write_buf_imm_pso.get().unwrap())
     }
 
     /// Returns a zero-RAM Apple TBDR `StorageModeMemoryless` dummy render target used to
@@ -421,7 +863,7 @@ using namespace metal;
 struct ClearUavBufParams {
     uint start_elem;
     uint num_elems;
-    uint stride_u32;
+    uint elem_bytes;
     uint num_comps;
     uint v0;
     uint v1;
@@ -430,14 +872,24 @@ struct ClearUavBufParams {
 };
 kernel void mt4_clear_uav_buf_u32(
     constant ClearUavBufParams &p [[buffer(0)]],
-    device uint *dst [[buffer(1)]],
+    device uchar *dst_bytes [[buffer(1)]],
     uint gid [[thread_position_in_grid]])
 {
     if (gid >= p.num_elems) return;
-    uint vals[4] = { p.v0, p.v1, p.v2, p.v3 };
-    uint base = (p.start_elem + gid) * p.stride_u32;
-    for (uint c = 0; c < p.num_comps; ++c) {
-        dst[base + c] = vals[c];
+    uint idx = p.start_elem + gid;
+    if (p.elem_bytes == 1u) {
+        dst_bytes[idx] = uchar(p.v0 & 0xFFu);
+    } else if (p.elem_bytes == 2u) {
+        device ushort *dst16 = reinterpret_cast<device ushort *>(dst_bytes);
+        dst16[idx] = ushort(p.v0 & 0xFFFFu);
+    } else {
+        device uint *dst32 = reinterpret_cast<device uint *>(dst_bytes);
+        uint vals[4] = { p.v0, p.v1, p.v2, p.v3 };
+        uint stride_u32 = p.elem_bytes >> 2u;
+        uint base = idx * stride_u32;
+        for (uint c = 0; c < p.num_comps; ++c) {
+            dst32[base + c] = vals[c];
+        }
     }
 }
 "#;

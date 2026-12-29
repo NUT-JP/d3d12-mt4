@@ -417,7 +417,7 @@ impl DescriptorHeapState {
         src: &DescriptorHeapState,
         src_start: usize,
         num: usize,
-    ) -> Mt4Result<()> {
+    ) -> Mt4Result<(Vec<usize>, Vec<Mt4Texture>)> {
         if self.heap_type != src.heap_type {
             return Err(Mt4Error::InvalidArg(format!(
                 "CopyDescriptorsSimple heap type mismatch: dst={}, src={}",
@@ -425,7 +425,7 @@ impl DescriptorHeapState {
             )));
         }
         if num == 0 {
-            return Ok(());
+            return Ok((Vec::new(), Vec::new()));
         }
 
         let dst_end = dst_start
@@ -434,6 +434,9 @@ impl DescriptorHeapState {
         let src_end = src_start
             .checked_add(num)
             .ok_or_else(|| Mt4Error::InvalidArg("CopyDescriptorsSimple src range overflow".into()))?;
+
+        let mut added_vraws = Vec::new();
+        let mut displaced_textures = Vec::new();
 
         if core::ptr::eq(self, src) {
             let mut entries = self.entries.write().unwrap();
@@ -445,10 +448,19 @@ impl DescriptorHeapState {
             let snapshot = entries[src_start..src_end].to_vec();
             for (i, entry) in snapshot.into_iter().enumerate() {
                 let dst_idx = dst_start + i;
+                if let Some(tex) = &entry.texture {
+                    let vraw = mt4_hal::Mt4Allocation::allocation_raw(tex) as usize;
+                    if vraw != 0 {
+                        added_vraws.push(vraw);
+                    }
+                }
                 self.write_raw_slot(dst_idx, &entry);
-                entries[dst_idx] = entry;
+                let prev = core::mem::replace(&mut entries[dst_idx], entry);
+                if let Some(old_tex) = prev.texture {
+                    displaced_textures.push(old_tex);
+                }
             }
-            return Ok(());
+            return Ok((added_vraws, displaced_textures));
         }
 
         // Snapshot source entries first without holding two heap locks concurrently (prevents AB/BA deadlock).
@@ -470,10 +482,19 @@ impl DescriptorHeapState {
         }
         for (i, entry) in snapshot.into_iter().enumerate() {
             let dst_idx = dst_start + i;
+            if let Some(tex) = &entry.texture {
+                let vraw = mt4_hal::Mt4Allocation::allocation_raw(tex) as usize;
+                if vraw != 0 {
+                    added_vraws.push(vraw);
+                }
+            }
             self.write_raw_slot(dst_idx, &entry);
-            dst_entries[dst_idx] = entry;
+            let prev = core::mem::replace(&mut dst_entries[dst_idx], entry);
+            if let Some(old_tex) = prev.texture {
+                displaced_textures.push(old_tex);
+            }
         }
-        Ok(())
+        Ok((added_vraws, displaced_textures))
     }
 }
 
@@ -484,7 +505,7 @@ pub fn copy_descriptors_simple(
     src_heap: &DescriptorHeapState,
     src_start: usize,
     num: usize,
-) -> Mt4Result<()> {
+) -> Mt4Result<(Vec<usize>, Vec<Mt4Texture>)> {
     dst_heap.copy_from(dst_start, src_heap, src_start, num)
 }
 
@@ -614,26 +635,36 @@ fn d3d12_float_border_to_mt4(c: [f32; 4]) -> mt4_hal::Mt4SamplerBorderColor {
 
 fn d3d12_shader4_component_mapping_to_swizzle(
     mapping: u32,
+    is_stencil_green: bool,
 ) -> Option<[mt4_hal::Mt4TextureSwizzle; 4]> {
-    if mapping == 0 || (mapping & 0xFFF) == 0x688 {
+    if !is_stencil_green && (mapping == 0 || (mapping & 0xFFF) == 0x688) {
         return None;
     }
+    let effective = if mapping == 0 { 0x688 } else { mapping };
     let map_ch = |v: u32| -> mt4_hal::Mt4TextureSwizzle {
-        match v & 7 {
-            0 => mt4_hal::Mt4TextureSwizzle::Red,
-            1 => mt4_hal::Mt4TextureSwizzle::Green,
-            2 => mt4_hal::Mt4TextureSwizzle::Blue,
-            3 => mt4_hal::Mt4TextureSwizzle::Alpha,
-            4 => mt4_hal::Mt4TextureSwizzle::Zero,
-            5 => mt4_hal::Mt4TextureSwizzle::One,
-            _ => mt4_hal::Mt4TextureSwizzle::Zero,
+        if is_stencil_green {
+            match v & 7 {
+                1 => mt4_hal::Mt4TextureSwizzle::Red,
+                3 | 5 => mt4_hal::Mt4TextureSwizzle::One,
+                _ => mt4_hal::Mt4TextureSwizzle::Zero,
+            }
+        } else {
+            match v & 7 {
+                0 => mt4_hal::Mt4TextureSwizzle::Red,
+                1 => mt4_hal::Mt4TextureSwizzle::Green,
+                2 => mt4_hal::Mt4TextureSwizzle::Blue,
+                3 => mt4_hal::Mt4TextureSwizzle::Alpha,
+                4 => mt4_hal::Mt4TextureSwizzle::Zero,
+                5 => mt4_hal::Mt4TextureSwizzle::One,
+                _ => mt4_hal::Mt4TextureSwizzle::Zero,
+            }
         }
     };
     Some([
-        map_ch(mapping),
-        map_ch(mapping >> 3),
-        map_ch(mapping >> 6),
-        map_ch(mapping >> 9),
+        map_ch(effective),
+        map_ch(effective >> 3),
+        map_ch(effective >> 6),
+        map_ch(effective >> 9),
     ])
 }
 
@@ -947,8 +978,12 @@ pub fn build_descriptor_entry(
                             )
                         };
 
+                    let is_stencil_green = target_fmt == Mt4PixelFormat::X32_STENCIL8;
                     let custom_swizzle = if args.kind == VIEW_KIND_SRV {
-                        d3d12_shader4_component_mapping_to_swizzle(args.shader_4_comp_mapping)
+                        d3d12_shader4_component_mapping_to_swizzle(
+                            args.shader_4_comp_mapping,
+                            is_stencil_green,
+                        )
                     } else {
                         None
                     };
@@ -1148,7 +1183,11 @@ pub fn build_descriptor_entry(
                         array_size,
                         width: (*width >> mip).max(1),
                         height: (*height >> mip).max(1),
-                        metadata: 0,
+                        metadata: if args.kind == VIEW_KIND_DSV {
+                            args.dsv_flags as u64
+                        } else {
+                            0
+                        },
                         snapshot_id: 0,
                     })
                 }
@@ -1204,7 +1243,7 @@ mod tests {
             sampler_min_lod: 0.0,
             sampler_max_lod: 1000.0,
             sampler_border_color: [0.0; 4],
-            _pad: 0,
+            dsv_flags: 0,
         }
     }
 

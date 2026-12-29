@@ -442,6 +442,7 @@ pub enum Opcode {
     SamplePos,
     SampleInfo,
     Lod,
+    Msad,
 }
 
 impl Opcode {
@@ -585,6 +586,7 @@ impl Opcode {
             188 => Self::ImmAtomicUMax,
             189 => Self::ImmAtomicUMin,
             190 => Self::Sync,
+            213 => Self::Msad,
             other => {
                 return Err(DxbcError::UnsupportedOpcode(other, raw_opcode_name(other)));
             }
@@ -600,7 +602,7 @@ fn raw_opcode_name(raw: u32) -> &'static str {
         113..=116 => "hull_phase",
         117..=119 => "stream_emit_cut",
         120 => "interface_call",
-        191..=202 | 210..=217 => "double_precision",
+        191..=202 | 210..=212 | 214..=217 => "double_precision",
         203..=205 => "eval_attrib",
         219..=234 => "tiled_feedback",
         _ => "unknown",
@@ -612,6 +614,7 @@ pub struct Instruction {
     pub opcode: Opcode,
     pub saturate: bool,
     pub test_nonzero: bool,
+    pub precise_mask: u8,
     pub controls: u32,
     pub sample_offset: [i8; 3],
     pub operands: Vec<Operand>,
@@ -1096,10 +1099,12 @@ impl Sm5Program {
                     }
                     let saturate = (tok & (1 << 13)) != 0;
                     let test_nonzero = (tok & (1 << 18)) != 0;
+                    let precise_mask = ((tok >> 19) & 0xF) as u8;
                     prog.instructions.push(Instruction {
                         opcode,
                         saturate,
                         test_nonzero,
+                        precise_mask,
                         controls,
                         sample_offset,
                         operands,

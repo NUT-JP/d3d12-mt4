@@ -147,7 +147,7 @@ pub fn stages_from_legacy_state(state: u32) -> Mt4Stages {
         s |= Mt4Stages::VERTEX | Mt4Stages::FRAGMENT | Mt4Stages::DISPATCH;
     }
     if state & D3D12_STATE_INDEX_BUFFER != 0 {
-        s |= Mt4Stages::VERTEX;
+        s |= Mt4Stages::VERTEX | Mt4Stages::DISPATCH;
     }
     if state & (D3D12_STATE_RENDER_TARGET | D3D12_STATE_DEPTH_WRITE | D3D12_STATE_DEPTH_READ) != 0 {
         s |= Mt4Stages::VERTEX | Mt4Stages::FRAGMENT;
@@ -162,7 +162,7 @@ pub fn stages_from_legacy_state(state: u32) -> Mt4Stages {
         s |= Mt4Stages::FRAGMENT;
     }
     if state & D3D12_STATE_STREAM_OUT != 0 {
-        s |= Mt4Stages::VERTEX;
+        s |= Mt4Stages::VERTEX | Mt4Stages::DISPATCH;
     }
     if state & D3D12_STATE_INDIRECT_ARGUMENT != 0 {
         s |= Mt4Stages::VERTEX | Mt4Stages::DISPATCH;
@@ -379,8 +379,13 @@ pub fn stages_from_barrier_access(access: u32) -> Mt4Stages {
         return Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE;
     }
     let mut s = Mt4Stages::NONE;
-    if access & (D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_INDEX_BUFFER | D3D12_BARRIER_ACCESS_STREAM_OUTPUT) != 0 {
-        s |= Mt4Stages::VERTEX;
+    if access
+        & (D3D12_BARRIER_ACCESS_VERTEX_BUFFER
+            | D3D12_BARRIER_ACCESS_INDEX_BUFFER
+            | D3D12_BARRIER_ACCESS_STREAM_OUTPUT)
+        != 0
+    {
+        s |= Mt4Stages::VERTEX | Mt4Stages::DISPATCH;
     }
     if access
         & (D3D12_BARRIER_ACCESS_CONSTANT_BUFFER

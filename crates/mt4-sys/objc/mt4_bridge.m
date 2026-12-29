@@ -189,7 +189,7 @@ Mt4Obj mt4_buffer_new_texture_buffer(
                                                  usage:(MTLTextureUsage)usage];
             NSUInteger buf_len = [buf length];
             if (bytes_per_row == 0 || (uint64_t)bytes_per_row > (uint64_t)buf_len) return NULL;
-            NSUInteger align = [buf.device minimumLinearTextureAlignmentForPixelFormat:pf];
+            NSUInteger align = [buf.device minimumTextureBufferAlignmentForPixelFormat:pf];
             if (align == 0) align = 16;
             if ((uint64_t)bytes_per_row > UINT64_MAX - (uint64_t)(align - 1)) return NULL;
             NSUInteger bpr = ((NSUInteger)bytes_per_row + align - 1) & ~(align - 1);
@@ -1865,6 +1865,11 @@ Mt4Obj mt4_compiler_new_library_with_source(
         if (!comp || !source) return NULL;
         MTL4LibraryDescriptor *ld = [[MTL4LibraryDescriptor alloc] init];
         ld.source = [NSString stringWithUTF8String:source];
+        if (strstr(source, "// MT4_PRECISE_MATH") != NULL) {
+            MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+            opts.mathMode = MTLMathModeSafe;
+            ld.options = opts;
+        }
         if (name) {
             ld.name = [NSString stringWithUTF8String:name];
         }
@@ -2022,7 +2027,9 @@ Mt4Obj mt4_compiler_new_render_pipeline(
                         return NULL;
                     }
                     MTLVertexBufferLayoutDescriptor *dlay = vd.layouts[lay->buffer_index];
-                    dlay.stride = (NSUInteger)lay->stride;
+                    dlay.stride = (lay->stride == UINT32_MAX)
+                        ? MTLBufferLayoutStrideDynamic
+                        : (NSUInteger)lay->stride;
                     dlay.stepFunction = (MTLVertexStepFunction)lay->step_function;
                     dlay.stepRate = (NSUInteger)(lay->step_rate > 0 ? lay->step_rate : 1);
                 }

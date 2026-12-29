@@ -1208,8 +1208,10 @@ impl ShaderTranslator for MetalIrConverterTranslator {
             metallib,
             msl_source: None,
             entry_point,
+            so_entry_point: None,
             content_hash,
             stage_in_attributes,
+            stage_out_vars: Vec::new(),
             threads_per_threadgroup,
         })
     }
@@ -1428,6 +1430,80 @@ impl ShaderTranslator for CompositeTranslator {
             return self.translate(ShaderBytecode::Dxbc(bytes), root_sig);
         }
         self.direct.translate_graphics_vs(bytes, root_sig, input_elements)
+    }
+
+    fn translate_graphics_vs_with_so(
+        &self,
+        bytes: &[u8],
+        root_sig: &RootSignatureLayout,
+        input_elements: &[VertexInputDesc],
+        so_plan: Option<&crate::StreamOutputPlan>,
+    ) -> Result<TranslatedShader, ShaderError> {
+        if so_plan.is_some() {
+            if is_dxil_container(bytes) {
+                return self
+                    .dxil
+                    .translate_graphics_vs_with_so(bytes, root_sig, input_elements, so_plan);
+            }
+            if bytes.len() >= 4 && &bytes[0..4] == b"DXBC" {
+                return self
+                    .dxbc
+                    .translate_graphics_vs_with_so(bytes, root_sig, input_elements, so_plan);
+            }
+        }
+        self.translate_graphics_vs(bytes, root_sig, input_elements)
+    }
+
+    fn translate_graphics_ps(
+        &self,
+        bytes: &[u8],
+        root_sig: &RootSignatureLayout,
+        ps_opts: Option<&crate::PixelShaderOptions>,
+    ) -> Result<TranslatedShader, ShaderError> {
+        if bytes.len() >= 4
+            && (&bytes[0..4] == crate::MAGIC_MT4M
+                || &bytes[0..4] == crate::MAGIC_MT4A
+                || &bytes[0..4] == b"MTLB")
+        {
+            return self.direct.translate_blob(bytes, root_sig);
+        }
+        if is_dxil_container(bytes) {
+            if self.backend == ShaderBackendPref::IrConvFirst {
+                if let Some(ir) = &self.ir_converter {
+                    return ir.translate(ShaderBytecode::Dxil(bytes), root_sig);
+                }
+            }
+            return match self.dxil.translate_graphics_ps(bytes, root_sig, ps_opts) {
+                Ok(t) => Ok(t),
+                Err(e) => {
+                    if self.backend == ShaderBackendPref::Auto {
+                        if let Some(ir) = &self.ir_converter {
+                            return ir.translate(ShaderBytecode::Dxil(bytes), root_sig);
+                        }
+                    }
+                    Err(e)
+                }
+            };
+        }
+        if bytes.len() >= 4 && &bytes[0..4] == b"DXBC" {
+            if self.backend == ShaderBackendPref::IrConvFirst {
+                if let Some(ir) = &self.ir_converter {
+                    return ir.translate(ShaderBytecode::Dxbc(bytes), root_sig);
+                }
+            }
+            return match self.dxbc.translate_graphics_ps(bytes, root_sig, ps_opts) {
+                Ok(t) => Ok(t),
+                Err(e) => {
+                    if self.backend == ShaderBackendPref::Auto {
+                        if let Some(ir) = &self.ir_converter {
+                            return ir.translate(ShaderBytecode::Dxbc(bytes), root_sig);
+                        }
+                    }
+                    Err(e)
+                }
+            };
+        }
+        self.direct.translate_blob(bytes, root_sig)
     }
 }
 

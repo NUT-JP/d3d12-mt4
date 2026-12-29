@@ -1,4 +1,34 @@
-//! Clean-room, zero-LLVM, pure-Rust DXIL (SM6.0-6.6 LLVM 3.7 bitcode) to MSL 4 translator.
+//! Clean-room, zero-LLVM, `#![forbid(unsafe_code)]`, pure-Rust translator from DirectX
+//! Intermediate Language (DXIL, LLVM 3.7 bitcode, Shader Model 6.0 through 6.6) directly to
+//! Apple Metal Shading Language (MSL 4).
+//!
+//! # Architecture
+//!
+//! - [`bitstream`]: Bounds-checked LLVM 3.7 bitstream decoder (`BLOCKINFO`, scoped
+//!   abbreviations, VBR, Fixed, Char6, Array, and Blob records).
+//! - [`ir`]: LLVM 3.7 module IR decoder (`TYPE`, `CONSTANTS`, `METADATA`, `VALUE_SYMTAB`,
+//!   and `FUNCTION` SSA blocks and instructions).
+//! - [`dxil`]: DXBC `DXIL`/`ILDB` container reader and DXIL metadata model (`dx.entryPoints`,
+//!   `dx.shaderModel`, `dx.resources`, and I/O signatures).
+//! - [`msl`]: SSA and structured CFG to MSL 4 code generator sharing [`RootBindingPlan`]
+//!   with `mt4-dxbc`.
+//!
+//! # Quick Start
+//!
+//! ```rust
+//! use mt4_dxil::{DxilError, RootBindingPlan, translate_dxil_to_msl};
+//!
+//! // Invalid containers fail cleanly with a typed error.
+//! let err = translate_dxil_to_msl(b"NOT_DXIL", &RootBindingPlan::default()).unwrap_err();
+//! assert!(matches!(err, DxilError::InvalidContainer(_)));
+//! ```
+//!
+//! A standalone CLI binary (`dxil2msl`) is included in this crate:
+//!
+//! ```text
+//! cargo run -p mt4-dxil --bin dxil2msl -- shader.dxil --inspect
+//! cargo run -p mt4-dxil --bin dxil2msl -- shader.dxil -o shader.msl
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -10,16 +40,20 @@ pub mod msl;
 use core::fmt;
 
 pub use mt4_dxbc::{
-    DescRangeBinding, DescType, DxbcStageInAttr as DxilStageInAttr, RootBindingPlan,
-    RootParamBinding, ShaderStage, StaticSamplerBinding, STAGE_IN_ATTRIBUTE_START_INDEX,
+    DescRangeBinding, DescType, DxbcStageInAttr as DxilStageInAttr, PixelShaderOptions,
+    RootBindingPlan, RootParamBinding, RtvFormatClass, ShaderStage, StageOutputVar,
+    StaticSamplerBinding, StreamOutputEntry, StreamOutputPlan, StreamOutputVertexElem,
+    STAGE_IN_ATTRIBUTE_START_INDEX,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DxilTranslation {
     pub msl_source: String,
     pub entry_point: String,
+    pub so_entry_point: Option<String>,
     pub stage: ShaderStage,
     pub stage_in_attributes: Vec<DxilStageInAttr>,
+    pub stage_out_vars: Vec<StageOutputVar>,
     pub threads_per_threadgroup: [u32; 3],
 }
 
@@ -53,8 +87,29 @@ pub fn translate_dxil_to_msl(
     bytes: &[u8],
     root_plan: &RootBindingPlan,
 ) -> Result<DxilTranslation, DxilError> {
+    translate_dxil_to_msl_with_so(bytes, root_plan, None)
+}
+
+/// Translates a DXIL blob into MSL 4 source, optionally emitting a compute StreamOutput
+/// entry point (`main_vs_so`) alongside `main_vs` for vertex shaders.
+pub fn translate_dxil_to_msl_with_so(
+    bytes: &[u8],
+    root_plan: &RootBindingPlan,
+    so_plan: Option<&StreamOutputPlan>,
+) -> Result<DxilTranslation, DxilError> {
+    translate_dxil_to_msl_with_options(bytes, root_plan, so_plan, None)
+}
+
+/// Translates a DXIL blob into MSL 4 source with optional StreamOutput and
+/// pixel-shader pipeline specialization (RTV format classes, sample count, VS outputs).
+pub fn translate_dxil_to_msl_with_options(
+    bytes: &[u8],
+    root_plan: &RootBindingPlan,
+    so_plan: Option<&StreamOutputPlan>,
+    ps_opts: Option<&PixelShaderOptions>,
+) -> Result<DxilTranslation, DxilError> {
     let container = dxil::DxilContainer::parse(bytes)?;
     let module = ir::LlvmModule::parse(container.bitcode())?;
     let program = dxil::DxilProgram::from_module(&container, &module)?;
-    msl::emit_msl(&program, root_plan)
+    msl::emit_msl(&program, root_plan, so_plan, ps_opts)
 }

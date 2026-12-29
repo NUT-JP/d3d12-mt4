@@ -10,6 +10,7 @@ use crate::status::{Mt4Error, Mt4Result};
 pub const D3D12_QUERY_HEAP_TYPE_OCCLUSION: u32 = 0;
 pub const D3D12_QUERY_HEAP_TYPE_TIMESTAMP: u32 = 1;
 pub const D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS: u32 = 2;
+pub const D3D12_QUERY_HEAP_TYPE_SO_STATISTICS: u32 = 3;
 pub const D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP: u32 = 5;
 
 pub const D3D12_QUERY_TYPE_OCCLUSION: u32 = 0;
@@ -50,7 +51,9 @@ impl QueryHeapState {
                 }
                 QueryHeapBacking::Timestamp(chunks)
             }
-            D3D12_QUERY_HEAP_TYPE_OCCLUSION | D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS => {
+            D3D12_QUERY_HEAP_TYPE_OCCLUSION
+            | D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS
+            | D3D12_QUERY_HEAP_TYPE_SO_STATISTICS => {
                 let byte_len = (count as u64).saturating_mul(8).max(8);
                 let buf = device.new_buffer(byte_len, Mt4ResourceOptions::STORAGE_MODE_PRIVATE)?;
                 QueryHeapBacking::VisibilityBuffer(buf)

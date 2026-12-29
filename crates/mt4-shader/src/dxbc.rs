@@ -1,8 +1,9 @@
 //! Pure-Rust DXBC SM4.0/SM5.0/SM5.1 shader translator powered by `mt4-dxbc`.
 
 use crate::{
-    hash_sha256, RootDescriptorType, RootParameter, RootSignatureLayout, ShaderBytecode,
-    ShaderError, ShaderTranslator, StageInAttribute, TranslatedShader, VertexInputDesc,
+    hash_sha256, PixelShaderOptions, RootDescriptorType, RootParameter, RootSignatureLayout,
+    ShaderBytecode, ShaderError, ShaderTranslator, StageInAttribute, StreamOutputPlan,
+    TranslatedShader, VertexInputDesc,
 };
 use mt4_dxbc::{
     DescRangeBinding, DescType, RootBindingPlan, RootParamBinding, StaticSamplerBinding,
@@ -82,37 +83,28 @@ pub fn build_root_binding_plan(root_sig: &RootSignatureLayout) -> RootBindingPla
     }
 }
 
-impl ShaderTranslator for DxbcMslTranslator {
-    fn translate(
+impl DxbcMslTranslator {
+    fn translate_dxbc_inner(
         &self,
-        input: ShaderBytecode<'_>,
+        bytes: &[u8],
         root_sig: &RootSignatureLayout,
+        so_plan: Option<&StreamOutputPlan>,
+        ps_opts: Option<&PixelShaderOptions>,
     ) -> Result<TranslatedShader, ShaderError> {
-        let bytes = match input {
-            ShaderBytecode::Dxbc(b) => b,
-            ShaderBytecode::Dxil(_) => {
-                return Err(ShaderError::UnsupportedBytecode(
-                    "DxbcMslTranslator does not translate DXIL (SM6+); configure MT4_IRCONVERTER_PATH",
-                ));
-            }
-            _ => {
-                return Err(ShaderError::UnsupportedBytecode(
-                    "DxbcMslTranslator only translates DXBC SM4/SM5 bytecode",
-                ));
-            }
-        };
-
         let plan = build_root_binding_plan(root_sig);
-        let tr = mt4_dxbc::translate_dxbc_to_msl(bytes, &plan).map_err(|e| match e {
-            mt4_dxbc::DxbcError::DxilNotSupported => ShaderError::UnsupportedBytecode(
-                "DXIL (SM6+) translation requires MT4_IRCONVERTER_PATH (pure-Rust mt4-dxbc handles SM4.0/SM5.0/SM5.1)",
-            ),
-            other => ShaderError::TranslationFailed(other.to_string()),
+        let tr = mt4_dxbc::translate_dxbc_to_msl_with_options(bytes, &plan, so_plan, ps_opts)
+            .map_err(|e| {
+            match e {
+                mt4_dxbc::DxbcError::DxilNotSupported => ShaderError::UnsupportedBytecode(
+                    "DXIL (SM6+) translation requires MT4_IRCONVERTER_PATH (pure-Rust mt4-dxbc handles SM4.0/SM5.0/SM5.1)",
+                ),
+                other => ShaderError::TranslationFailed(other.to_string()),
+            }
         })?;
         if let Ok(dest) = std::env::var("MT4_DUMP_DXBC_MSL") {
             let dump = format!(
-                "=== [mt4-dxbc] stage={:?} entry={} ===\n{}\n=== end ===\n",
-                tr.stage, tr.entry_point, tr.msl_source
+                "=== [mt4-dxbc] stage={:?} entry={} so={:?} ===\n{}\n=== end ===\n",
+                tr.stage, tr.entry_point, tr.so_entry_point, tr.msl_source
             );
             if dest == "1" {
                 eprint!("{dump}");
@@ -132,6 +124,8 @@ impl ShaderTranslator for DxbcMslTranslator {
             b"DXBC_MSL:",
             tr.entry_point.as_bytes(),
             b"\0",
+            tr.so_entry_point.as_deref().unwrap_or("").as_bytes(),
+            b"\0",
             tr.msl_source.as_bytes(),
         ]);
 
@@ -148,10 +142,35 @@ impl ShaderTranslator for DxbcMslTranslator {
             metallib: Vec::new(),
             msl_source: Some(tr.msl_source),
             entry_point: tr.entry_point,
+            so_entry_point: tr.so_entry_point,
             content_hash,
             stage_in_attributes,
+            stage_out_vars: tr.stage_out_vars,
             threads_per_threadgroup: tr.threads_per_threadgroup,
         })
+    }
+}
+
+impl ShaderTranslator for DxbcMslTranslator {
+    fn translate(
+        &self,
+        input: ShaderBytecode<'_>,
+        root_sig: &RootSignatureLayout,
+    ) -> Result<TranslatedShader, ShaderError> {
+        let bytes = match input {
+            ShaderBytecode::Dxbc(b) => b,
+            ShaderBytecode::Dxil(_) => {
+                return Err(ShaderError::UnsupportedBytecode(
+                    "DxbcMslTranslator does not translate DXIL (SM6+); configure MT4_IRCONVERTER_PATH",
+                ));
+            }
+            _ => {
+                return Err(ShaderError::UnsupportedBytecode(
+                    "DxbcMslTranslator only translates DXBC SM4/SM5 bytecode",
+                ));
+            }
+        };
+        self.translate_dxbc_inner(bytes, root_sig, None, None)
     }
 
     fn translate_graphics_vs(
@@ -160,6 +179,25 @@ impl ShaderTranslator for DxbcMslTranslator {
         root_sig: &RootSignatureLayout,
         _input_elements: &[VertexInputDesc],
     ) -> Result<TranslatedShader, ShaderError> {
-        self.translate(ShaderBytecode::Dxbc(bytes), root_sig)
+        self.translate_dxbc_inner(bytes, root_sig, None, None)
+    }
+
+    fn translate_graphics_vs_with_so(
+        &self,
+        bytes: &[u8],
+        root_sig: &RootSignatureLayout,
+        _input_elements: &[VertexInputDesc],
+        so_plan: Option<&StreamOutputPlan>,
+    ) -> Result<TranslatedShader, ShaderError> {
+        self.translate_dxbc_inner(bytes, root_sig, so_plan, None)
+    }
+
+    fn translate_graphics_ps(
+        &self,
+        bytes: &[u8],
+        root_sig: &RootSignatureLayout,
+        ps_opts: Option<&PixelShaderOptions>,
+    ) -> Result<TranslatedShader, ShaderError> {
+        self.translate_dxbc_inner(bytes, root_sig, None, ps_opts)
     }
 }

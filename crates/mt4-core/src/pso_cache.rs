@@ -13,18 +13,21 @@ use mt4_hal::{
     VertexAttributeDesc, VertexBufferLayoutDesc,
 };
 use mt4_shader::{
-    DirectMslTranslator, RootParameter, RootSignatureLayout, Sha256, ShaderTranslator,
+    DirectMslTranslator, PixelShaderOptions, RootParameter, RootSignatureLayout, RtvFormatClass,
+    Sha256, ShaderTranslator, StreamOutputEntry, StreamOutputPlan, StreamOutputVertexElem,
     TranslatedShader, VertexInputDesc,
 };
 use mt4_sys::{Mt4DepthStencilDesc, Mt4StencilOpDesc};
 use mt4_wire::{
-    InputElementWire, UnixCreateComputePipelineStateArgs, UnixCreateGraphicsPipelineStateArgs,
+    InputElementWire, SoDeclarationEntryWire, UnixCreateComputePipelineStateArgs,
+    UnixCreateGraphicsPipelineStateArgs,
 };
 
 use crate::dxgi_format::{
     d3d12_blend_op_to_mt4, d3d12_blend_to_mt4, d3d12_cmp_to_mt4, d3d12_cull_to_mt4,
-    d3d12_fill_to_mt4, d3d12_topology_type_to_mt4, dxgi_to_mt4_color_format,
-    dxgi_to_mt4_vertex_format, mt4_format_is_integer, mt4_integer_to_same_width_float,
+    d3d12_fill_to_mt4, d3d12_stencil_cmp_to_mt4, d3d12_stencil_op_to_mt4,
+    d3d12_topology_type_to_mt4, dxgi_is_non_renderable_rtv, dxgi_to_mt4_color_format, dxgi_to_mt4_vertex_format, mt4_format_integer_clear_bounds,
+    mt4_format_is_integer, mt4_integer_to_same_width_float,
 };
 use crate::root_signature::RootSignatureState;
 use crate::status::{Mt4Error, Mt4Result};
@@ -35,12 +38,18 @@ pub const SHARD_MAX_PSOS: usize = 256;
 
 pub struct GraphicsPipelineData {
     pub pso: Mt4RenderPipeline,
+    pub so_compute_pso: Option<Mt4ComputePipeline>,
+    pub so_strides: [u32; 4],
+    pub so_rasterized_stream: u32,
+    pub ib_strip_cut_value: u32,
     pub depth_stencil_state: Option<Mt4DepthStencilState>,
+    pub depth_stencil_variants: [Option<Mt4DepthStencilState>; 4],
     pub cull_mode: mt4_hal::Mt4CullMode,
     pub fill_mode: mt4_hal::Mt4TriangleFillMode,
     pub winding: mt4_hal::Mt4Winding,
     pub depth_clip: mt4_hal::Mt4DepthClipMode,
     pub sample_count: u32,
+    pub dual_source_blending: bool,
     pub rtv_formats: [mt4_hal::Mt4PixelFormat; 8],
     pub root_signature: Arc<RootSignatureState>,
 }
@@ -391,6 +400,15 @@ impl PsoCache {
         _args: &UnixCreateComputePipelineStateArgs,
     ) -> Mt4Result<Arc<PipelineState>> {
         let translated = self.translator.translate_blob(cs_bytes, &root_sig.layout)?;
+        if cs_bytes.starts_with(b"DXBC")
+            && translated.msl_source.is_some()
+            && translated.entry_point != "main_cs"
+        {
+            return Err(Mt4Error::InvalidArg(format!(
+                "compute PSO shader is not a compute shader (entry={})",
+                translated.entry_point
+            )));
+        }
 
         let mut h = Sha256::new();
         h.update(&translated.content_hash);
@@ -442,29 +460,226 @@ impl PsoCache {
         input_elements: &[InputElementWire],
         args: &UnixCreateGraphicsPipelineStateArgs,
     ) -> Mt4Result<Arc<PipelineState>> {
+        self.create_graphics_pso_with_so(
+            device,
+            root_sig,
+            vs_bytes,
+            ps_bytes,
+            input_elements,
+            &[],
+            args,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_graphics_pso_with_so(
+        &self,
+        device: &Mt4Device,
+        root_sig: Arc<RootSignatureState>,
+        vs_bytes: &[u8],
+        ps_bytes: Option<&[u8]>,
+        input_elements: &[InputElementWire],
+        so_entries: &[SoDeclarationEntryWire],
+        args: &UnixCreateGraphicsPipelineStateArgs,
+    ) -> Mt4Result<Arc<PipelineState>> {
         // D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT = 0x40
-        if args.has_stream_output != 0 && (root_sig.layout.flags & 0x40) == 0 {
+        let has_so = args.has_stream_output != 0 || !so_entries.is_empty();
+        if has_so && (root_sig.layout.flags & 0x40) == 0 {
             return Err(Mt4Error::InvalidArg(
                 "StreamOutput requires D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT".into(),
             ));
         }
+
+        let mut derived_so_strides = [0u32; 4];
+        let mut parsed_so_entries = Vec::with_capacity(so_entries.len());
+        for e in so_entries {
+            let is_gap = e.semantic_name[0] == 0;
+            if e.output_slot >= 4 || e.component_count == 0 {
+                return Err(Mt4Error::InvalidArg(
+                    "invalid StreamOutput declaration entry".into(),
+                ));
+            }
+            if !is_gap
+                && (e.component_count > 4
+                    || (e.start_component as u32) + (e.component_count as u32) > 4)
+            {
+                return Err(Mt4Error::InvalidArg(
+                    "StreamOutput component range exceeds 4".into(),
+                ));
+            }
+            if e.stream == 0 {
+                derived_so_strides[e.output_slot as usize] = derived_so_strides
+                    [e.output_slot as usize]
+                    .saturating_add((e.component_count as u32) * 4);
+            }
+            parsed_so_entries.push(StreamOutputEntry {
+                semantic_name: parse_semantic_name(&e.semantic_name),
+                stream: e.stream,
+                semantic_index: e.semantic_index,
+                start_component: e.start_component,
+                component_count: e.component_count,
+                output_slot: e.output_slot,
+            });
+        }
+        let mut so_strides = derived_so_strides;
+        for (i, dst) in so_strides
+            .iter_mut()
+            .enumerate()
+            .take((args.so_num_strides as usize).min(4))
+        {
+            if args.so_strides[i] != 0 {
+                *dst = args.so_strides[i];
+            }
+        }
+
+        let mut so_vertex_elems = Vec::with_capacity(input_elements.len());
+        let mut so_slot_off = [0u32; 16];
         let vi_descs: Vec<VertexInputDesc> = input_elements
             .iter()
-            .map(|el| VertexInputDesc {
-                semantic_name: parse_semantic_name(&el.semantic_name),
-                semantic_index: el.semantic_index,
-                format: el.format,
-                input_slot: el.input_slot,
-                aligned_byte_offset: el.aligned_byte_offset,
-                input_slot_class: el.input_slot_class,
-                instance_data_step_rate: el.instance_data_step_rate,
+            .map(|el| {
+                let sem = parse_semantic_name(&el.semantic_name);
+                let byte_size = dxgi_to_mt4_vertex_format(el.format)
+                    .map(|(_, b)| b)
+                    .unwrap_or(16);
+                let slot = (el.input_slot as usize).min(15);
+                let off = if el.aligned_byte_offset == u32::MAX {
+                    so_slot_off[slot]
+                } else {
+                    el.aligned_byte_offset
+                };
+                so_slot_off[slot] = off.saturating_add(byte_size);
+                so_vertex_elems.push(StreamOutputVertexElem {
+                    semantic_name: sem.clone(),
+                    semantic_index: el.semantic_index,
+                    format: el.format,
+                    input_slot: el.input_slot,
+                    byte_offset: off,
+                    per_instance: el.input_slot_class == 1,
+                    step_rate: el.instance_data_step_rate,
+                });
+                VertexInputDesc {
+                    semantic_name: sem,
+                    semantic_index: el.semantic_index,
+                    format: el.format,
+                    input_slot: el.input_slot,
+                    aligned_byte_offset: el.aligned_byte_offset,
+                    input_slot_class: el.input_slot_class,
+                    instance_data_step_rate: el.instance_data_step_rate,
+                }
             })
             .collect();
-        let vs_tr =
-            self.translator
-                .translate_graphics_vs(vs_bytes, &root_sig.layout, &vi_descs)?;
+
+        let so_plan = if !parsed_so_entries.is_empty() {
+            Some(StreamOutputPlan {
+                entries: parsed_so_entries,
+                strides: so_strides,
+                input_elements: so_vertex_elems,
+            })
+        } else {
+            None
+        };
+
+        let vs_tr = self.translator.translate_graphics_vs_with_so(
+            vs_bytes,
+            &root_sig.layout,
+            &vi_descs,
+            so_plan.as_ref(),
+        )?;
+        if vs_bytes.starts_with(b"DXBC")
+            && vs_tr.msl_source.is_some()
+            && vs_tr.entry_point != "main_vs"
+        {
+            return Err(Mt4Error::InvalidArg(format!(
+                "graphics PSO VS is not a vertex shader (entry={})",
+                vs_tr.entry_point
+            )));
+        }
+        let is_dual_src_factor = |b: u32| matches!(b, 16..=19);
+        let slot_has_dual_src = |i: usize| {
+            args.blend_enable[i] != 0
+                && (is_dual_src_factor(args.src_blend[i])
+                    || is_dual_src_factor(args.dst_blend[i])
+                    || is_dual_src_factor(args.src_blend_alpha[i])
+                    || is_dual_src_factor(args.dst_blend_alpha[i]))
+        };
+        for i in 1..8 {
+            if slot_has_dual_src(i) {
+                return Err(Mt4Error::InvalidArg(format!(
+                    "dual-source blend factor is only valid on RTV slot 0, got slot {i}"
+                )));
+            }
+        }
+        let dual_source_blending = slot_has_dual_src(0);
+        let rt_cnt = (args.num_render_targets as usize).min(8);
+        if dual_source_blending {
+            for i in 1..8 {
+                if args.blend_enable[i] != 0 {
+                    return Err(Mt4Error::InvalidArg(
+                        "dual-source blending cannot enable blending on RTV slots 1..7".into(),
+                    ));
+                }
+            }
+            if rt_cnt >= 2 && args.rtv_formats[1] != 0 {
+                return Err(Mt4Error::InvalidArg(
+                    "dual-source blending cannot bind RTV slot 1".into(),
+                ));
+            }
+        }
+        let mut rtv_classes = [RtvFormatClass::Unused; 8];
+        for (i, slot) in rtv_classes.iter_mut().enumerate().take(rt_cnt) {
+            let dxgi = args.rtv_formats[i];
+            if dxgi == 0 || dxgi_is_non_renderable_rtv(dxgi) {
+                *slot = RtvFormatClass::Unused;
+            } else if let Some(fmt) = dxgi_to_mt4_color_format(dxgi) {
+                *slot = match mt4_format_integer_clear_bounds(fmt) {
+                    Some((min_v, _)) if min_v < 0.0 => RtvFormatClass::Sint,
+                    Some(_) => RtvFormatClass::Uint,
+                    None => RtvFormatClass::Float,
+                };
+            } else {
+                *slot = RtvFormatClass::Float;
+            }
+        }
+        let ps_opts = PixelShaderOptions {
+            rtv_formats: rtv_classes,
+            sample_count: args.sample_count.max(1),
+            vs_outputs: vs_tr
+                .msl_source
+                .is_some()
+                .then(|| vs_tr.stage_out_vars.clone()),
+            dual_source_blending,
+        };
         let ps_tr = match ps_bytes {
-            Some(b) if !b.is_empty() => Some(self.translator.translate_blob(b, &root_sig.layout)?),
+            Some(b) if !b.is_empty() => {
+                let p = self.translator.translate_graphics_ps(
+                    b,
+                    &root_sig.layout,
+                    Some(&ps_opts),
+                )?;
+                if b.starts_with(b"DXBC")
+                    && p.msl_source.is_some()
+                    && p.entry_point != "main_ps"
+                {
+                    return Err(Mt4Error::InvalidArg(format!(
+                        "graphics PSO PS is not a pixel shader (entry={})",
+                        p.entry_point
+                    )));
+                }
+                if dual_source_blending && rt_cnt > 2 {
+                    for i in 2..rt_cnt {
+                        if args.rtv_formats[i] != 0
+                            && p.msl_source
+                                .as_deref()
+                                .is_some_and(|s| s.contains(&format!("[[color({i})]]")))
+                        {
+                            return Err(Mt4Error::InvalidArg(format!(
+                                "dual-source blending conflicts with PS output SV_Target{i}"
+                            )));
+                        }
+                    }
+                }
+                Some(p)
+            }
             _ => None,
         };
 
@@ -490,7 +705,32 @@ impl PsoCache {
         h.update(&args.depth_write_mask.to_le_bytes());
         h.update(&args.depth_func.to_le_bytes());
         h.update(&args.stencil_enable.to_le_bytes());
-        h.update(&[args.stencil_read_mask, args.stencil_write_mask]);
+        h.update(&[
+            args.stencil_read_mask,
+            args.stencil_write_mask,
+            args.has_stream_output,
+            args.front_stencil_fail_op,
+            args.front_stencil_depth_fail_op,
+            args.front_stencil_pass_op,
+            args.front_stencil_func,
+            args.back_stencil_fail_op,
+            args.back_stencil_depth_fail_op,
+            args.back_stencil_pass_op,
+            args.back_stencil_func,
+        ]);
+        h.update(&args.so_rasterized_stream.to_le_bytes());
+        h.update(&args.ib_strip_cut_value.to_le_bytes());
+        for s in &so_strides {
+            h.update(&s.to_le_bytes());
+        }
+        for e in so_entries {
+            let sem = parse_semantic_name(&e.semantic_name);
+            h.update(&(sem.len() as u32).to_le_bytes());
+            h.update(sem.as_bytes());
+            h.update(&e.stream.to_le_bytes());
+            h.update(&e.semantic_index.to_le_bytes());
+            h.update(&[e.start_component, e.component_count, e.output_slot]);
+        }
         for i in 0..8 {
             h.update(&args.blend_enable[i].to_le_bytes());
             h.update(&args.src_blend[i].to_le_bytes());
@@ -528,11 +768,17 @@ impl PsoCache {
                     args.num_render_targets
                 )));
             }
-            let rt_count = args.num_render_targets as usize;
+            let rt_count = if dual_source_blending {
+                (args.num_render_targets as usize).min(1)
+            } else {
+                args.num_render_targets as usize
+            };
             let mut color_attachments = Vec::with_capacity(rt_count);
             let mut rtv_formats = [mt4_hal::Mt4PixelFormat::INVALID; 8];
             for (i, rtv_slot) in rtv_formats.iter_mut().enumerate().take(rt_count) {
-                let fmt = if args.rtv_formats[i] == 0 {
+                let fmt = if args.rtv_formats[i] == 0
+                    || dxgi_is_non_renderable_rtv(args.rtv_formats[i])
+                {
                     mt4_hal::Mt4PixelFormat::INVALID
                 } else {
                     dxgi_to_mt4_color_format(args.rtv_formats[i]).ok_or_else(|| {
@@ -543,20 +789,34 @@ impl PsoCache {
                     })?
                 };
                 *rtv_slot = fmt;
-                if args.blend_enable[i] != 0 && mt4_format_is_integer(fmt) {
+                let ps_writes_rt = ps_tr.as_ref().is_some_and(|p| {
+                    p.msl_source.as_deref().is_some_and(|s| {
+                        s.contains(&format!("[[color({i})]]"))
+                            || s.contains(&format!("[[color({i}),"))
+                    })
+                });
+                if args.blend_enable[i] != 0 && mt4_format_is_integer(fmt) && ps_writes_rt {
                     return Err(Mt4Error::InvalidArg(format!(
                         "blending enabled on non-blendable integer format {:?}",
                         fmt
                     )));
                 }
-                let mask = if args.render_target_write_mask[i] == 0 && args.blend_enable[i] == 0 {
+                let blend_enabled = args.blend_enable[i] != 0 && !mt4_format_is_integer(fmt);
+                let mut mask = if args.render_target_write_mask[i] == 0 && args.blend_enable[i] == 0 {
                     0
                 } else {
                     args.render_target_write_mask[i] as u32
                 };
+                if fmt == mt4_hal::Mt4PixelFormat::RGB9E5_FLOAT {
+                    if (mask & 0x7) == 0 {
+                        mask = 0;
+                    } else if (mask & 0x7) == 0x7 {
+                        mask = 0xF;
+                    }
+                }
                 color_attachments.push(RenderColorAttachmentDesc {
                     pixel_format: fmt,
-                    blending_enabled: args.blend_enable[i] != 0,
+                    blending_enabled: blend_enabled,
                     source_rgb_blend_factor: d3d12_blend_to_mt4(args.src_blend[i]),
                     destination_rgb_blend_factor: d3d12_blend_to_mt4(args.dst_blend[i]),
                     rgb_blend_operation: d3d12_blend_op_to_mt4(args.blend_op[i]),
@@ -578,7 +838,6 @@ impl PsoCache {
 
             let mut resolved_elements = Vec::with_capacity(input_elements.len());
             let mut slot_offsets = [0u32; 15];
-            let mut slot_strides = [0u32; 15];
             let mut slot_step = [Mt4VertexStepFunction::PerVertex; 15];
             let mut slot_rate = [1u32; 15];
             let mut slot_used = [false; 15];
@@ -605,11 +864,17 @@ impl PsoCache {
                     ))
                 })?;
                 slot_offsets[slot] = end;
-                slot_strides[slot] = slot_strides[slot].max(end);
                 slot_used[slot] = true;
                 if el.input_slot_class == 1 {
                     slot_step[slot] = Mt4VertexStepFunction::PerInstance;
-                    slot_rate[slot] = el.instance_data_step_rate.max(1);
+                    // In D3D12, PER_INSTANCE_DATA with step_rate == 0 reads at
+                    // StartInstanceLocation + 0 for every instance. A large Metal
+                    // PerInstance step_rate yields baseInstance + (iid / rate) == baseInstance.
+                    slot_rate[slot] = if el.instance_data_step_rate == 0 {
+                        0x0100_0000
+                    } else {
+                        el.instance_data_step_rate
+                    };
                 }
                 resolved_elements.push(ResolvedElement {
                     semantic_name: parse_semantic_name(&el.semantic_name),
@@ -688,19 +953,28 @@ impl PsoCache {
                 if slot_used[s] {
                     vertex_layouts.push(VertexBufferLayoutDesc {
                         buffer_index: 16 + s as u32,
-                        stride: slot_strides[s].max(4),
+                        stride: mt4_hal::MT4_VERTEX_BUFFER_STRIDE_DYNAMIC,
                         step_function: slot_step[s],
                         step_rate: slot_rate[s],
                     });
                 }
             }
 
+            let so_no_raster = has_so && args.so_rasterized_stream == 0xFFFF_FFFF;
             let rp_desc = RenderPipelineDescriptor {
                 vertex_library: &vs_lib,
                 vertex_function: &vs_tr.entry_point,
-                fragment_library: ps_lib.as_ref(),
-                fragment_function: ps_tr.as_ref().map(|p| p.entry_point.as_str()),
-                color_attachments,
+                fragment_library: if so_no_raster { None } else { ps_lib.as_ref() },
+                fragment_function: if so_no_raster {
+                    None
+                } else {
+                    ps_tr.as_ref().map(|p| p.entry_point.as_str())
+                },
+                color_attachments: if so_no_raster {
+                    Vec::new()
+                } else {
+                    color_attachments
+                },
                 raster_sample_count: args.sample_count.max(1),
                 rasterization_enabled: true,
                 input_primitive_topology: d3d12_topology_type_to_mt4(args.primitive_topology_type),
@@ -712,6 +986,15 @@ impl PsoCache {
             let shard_guard = self.active.read().unwrap();
             let archives = self.snapshot_archives();
             let archive_refs: Vec<&Mt4Archive> = archives.iter().collect();
+            let so_compute_pso = if let Some(ref so_ep) = vs_tr.so_entry_point {
+                Some(
+                    shard_guard
+                        .compiler
+                        .new_compute_pipeline(&vs_lib, so_ep, &archive_refs)?,
+                )
+            } else {
+                None
+            };
             let pso = match shard_guard
                 .compiler
                 .new_render_pipeline(&rp_desc, &archive_refs)
@@ -748,34 +1031,75 @@ impl PsoCache {
             }
             drop(shard_guard);
 
-            let depth_stencil_state = if args.depth_enable != 0 || args.stencil_enable != 0 {
-                let op_desc = Mt4StencilOpDesc {
-                    stencil_compare_function: mt4_hal::Mt4CompareFunction::Always as u32,
-                    stencil_failure_operation: 0,
-                    depth_failure_operation: 0,
-                    depth_stencil_pass_operation: 0,
-                    read_mask: args.stencil_read_mask as u32,
-                    write_mask: args.stencil_write_mask as u32,
+            let (depth_stencil_state, depth_stencil_variants) =
+                if args.depth_enable != 0 || args.stencil_enable != 0 {
+                    let front_face = Mt4StencilOpDesc {
+                        stencil_compare_function: d3d12_stencil_cmp_to_mt4(
+                            args.front_stencil_func as u32,
+                        ) as u32,
+                        stencil_failure_operation: d3d12_stencil_op_to_mt4(
+                            args.front_stencil_fail_op as u32,
+                        ) as u32,
+                        depth_failure_operation: d3d12_stencil_op_to_mt4(
+                            args.front_stencil_depth_fail_op as u32,
+                        ) as u32,
+                        depth_stencil_pass_operation: d3d12_stencil_op_to_mt4(
+                            args.front_stencil_pass_op as u32,
+                        ) as u32,
+                        read_mask: args.stencil_read_mask as u32,
+                        write_mask: args.stencil_write_mask as u32,
+                    };
+                    let back_face = Mt4StencilOpDesc {
+                        stencil_compare_function: d3d12_stencil_cmp_to_mt4(
+                            args.back_stencil_func as u32,
+                        ) as u32,
+                        stencil_failure_operation: d3d12_stencil_op_to_mt4(
+                            args.back_stencil_fail_op as u32,
+                        ) as u32,
+                        depth_failure_operation: d3d12_stencil_op_to_mt4(
+                            args.back_stencil_depth_fail_op as u32,
+                        ) as u32,
+                        depth_stencil_pass_operation: d3d12_stencil_op_to_mt4(
+                            args.back_stencil_pass_op as u32,
+                        ) as u32,
+                        read_mask: args.stencil_read_mask as u32,
+                        write_mask: args.stencil_write_mask as u32,
+                    };
+                    let base_dsd = Mt4DepthStencilDesc {
+                        depth_compare_function: if args.depth_enable != 0 {
+                            d3d12_cmp_to_mt4(args.depth_func) as u32
+                        } else {
+                            mt4_hal::Mt4CompareFunction::Always as u32
+                        },
+                        depth_write_enabled: args.depth_enable != 0 && args.depth_write_mask != 0,
+                        stencil_enabled: args.stencil_enable != 0,
+                        front_face,
+                        back_face,
+                    };
+                    let v0 = device.new_depth_stencil_state(&base_dsd)?;
+                    let mut d1 = base_dsd;
+                    d1.depth_write_enabled = false;
+                    let v1 = device.new_depth_stencil_state(&d1)?;
+                    let mut d2 = base_dsd;
+                    d2.front_face.write_mask = 0;
+                    d2.back_face.write_mask = 0;
+                    let v2 = device.new_depth_stencil_state(&d2)?;
+                    let mut d3 = d2;
+                    d3.depth_write_enabled = false;
+                    let v3 = device.new_depth_stencil_state(&d3)?;
+                    (Some(v0.clone()), [Some(v0), Some(v1), Some(v2), Some(v3)])
+                } else {
+                    (None, [None, None, None, None])
                 };
-                let dsd = Mt4DepthStencilDesc {
-                    depth_compare_function: if args.depth_enable != 0 {
-                        d3d12_cmp_to_mt4(args.depth_func) as u32
-                    } else {
-                        mt4_hal::Mt4CompareFunction::Always as u32
-                    },
-                    depth_write_enabled: args.depth_enable != 0 && args.depth_write_mask != 0,
-                    stencil_enabled: args.stencil_enable != 0,
-                    front_face: op_desc,
-                    back_face: op_desc,
-                };
-                Some(device.new_depth_stencil_state(&dsd)?)
-            } else {
-                None
-            };
 
             Ok(Arc::new(PipelineState::Graphics(GraphicsPipelineData {
                 pso,
+                so_compute_pso,
+                so_strides,
+                so_rasterized_stream: args.so_rasterized_stream,
+                ib_strip_cut_value: args.ib_strip_cut_value,
                 depth_stencil_state,
+                depth_stencil_variants,
                 cull_mode: d3d12_cull_to_mt4(args.cull_mode),
                 fill_mode: d3d12_fill_to_mt4(args.fill_mode),
                 winding: if args.front_counter_clockwise != 0 {
@@ -789,6 +1113,7 @@ impl PsoCache {
                     mt4_hal::Mt4DepthClipMode::Clamp
                 },
                 sample_count: args.sample_count.max(1),
+                dual_source_blending,
                 rtv_formats,
                 root_signature: root_sig,
             })))
@@ -1197,6 +1522,14 @@ kernel void sf_kernel(device uint *buf [[buffer(0)]], uint id [[thread_position_
             stencil_write_mask: 0xff,
             has_stream_output: 0,
             _pad_st: [0; 1],
+            front_stencil_fail_op: 1,
+            front_stencil_depth_fail_op: 1,
+            front_stencil_pass_op: 1,
+            front_stencil_func: 8,
+            back_stencil_fail_op: 1,
+            back_stencil_depth_fail_op: 1,
+            back_stencil_pass_op: 1,
+            back_stencil_func: 8,
             blend_enable: [0; 8],
             src_blend: [2; 8],
             dst_blend: [1; 8],
@@ -1205,6 +1538,12 @@ kernel void sf_kernel(device uint *buf [[buffer(0)]], uint id [[thread_position_
             dst_blend_alpha: [1; 8],
             blend_op_alpha: [1; 8],
             render_target_write_mask: [0x0f; 8],
+            so_entries_ptr: core::ptr::null(),
+            num_so_entries: 0,
+            so_num_strides: 0,
+            so_strides: [0; 4],
+            so_rasterized_stream: 0,
+            ib_strip_cut_value: 0,
             out_pso: 0,
         }
     }

@@ -1,4 +1,33 @@
-//! Clean-room, zero-LLVM, pure-Rust DXBC Shader Model 4.0/5.0/5.1 to MSL 4 translator.
+//! Clean-room, zero-LLVM, `#![forbid(unsafe_code)]`, pure-Rust translator from Direct3D
+//! DXBC Shader Model 4.0 / 5.0 / 5.1 (`SHDR` / `SHEX`) bytecode to Apple Metal Shading
+//! Language (MSL 4).
+//!
+//! # Architecture
+//!
+//! - [`container::DxbcContainer`]: Parses the DXBC FourCC container, input/output
+//!   signatures (`ISGN`/`ISG1`, `OSGN`/`OSG5`/`OSG1`), and shader token words.
+//! - [`sm5::Sm5Program`]: Decodes Shader Model 4.0/5.0/5.1 declarations, register spaces,
+//!   ALU, control flow, texture, UAV, atomic, and sync instructions.
+//! - [`msl::emit_msl`]: Emits MSL 4 source targeting the Metal 4 bindless argument-buffer
+//!   ABI (`[[buffer(2)]]` top-level root argument buffer + 24-byte descriptor entries).
+//!
+//! # Quick Start
+//!
+//! ```rust
+//! use mt4_dxbc::{DxbcContainer, DxbcError, RootBindingPlan, translate_dxbc_to_msl};
+//!
+//! // Malformed blobs return a structured error without panicking.
+//! let err = translate_dxbc_to_msl(b"NOT_DXBC", &RootBindingPlan::default()).unwrap_err();
+//! assert!(matches!(err, DxbcError::InvalidContainer(_)));
+//! assert!(DxbcContainer::parse(b"short").is_err());
+//! ```
+//!
+//! A standalone CLI binary (`dxbc2msl`) is included in this crate:
+//!
+//! ```text
+//! cargo run -p mt4-dxbc --bin dxbc2msl -- shader.dxbc --inspect
+//! cargo run -p mt4-dxbc --bin dxbc2msl -- shader.dxbc -o shader.msl
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -71,11 +100,76 @@ pub struct DxbcStageInAttr {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamOutputEntry {
+    pub semantic_name: String,
+    pub stream: u32,
+    pub semantic_index: u32,
+    pub start_component: u8,
+    pub component_count: u8,
+    pub output_slot: u8,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamOutputVertexElem {
+    pub semantic_name: String,
+    pub semantic_index: u32,
+    pub format: u32,
+    pub input_slot: u32,
+    pub byte_offset: u32,
+    pub per_instance: bool,
+    pub step_rate: u32,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StreamOutputPlan {
+    pub entries: Vec<StreamOutputEntry>,
+    pub strides: [u32; 4],
+    pub input_elements: Vec<StreamOutputVertexElem>,
+}
+
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum RtvFormatClass {
+    #[default]
+    Auto,
+    Float,
+    Uint,
+    Sint,
+    Unused,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StageOutputVar {
+    pub user_tag: String,
+    pub format_class: RtvFormatClass,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PixelShaderOptions {
+    pub rtv_formats: [RtvFormatClass; 8],
+    pub sample_count: u32,
+    pub vs_outputs: Option<Vec<StageOutputVar>>,
+    pub dual_source_blending: bool,
+}
+
+impl Default for PixelShaderOptions {
+    fn default() -> Self {
+        Self {
+            rtv_formats: [RtvFormatClass::Auto; 8],
+            sample_count: 1,
+            vs_outputs: None,
+            dual_source_blending: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DxbcTranslation {
     pub msl_source: String,
     pub entry_point: String,
+    pub so_entry_point: Option<String>,
     pub stage: ShaderStage,
     pub stage_in_attributes: Vec<DxbcStageInAttr>,
+    pub stage_out_vars: Vec<StageOutputVar>,
     pub threads_per_threadgroup: [u32; 3],
 }
 
@@ -113,7 +207,28 @@ pub fn translate_dxbc_to_msl(
     bytes: &[u8],
     root_plan: &RootBindingPlan,
 ) -> Result<DxbcTranslation, DxbcError> {
+    translate_dxbc_to_msl_with_so(bytes, root_plan, None)
+}
+
+/// Translates a DXBC container blob into MSL 4 source, optionally emitting a compute
+/// StreamOutput entry point (`main_vs_so`) alongside `main_vs` for vertex shaders.
+pub fn translate_dxbc_to_msl_with_so(
+    bytes: &[u8],
+    root_plan: &RootBindingPlan,
+    so_plan: Option<&StreamOutputPlan>,
+) -> Result<DxbcTranslation, DxbcError> {
+    translate_dxbc_to_msl_with_options(bytes, root_plan, so_plan, None)
+}
+
+/// Translates a DXBC container blob into MSL 4 source with optional StreamOutput and
+/// pixel-shader pipeline specialization (RTV format classes, sample count, VS outputs).
+pub fn translate_dxbc_to_msl_with_options(
+    bytes: &[u8],
+    root_plan: &RootBindingPlan,
+    so_plan: Option<&StreamOutputPlan>,
+    ps_opts: Option<&PixelShaderOptions>,
+) -> Result<DxbcTranslation, DxbcError> {
     let container = DxbcContainer::parse(bytes)?;
     let program = Sm5Program::decode(container.shader_words())?;
-    msl::emit_msl(&container, &program, root_plan)
+    msl::emit_msl(&container, &program, root_plan, so_plan, ps_opts)
 }

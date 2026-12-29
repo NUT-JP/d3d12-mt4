@@ -102,7 +102,7 @@ fn empty_view_args(device: u64, kind: u32) -> UnixCreateViewArgs {
         sampler_min_lod: 0.0,
         sampler_max_lod: 1000.0,
         sampler_border_color: [0.0; 4],
-        _pad: 0,
+        dsv_flags: 0,
     }
 }
 
@@ -601,7 +601,9 @@ fn scissor_overflow() {
             &CmdClearRenderTargetView {
                 rtv_handle: rtv_cpu,
                 color: [0.0; 4],
-            },
+                rect_count: 0,
+                _pad_rect: 0,
+        },
         );
         assert!(
             matches!(
@@ -1296,6 +1298,14 @@ fragment float4 fs_col(constant Color &c [[buffer(0)]]) { return c.rgba; }
                 stencil_write_mask: 0xff,
                 has_stream_output: 0,
                 _pad_st: [0; 1],
+                front_stencil_fail_op: 1,
+                front_stencil_depth_fail_op: 1,
+                front_stencil_pass_op: 1,
+                front_stencil_func: 8,
+                back_stencil_fail_op: 1,
+                back_stencil_depth_fail_op: 1,
+                back_stencil_pass_op: 1,
+                back_stencil_func: 8,
                 blend_enable: [0; 8],
                 src_blend: [2; 8],
                 dst_blend: [1; 8],
@@ -1304,6 +1314,12 @@ fragment float4 fs_col(constant Color &c [[buffer(0)]]) { return c.rgba; }
                 dst_blend_alpha: [1; 8],
                 blend_op_alpha: [1; 8],
                 render_target_write_mask: [0x0f; 8],
+                so_entries_ptr: core::ptr::null(),
+                num_so_entries: 0,
+                so_num_strides: 0,
+                so_strides: [0; 4],
+                so_rasterized_stream: 0,
+                ib_strip_cut_value: 0,
                 out_pso: 0,
             },
         )
@@ -1324,6 +1340,8 @@ fragment float4 fs_col(constant Color &c [[buffer(0)]]) { return c.rgba; }
         &CmdClearRenderTargetView {
             rtv_handle: rtv_slice0,
             color: [0.0, 0.0, 0.0, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1380,6 +1398,8 @@ fragment float4 fs_col(constant Color &c [[buffer(0)]]) { return c.rgba; }
         &CmdClearRenderTargetView {
             rtv_handle: rtv_slice1,
             color: [0.0, 0.0, 0.0, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -2593,6 +2613,14 @@ fragment float4 fs_col(constant Color &c [[buffer(0)]]) { return c.rgba; }
                 stencil_write_mask: 0xff,
                 has_stream_output: 0,
                 _pad_st: [0; 1],
+                front_stencil_fail_op: 1,
+                front_stencil_depth_fail_op: 1,
+                front_stencil_pass_op: 1,
+                front_stencil_func: 8,
+                back_stencil_fail_op: 1,
+                back_stencil_depth_fail_op: 1,
+                back_stencil_pass_op: 1,
+                back_stencil_func: 8,
                 blend_enable: [0; 8],
                 src_blend: [2; 8],
                 dst_blend: [1; 8],
@@ -2601,6 +2629,12 @@ fragment float4 fs_col(constant Color &c [[buffer(0)]]) { return c.rgba; }
                 dst_blend_alpha: [1; 8],
                 blend_op_alpha: [1; 8],
                 render_target_write_mask: [0x0f; 8],
+                so_entries_ptr: core::ptr::null(),
+                num_so_entries: 0,
+                so_num_strides: 0,
+                so_strides: [0; 4],
+                so_rasterized_stream: 0,
+                ib_strip_cut_value: 0,
                 out_pso: 0,
             },
         )
@@ -2617,6 +2651,8 @@ fragment float4 fs_col(constant Color &c [[buffer(0)]]) { return c.rgba; }
         &CmdClearRenderTargetView {
             rtv_handle: rtv_slice1,
             color: [0.0, 0.0, 0.0, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -2711,6 +2747,8 @@ fragment float4 fs_col(constant Color &c [[buffer(0)]]) { return c.rgba; }
         &CmdClearRenderTargetView {
             rtv_handle: rtv_slice1,
             color: [0.0, 0.0, 0.0, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -2784,6 +2822,8 @@ fragment float4 fs_col(constant Color &c [[buffer(0)]]) { return c.rgba; }
         &CmdClearRenderTargetView {
             rtv_handle: rtv_slice1,
             color: [0.0, 0.0, 0.0, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -3011,7 +3051,7 @@ fn sparse_mrt_null_rtv_and_uav_counter_validation_and_tex3d_view() {
             sampler_min_lod: 0.0,
             sampler_max_lod: f32::MAX,
             sampler_border_color: [0.0; 4],
-            _pad: 0,
+            dsv_flags: 0,
         };
         assert_eq!(
             unsafe { call_op(&engine, Mt4UnixOp::CreateView, &mut va) },
@@ -3059,7 +3099,7 @@ fn sparse_mrt_null_rtv_and_uav_counter_validation_and_tex3d_view() {
         sampler_min_lod: 0.0,
         sampler_max_lod: f32::MAX,
         sampler_border_color: [0.0; 4],
-        _pad: 0,
+        dsv_flags: 0,
     };
     assert_eq!(
         unsafe { call_op(&engine, Mt4UnixOp::CreateView, &mut uav3d) },
@@ -3115,7 +3155,7 @@ fn sparse_mrt_null_rtv_and_uav_counter_validation_and_tex3d_view() {
             sampler_min_lod: 0.0,
             sampler_max_lod: f32::MAX,
             sampler_border_color: [0.0; 4],
-            _pad: 0,
+            dsv_flags: 0,
         };
         assert_eq!(unsafe { call_op(&engine, Mt4UnixOp::CreateView, &mut va) }, 0);
     }
@@ -3170,6 +3210,14 @@ fn sparse_mrt_null_rtv_and_uav_counter_validation_and_tex3d_view() {
                 stencil_write_mask: 0,
                 has_stream_output: 0,
                 _pad_st: [0],
+                front_stencil_fail_op: 1,
+                front_stencil_depth_fail_op: 1,
+                front_stencil_pass_op: 1,
+                front_stencil_func: 8,
+                back_stencil_fail_op: 1,
+                back_stencil_depth_fail_op: 1,
+                back_stencil_pass_op: 1,
+                back_stencil_func: 8,
                 blend_enable: [0; 8],
                 src_blend: [2; 8],
                 dst_blend: [1; 8],
@@ -3178,6 +3226,12 @@ fn sparse_mrt_null_rtv_and_uav_counter_validation_and_tex3d_view() {
                 dst_blend_alpha: [1; 8],
                 blend_op_alpha: [1; 8],
                 render_target_write_mask: [0xF; 8],
+                so_entries_ptr: core::ptr::null(),
+                num_so_entries: 0,
+                so_num_strides: 0,
+                so_strides: [0; 4],
+                so_rasterized_stream: 0,
+                ib_strip_cut_value: 0,
                 out_pso: 0,
             },
         )
@@ -3190,6 +3244,8 @@ fn sparse_mrt_null_rtv_and_uav_counter_validation_and_tex3d_view() {
         &CmdClearRenderTargetView {
             rtv_handle: rtv1_valid,
             color: [0.0, 0.0, 1.0, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -3270,4 +3326,680 @@ fn sparse_mrt_null_rtv_and_uav_counter_validation_and_tex3d_view() {
 
     let px = unsafe { core::slice::from_raw_parts(rb_cpu as *const u8, 4) };
     assert_eq!(px, &[0, 255, 0, 255], "SV_Target1 green must land in rt1");
+}
+
+fn build_so_add_rc_vs_dxbc() -> Vec<u8> {
+    let make_sig = |elems: &[(&str, u32, u32, u32, u32, u8, u8)]| -> Vec<u8> {
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&(elems.len() as u32).to_le_bytes());
+        chunk.extend_from_slice(&8u32.to_le_bytes());
+        chunk.resize(8 + elems.len() * 24, 0);
+        for (i, &(name, sem_idx, sv, comp_ty, reg, mask, rw_mask)) in elems.iter().enumerate() {
+            let name_off = chunk.len() as u32;
+            chunk.extend_from_slice(name.as_bytes());
+            chunk.push(0);
+            let base = 8 + i * 24;
+            chunk[base..base + 4].copy_from_slice(&name_off.to_le_bytes());
+            chunk[base + 4..base + 8].copy_from_slice(&sem_idx.to_le_bytes());
+            chunk[base + 8..base + 12].copy_from_slice(&sv.to_le_bytes());
+            chunk[base + 12..base + 16].copy_from_slice(&comp_ty.to_le_bytes());
+            chunk[base + 16..base + 20].copy_from_slice(&reg.to_le_bytes());
+            let mw = (mask as u32) | ((rw_mask as u32) << 8);
+            chunk[base + 20..base + 24].copy_from_slice(&mw.to_le_bytes());
+        }
+        chunk
+    };
+    let op = |raw: u32, len: u32| -> u32 { (len << 24) | raw };
+    let op1d = |kind: u32, idx: u32, sel_mode: u32, sel: u32| -> [u32; 2] {
+        [
+            2 | ((sel_mode & 3) << 2)
+                | ((sel & 0xFF) << 4)
+                | ((kind & 0xFF) << 12)
+                | (1 << 20),
+            idx,
+        ]
+    };
+    let op2d = |kind: u32, i0: u32, i1: u32, sel_mode: u32, sel: u32| -> [u32; 3] {
+        [
+            2 | ((sel_mode & 3) << 2)
+                | ((sel & 0xFF) << 4)
+                | ((kind & 0xFF) << 12)
+                | (2 << 20),
+            i0,
+            i1,
+        ]
+    };
+
+    let isgn = make_sig(&[("POSITION", 0, 0, 3, 0, 0xF, 0xF)]);
+    let osgn = make_sig(&[("SV_Position", 0, 1, 3, 0, 0xF, 0x0)]);
+    let mut words = vec![0x0001_0050u32, 0];
+    // dcl_constantbuffer cb0[1], immediateIndexed
+    words.push(op(89, 4));
+    words.extend_from_slice(&op2d(8, 0, 1, 1, 0xE4));
+    // add o0.xyzw, v0.xyzw, cb0[0].xyzw
+    words.push(op(0, 8));
+    words.extend_from_slice(&op1d(2, 0, 0, 0xF));
+    words.extend_from_slice(&op1d(1, 0, 1, 0xE4));
+    words.extend_from_slice(&op2d(8, 0, 0, 1, 0xE4));
+    // ret
+    words.push(op(62, 1));
+    words[1] = words.len() as u32;
+    let shex: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+    let chunks: [(&[u8; 4], &[u8]); 3] = [(b"ISGN", &isgn), (b"OSGN", &osgn), (b"SHEX", &shex)];
+    let mut out = vec![0u8; 32 + chunks.len() * 4];
+    out[0..4].copy_from_slice(b"DXBC");
+    out[20..24].copy_from_slice(&1u32.to_le_bytes());
+    out[28..32].copy_from_slice(&(chunks.len() as u32).to_le_bytes());
+    let mut offs = Vec::new();
+    for (fcc, data) in chunks {
+        offs.push(out.len() as u32);
+        out.extend_from_slice(fcc);
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    let total = out.len() as u32;
+    out[24..28].copy_from_slice(&total.to_le_bytes());
+    for (i, off) in offs.iter().enumerate() {
+        out[32 + i * 4..36 + i * 4].copy_from_slice(&off.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn stream_output_direct_and_execute_indirect_gpu() {
+    let engine = Mt4Engine::new();
+    let dev = engine.create_device().unwrap();
+    let queue = engine.create_command_queue(dev, 0, 0, 0).unwrap();
+    let alloc = engine.create_command_allocator(dev, 0).unwrap();
+    let fence = engine.create_fence(dev, 0, 0).unwrap();
+
+    let rs_layout = RootSignatureLayout {
+        params: vec![RootParameter::Constants32Bit {
+            shader_register: 0,
+            register_space: 0,
+            num_32bit_values: 4,
+            visibility: 0,
+        }],
+        static_samplers: vec![],
+        flags: 0x41, // ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT | ALLOW_STREAM_OUTPUT
+    };
+    let rs_blob = serialize_v1_rts0(&rs_layout);
+    let rs = engine.create_root_signature(dev, &rs_blob).unwrap();
+    let vs = build_so_add_rc_vs_dxbc();
+
+    let mut pos_elem = InputElementWire {
+        semantic_name: [0u8; 64],
+        semantic_index: 0,
+        format: 2, // DXGI_FORMAT_R32G32B32A32_FLOAT
+        input_slot: 0,
+        aligned_byte_offset: 0,
+        input_slot_class: 0,
+        instance_data_step_rate: 0,
+    };
+    pos_elem.semantic_name[..8].copy_from_slice(b"POSITION");
+
+    let mut so_entry = SoDeclarationEntryWire {
+        semantic_name: [0u8; 64],
+        stream: 0,
+        semantic_index: 0,
+        start_component: 0,
+        component_count: 4,
+        output_slot: 0,
+        _pad: 0,
+    };
+    so_entry.semantic_name[..11].copy_from_slice(b"SV_Position");
+
+    let pso = engine
+        .create_graphics_pipeline_state_with_so(
+            dev,
+            rs,
+            &vs,
+            None,
+            &[pos_elem],
+            &[so_entry],
+            &UnixCreateGraphicsPipelineStateArgs {
+                device: dev.raw(),
+                root_signature: rs.raw(),
+                vs_ptr: vs.as_ptr(),
+                vs_len: vs.len() as u32,
+                _pad_vs: 0,
+                ps_ptr: core::ptr::null(),
+                ps_len: 0,
+                _pad_ps: 0,
+                input_elements_ptr: &pos_elem,
+                num_input_elements: 1,
+                primitive_topology_type: 1, // POINT
+                num_render_targets: 0,
+                dsv_format: 0,
+                rtv_formats: [0; 8],
+                sample_count: 1,
+                sample_quality: 0,
+                sample_mask: u32::MAX,
+                cull_mode: 1,
+                fill_mode: 3,
+                front_counter_clockwise: 0,
+                depth_clip_enable: 1,
+                depth_enable: 0,
+                depth_write_mask: 0,
+                depth_func: 2,
+                stencil_enable: 0,
+                stencil_read_mask: 0,
+                stencil_write_mask: 0,
+                has_stream_output: 1,
+                _pad_st: [0],
+                front_stencil_fail_op: 1,
+                front_stencil_depth_fail_op: 1,
+                front_stencil_pass_op: 1,
+                front_stencil_func: 8,
+                back_stencil_fail_op: 1,
+                back_stencil_depth_fail_op: 1,
+                back_stencil_pass_op: 1,
+                back_stencil_func: 8,
+                blend_enable: [0; 8],
+                src_blend: [2; 8],
+                dst_blend: [1; 8],
+                blend_op: [1; 8],
+                src_blend_alpha: [2; 8],
+                dst_blend_alpha: [1; 8],
+                blend_op_alpha: [1; 8],
+                render_target_write_mask: [0xF; 8],
+                so_entries_ptr: &so_entry,
+                num_so_entries: 1,
+                so_num_strides: 1,
+                so_strides: [16, 0, 0, 0],
+                so_rasterized_stream: 0xFFFF_FFFF,
+                ib_strip_cut_value: 0,
+                out_pso: 0,
+            },
+        )
+        .unwrap();
+
+    // CommandSignature: [Constant(param=0, offset=1, num=1), Draw]
+    let sig_args = [
+        IndirectArgumentWire {
+            arg_type: 5, // D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT
+            u0: 0,
+            u1: 1,
+            u2: 1,
+        },
+        IndirectArgumentWire {
+            arg_type: 0, // D3D12_INDIRECT_ARGUMENT_TYPE_DRAW
+            u0: 0,
+            u1: 0,
+            u2: 0,
+        },
+    ];
+    let mut csig_args = UnixCreateCommandSignatureArgs {
+        device: dev.raw(),
+        root_signature: rs.raw(),
+        args_ptr: sig_args.as_ptr(),
+        byte_stride: 20,
+        num_arguments: 2,
+        node_mask: 0,
+        _pad: 0,
+        out_cmd_sig: 0,
+    };
+    assert_eq!(
+        unsafe { call_op(&engine, Mt4UnixOp::CreateCommandSignature, &mut csig_args) },
+        STATUS_SUCCESS
+    );
+
+    let (vb, vb_va, vb_cpu) = engine
+        .create_committed_resource(&make_buffer_args(dev.raw(), D3D12_HEAP_TYPE_UPLOAD, 0, 256))
+        .unwrap();
+    let verts: [[f32; 4]; 2] = [[1.0, 2.0, 3.0, 4.0], [10.0, 20.0, 30.0, 40.0]];
+    unsafe {
+        core::ptr::copy_nonoverlapping(verts.as_ptr() as *const u8, vb_cpu as *mut u8, 32);
+    }
+
+    let (arg_buf, _, arg_cpu) = engine
+        .create_committed_resource(&make_buffer_args(dev.raw(), D3D12_HEAP_TYPE_UPLOAD, 0, 256))
+        .unwrap();
+    let ind_words: [u32; 5] = [500.0f32.to_bits(), 2, 1, 0, 0];
+    unsafe {
+        core::ptr::copy_nonoverlapping(ind_words.as_ptr() as *const u8, arg_cpu as *mut u8, 20);
+    }
+
+    // SO output buffer: [0..8] = BufferFilledSizeLocation (uint64), [16..256] = vertex data
+    let (so_buf, so_va, _) = engine
+        .create_committed_resource(&make_buffer_args(
+            dev.raw(),
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            256,
+        ))
+        .unwrap();
+    let (zero_buf, _, zero_cpu) = engine
+        .create_committed_resource(&make_buffer_args(dev.raw(), D3D12_HEAP_TYPE_UPLOAD, 0, 256))
+        .unwrap();
+    unsafe {
+        core::ptr::write_bytes(zero_cpu as *mut u8, 0, 256);
+    }
+    let (rb_buf, _, rb_cpu) = engine
+        .create_committed_resource(&make_buffer_args(
+            dev.raw(),
+            D3D12_HEAP_TYPE_READBACK,
+            0,
+            256,
+        ))
+        .unwrap();
+
+    let mut pod = Vec::new();
+    push_cmd(
+        &mut pod,
+        CmdOp::CopyBufferRegion,
+        &CmdCopyBufferRegion {
+            dst: so_buf.raw(),
+            dst_off: 0,
+            src: zero_buf.raw(),
+            src_off: 0,
+            num_bytes: 256,
+        },
+    );
+    push_cmd_tail(
+        &mut pod,
+        CmdOp::ResourceBarrier,
+        &CmdResourceBarrier {
+            count: 1,
+            _pad: 0,
+        },
+        &[LegacyBarrierWire {
+            kind: 0,
+            flags: 0,
+            resource: so_buf.raw(),
+            resource_after: 0,
+            subresource: u32::MAX,
+            state_before: 1024, // COPY_DEST
+            state_after: 256,   // STREAM_OUT
+            _pad: 0,
+        }],
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::SetGraphicsRootSignature,
+        &CmdSetHandle { handle: rs.raw() },
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::SetPipelineState,
+        &CmdSetHandle { handle: pso.raw() },
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::IaSetPrimitiveTopology,
+        &CmdIaSetPrimitiveTopology {
+            topology: 1, // POINTLIST
+            _pad: 0,
+        },
+    );
+    push_cmd_tail(
+        &mut pod,
+        CmdOp::IaSetVertexBuffers,
+        &CmdIaSetVertexBuffers {
+            start_slot: 0,
+            num_views: 1,
+        },
+        &[VertexBufferViewWire {
+            gpu_va: vb_va,
+            size_bytes: 32,
+            stride_bytes: 16,
+        }],
+    );
+    let mut so_views = [StreamOutputViewWire {
+        buffer_location: 0,
+        size_in_bytes: 0,
+        buffer_filled_size_location: 0,
+    }; 4];
+    so_views[0] = StreamOutputViewWire {
+        buffer_location: so_va + 16,
+        size_in_bytes: 240,
+        buffer_filled_size_location: so_va,
+    };
+    push_cmd(
+        &mut pod,
+        CmdOp::SoSetTargets,
+        &CmdSoSetTargets {
+            start_slot: 0,
+            num_views: 1,
+            views: so_views,
+        },
+    );
+    push_cmd_tail(
+        &mut pod,
+        CmdOp::SetGraphicsRoot32BitConstants,
+        &CmdSetRoot32BitConstants {
+            root_param: 0,
+            num_32bit: 4,
+            dest_offset: 0,
+            _pad: 0,
+        },
+        &[
+            100.0f32.to_bits(),
+            200.0f32.to_bits(),
+            300.0f32.to_bits(),
+            400.0f32.to_bits(),
+        ],
+    );
+    // 1. Direct draw (2 verts)
+    push_cmd(
+        &mut pod,
+        CmdOp::DrawInstanced,
+        &CmdDrawInstanced {
+            vertex_count: 2,
+            instance_count: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        },
+    );
+    // 2. Indirect draw overriding rc[1] = 500.0 (2 verts)
+    push_cmd(
+        &mut pod,
+        CmdOp::ExecuteIndirect,
+        &CmdExecuteIndirect {
+            cmd_sig_handle: csig_args.out_cmd_sig,
+            max_count: 1,
+            _pad: 0,
+            arg_buf: arg_buf.raw(),
+            arg_off: 0,
+            count_buf: 0,
+            count_off: 0,
+        },
+    );
+    // 3. Post-ExecuteIndirect direct draw (1 vert): rc[1] must be reset to 0.0
+    push_cmd(
+        &mut pod,
+        CmdOp::DrawInstanced,
+        &CmdDrawInstanced {
+            vertex_count: 1,
+            instance_count: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        },
+    );
+    push_cmd_tail(
+        &mut pod,
+        CmdOp::ResourceBarrier,
+        &CmdResourceBarrier {
+            count: 1,
+            _pad: 0,
+        },
+        &[LegacyBarrierWire {
+            kind: 0,
+            flags: 0,
+            resource: so_buf.raw(),
+            resource_after: 0,
+            subresource: u32::MAX,
+            state_before: 256,  // STREAM_OUT
+            state_after: 2048,  // COPY_SOURCE
+            _pad: 0,
+        }],
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::CopyBufferRegion,
+        &CmdCopyBufferRegion {
+            dst: rb_buf.raw(),
+            dst_off: 0,
+            src: so_buf.raw(),
+            src_off: 0,
+            num_bytes: 256,
+        },
+    );
+
+    let list = engine
+        .create_command_list(dev, 0, alloc, Handle::null())
+        .unwrap();
+    engine.close_command_list(list, &[&pod]).unwrap();
+    engine.execute_command_lists(queue, &[list]).unwrap();
+    engine.queue_signal(queue, fence, 1).unwrap();
+    assert!(engine.wait_for_fence(fence, 1, 5_000).unwrap());
+
+    let filled = unsafe { *(rb_cpu as *const u64) };
+    assert_eq!(filled, 5 * 16, "SO BufferFilledSizeLocation must equal 80 bytes");
+    let out_verts = unsafe { core::slice::from_raw_parts((rb_cpu + 16) as *const [f32; 4], 5) };
+    assert_eq!(out_verts[0], [101.0, 202.0, 303.0, 404.0]);
+    assert_eq!(out_verts[1], [110.0, 220.0, 330.0, 440.0]);
+    assert_eq!(out_verts[2], [101.0, 502.0, 303.0, 404.0]);
+    assert_eq!(out_verts[3], [110.0, 520.0, 330.0, 440.0]);
+    assert_eq!(
+        out_verts[4],
+        [101.0, 2.0, 303.0, 404.0],
+        "post-ExecuteIndirect draw must observe rc[1] reset to 0"
+    );
+    let _ = vb;
+}
+
+#[test]
+fn wave5_rect_clear_float16_clamp_write_buf_imm_and_zero_dispatch_gpu() {
+    let engine = Mt4Engine::new();
+    let dev = engine.create_device().unwrap();
+    let queue = engine.create_command_queue(dev, 0, 0, 0).unwrap();
+    let alloc = engine.create_command_allocator(dev, 0).unwrap();
+    let fence = engine.create_fence(dev, 0, 0).unwrap();
+
+    // 1. RG16F (DXGI_FORMAT_R16G16_FLOAT = 34) texture: clear to [FLT_MAX, -FLT_MAX] then
+    //    sub-rect clear [2..4, 2..4] to [1.0, -2.0] and verify both regions.
+    let (rt_tex, _, _) = engine
+        .create_committed_resource(&make_tex2d_args(
+            dev.raw(),
+            34,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            4,
+            4,
+            1,
+        ))
+        .unwrap();
+    let (_rtv_heap, rtv_cpu, _, _) = engine
+        .create_descriptor_heap(dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, 0)
+        .unwrap();
+    let mut rtv_view = empty_view_args(dev.raw(), VIEW_KIND_RTV);
+    rtv_view.resource = rt_tex.raw();
+    rtv_view.format = 34;
+    rtv_view.dest_cpu_ptr = rtv_cpu;
+    rtv_view.view_dimension = 4;
+    engine.create_view(&rtv_view).unwrap();
+
+    // 2. Destination buffer for WriteBufferImmediate + readback buffer for texture & buffer.
+    let (wbi_buf, wbi_va, _) = engine
+        .create_committed_resource(&make_buffer_args(dev.raw(), D3D12_HEAP_TYPE_DEFAULT, 0, 256))
+        .unwrap();
+    let (rb_wbi, _, rb_wbi_cpu) = engine
+        .create_committed_resource(&make_buffer_args(dev.raw(), D3D12_HEAP_TYPE_READBACK, 0, 256))
+        .unwrap();
+    let (rb_tex, _, rb_tex_cpu) = engine
+        .create_committed_resource(&make_buffer_args(
+            dev.raw(),
+            D3D12_HEAP_TYPE_READBACK,
+            0,
+            4096,
+        ))
+        .unwrap();
+
+    let mut pod = Vec::new();
+    // Full clear RG16F with [FLT_MAX, -FLT_MAX] -> must clamp to [65504.0, -65504.0] (0xfbff7bff).
+    push_cmd(
+        &mut pod,
+        CmdOp::ClearRenderTargetView,
+        &CmdClearRenderTargetView {
+            rtv_handle: rtv_cpu,
+            color: [f32::MAX, -f32::MAX, 0.0, 0.0],
+            rect_count: 0,
+            _pad_rect: 0,
+        },
+    );
+    // Sub-rect clear [2..4, 2..4] with [1.0, -2.0] -> 0xc0003c00, leaving [0, 0] untouched.
+    push_cmd_tail(
+        &mut pod,
+        CmdOp::ClearRenderTargetView,
+        &CmdClearRenderTargetView {
+            rtv_handle: rtv_cpu,
+            color: [1.0, -2.0, 0.0, 0.0],
+            rect_count: 1,
+            _pad_rect: 0,
+        },
+        &[ScissorWire {
+            left: 2,
+            top: 2,
+            right: 4,
+            bottom: 4,
+        }],
+    );
+    // Zero-threadgroup Dispatch must be a clean no-op without Metal validation error.
+    let noop_rs_blob = serialize_v1_rts0(&RootSignatureLayout {
+        params: Vec::new(),
+        static_samplers: Vec::new(),
+        flags: 0,
+    });
+    let noop_rs = engine.create_root_signature(dev, &noop_rs_blob).unwrap();
+    let noop_cs_blob = encode_mt4m("cs_zero_noop", "kernel void cs_zero_noop() {}");
+    let noop_cs_pso = engine
+        .create_compute_pipeline_state(
+            dev,
+            noop_rs,
+            &noop_cs_blob,
+            &UnixCreateComputePipelineStateArgs {
+                device: dev.raw(),
+                root_signature: noop_rs.raw(),
+                cs_ptr: noop_cs_blob.as_ptr(),
+                cs_len: noop_cs_blob.len() as u32,
+                node_mask: 0,
+                out_pso: 0,
+            },
+        )
+        .unwrap();
+    push_cmd(
+        &mut pod,
+        CmdOp::SetComputeRootSignature,
+        &CmdSetHandle {
+            handle: noop_rs.raw(),
+        },
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::SetPipelineState,
+        &CmdSetHandle {
+            handle: noop_cs_pso.raw(),
+        },
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::Dispatch,
+        &CmdDispatch {
+            x: 0,
+            y: 1,
+            z: 1,
+            _pad: 0,
+        },
+    );
+    // WriteBufferImmediate writing two dwords at byte offsets 0 and 8.
+    push_cmd_tail(
+        &mut pod,
+        CmdOp::WriteBufferImmediate,
+        &CmdWriteBufferImmediate {
+            count: 2,
+            _pad: 0,
+        },
+        &[
+            WriteBufferImmediateParamWire {
+                dest_gpu_va: wbi_va,
+                value: 0xDEAD_BEEF,
+                mode: 0,
+            },
+            WriteBufferImmediateParamWire {
+                dest_gpu_va: wbi_va + 8,
+                value: 0xCAFE_BABE,
+                mode: 2,
+            },
+        ],
+    );
+    push_cmd_tail(
+        &mut pod,
+        CmdOp::ResourceBarrier,
+        &CmdResourceBarrier { count: 2, _pad: 0 },
+        &[
+            LegacyBarrierWire {
+                kind: 0,
+                flags: 0,
+                resource: rt_tex.raw(),
+                resource_after: 0,
+                subresource: 0,
+                state_before: 0x4,
+                state_after: 0x800,
+                _pad: 0,
+            },
+            LegacyBarrierWire {
+                kind: 0,
+                flags: 0,
+                resource: wbi_buf.raw(),
+                resource_after: 0,
+                subresource: u32::MAX,
+                state_before: 0x400,
+                state_after: 0x800,
+                _pad: 0,
+            },
+        ],
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::CopyTextureRegion,
+        &CmdCopyTextureRegion {
+            dst: rb_tex.raw(),
+            src: rt_tex.raw(),
+            dst_subresource: 0,
+            src_subresource: 0,
+            dst_x: 0,
+            dst_y: 0,
+            dst_z: 0,
+            src_x: 0,
+            src_y: 0,
+            src_z: 0,
+            width: 4,
+            height: 4,
+            depth: 1,
+            has_src_box: 0,
+            dst_kind: TEXTURE_COPY_PLACED_FOOTPRINT,
+            src_kind: TEXTURE_COPY_SUBRESOURCE_INDEX,
+            footprint_offset: 0,
+            footprint_row_pitch: 256,
+            footprint_format: 34,
+            footprint_width: 4,
+            footprint_height: 4,
+            footprint_depth: 1,
+            _pad_end: 0,
+        },
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::CopyBufferRegion,
+        &CmdCopyBufferRegion {
+            dst: rb_wbi.raw(),
+            dst_off: 0,
+            src: wbi_buf.raw(),
+            src_off: 0,
+            num_bytes: 16,
+        },
+    );
+
+    let list = engine
+        .create_command_list(dev, 0, alloc, Handle::null())
+        .unwrap();
+    engine.close_command_list(list, &[&pod]).unwrap();
+    engine.execute_command_lists(queue, &[list]).unwrap();
+    engine.queue_signal(queue, fence, 1).unwrap();
+    assert!(engine.wait_for_fence(fence, 1, 5_000).unwrap());
+
+    let tex_bytes = unsafe { core::slice::from_raw_parts(rb_tex_cpu as *const u8, 4 * 256) };
+    let px = |x: usize, y: usize| -> u32 {
+        let off = y * 256 + x * 4;
+        u32::from_le_bytes(tex_bytes[off..off + 4].try_into().unwrap())
+    };
+    assert_eq!(px(0, 0), 0xFBFF_7BFF, "pixel outside sub-rect must keep clamped RG16F clear");
+    assert_eq!(px(1, 3), 0xFBFF_7BFF, "pixel outside sub-rect must keep clamped RG16F clear");
+    assert_eq!(px(2, 2), 0xC000_3C00, "pixel inside sub-rect must observe [1.0, -2.0]");
+    assert_eq!(px(3, 3), 0xC000_3C00, "pixel inside sub-rect must observe [1.0, -2.0]");
+
+    let wbi_words = unsafe { core::slice::from_raw_parts(rb_wbi_cpu as *const u32, 4) };
+    assert_eq!(wbi_words[0], 0xDEAD_BEEF);
+    assert_eq!(wbi_words[2], 0xCAFE_BABE);
 }

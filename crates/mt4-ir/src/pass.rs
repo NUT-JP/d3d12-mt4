@@ -2,8 +2,8 @@
 
 use mt4_wire::{
     CmdCopyBufferRegion, CmdCopyTextureRegion, CmdDispatch, CmdDrawIndexedInstanced,
-    CmdDrawInstanced, CmdExecuteIndirect, CmdResolveQueryData, CmdResolveSubresource, ScissorWire,
-    VertexBufferViewWire, ViewportWire,
+    CmdDrawInstanced, CmdExecuteIndirect, CmdResolveQueryData, CmdResolveSubresource,
+    CmdSoSetTargets, ScissorWire, StreamOutputViewWire, VertexBufferViewWire, ViewportWire,
 };
 
 use crate::barrier::{
@@ -158,6 +158,7 @@ pub struct GraphicsStateSnapshot {
     pub blend_factor: Option<[f32; 4]>,
     pub stencil_ref: Option<u32>,
     pub predication: Option<PredicationState>,
+    pub so_targets: [StreamOutputViewWire; 4],
 }
 
 #[derive(Clone, Debug, Default)]
@@ -204,9 +205,18 @@ pub enum RenderCmd {
     SetBlendFactor([f32; 4]),
     SetStencilRef(u32),
     SetPredication(Option<PredicationState>),
+    SoSetTargets(CmdSoSetTargets),
     PredicatedClearRtv {
         rtv_handle: u64,
         color: [f32; 4],
+        rects: Vec<ScissorWire>,
+    },
+    ClearDsvRect {
+        dsv_handle: u64,
+        flags: u32,
+        depth: f32,
+        stencil: u8,
+        rects: Vec<ScissorWire>,
     },
     DrawInstanced(CmdDrawInstanced),
     DrawIndexedInstanced(CmdDrawIndexedInstanced),
@@ -263,6 +273,7 @@ pub enum ComputeCmd {
         is_float: bool,
         rects: Vec<ScissorWire>,
     },
+    WriteBufferImmediate(Vec<mt4_wire::WriteBufferImmediateParamWire>),
 }
 
 #[derive(Clone, Debug)]
@@ -578,24 +589,47 @@ impl<'a> PassBuilder<'a> {
         s
     }
 
-    fn emit_standalone_rtv_clear(&mut self, rtv_handle: u64, color: [f32; 4]) {
-        let (w, h) = self.ctx.lookup_rtv_extent(rtv_handle).unwrap_or((0, 0));
-        let mut cmds = Vec::new();
-        if let Some((after, before, vis)) = self.pending_after_queue.take() {
-            cmds.push(RenderCmd::Barrier(Mt4Barrier {
+    fn take_after_queue_barrier_for(
+        &mut self,
+        domain: Mt4Stages,
+        default_after: Mt4Stages,
+        default_before: Mt4Stages,
+    ) -> Option<Mt4Barrier> {
+        let (after, before, vis) = self.pending_after_queue.take()?;
+        let domain_before = before & domain;
+        let remaining_before = Mt4Stages(before.0 & !domain.0);
+        if !remaining_before.is_empty() {
+            self.pending_after_queue = Some((after, remaining_before, vis));
+        }
+        if !domain_before.is_empty() || before.is_empty() {
+            Some(Mt4Barrier {
                 scope: BarrierScope::AfterQueue,
                 after_stages: if after.is_empty() {
-                    Mt4Stages::ALL_COMPUTE
+                    default_after
                 } else {
                     after
                 },
-                before_stages: if before.is_empty() {
-                    Mt4Stages::FRAGMENT
+                before_stages: if domain_before.is_empty() {
+                    default_before
                 } else {
-                    before
+                    domain_before
                 },
                 visibility_device: vis,
-            }));
+            })
+        } else {
+            None
+        }
+    }
+
+    fn emit_standalone_rtv_clear(&mut self, rtv_handle: u64, color: [f32; 4]) {
+        let (w, h) = self.ctx.lookup_rtv_extent(rtv_handle).unwrap_or((0, 0));
+        let mut cmds = Vec::new();
+        if let Some(b) = self.take_after_queue_barrier_for(
+            Mt4Stages::ALL_RENDER,
+            Mt4Stages::ALL_COMPUTE,
+            Mt4Stages::FRAGMENT,
+        ) {
+            cmds.push(RenderCmd::Barrier(b));
         }
         let rp = CompiledRenderPass {
             color_attachments: vec![ColorAttachmentIR {
@@ -616,26 +650,22 @@ impl<'a> PassBuilder<'a> {
         let pass_idx = self.passes.len();
         self.record_render_pass_timeline(pass_idx, &rp);
         self.passes.push(CompiledPass::Render(Box::new(rp)));
+        self.record_barrier(
+            Mt4Stages::ALL_RENDER,
+            Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE,
+            true,
+        );
     }
 
     fn emit_standalone_dsv_clear(&mut self, clear: PendingDsvClear) {
         let (w, h) = self.ctx.lookup_dsv_extent(clear.dsv_handle).unwrap_or((0, 0));
         let mut cmds = Vec::new();
-        if let Some((after, before, vis)) = self.pending_after_queue.take() {
-            cmds.push(RenderCmd::Barrier(Mt4Barrier {
-                scope: BarrierScope::AfterQueue,
-                after_stages: if after.is_empty() {
-                    Mt4Stages::ALL_COMPUTE
-                } else {
-                    after
-                },
-                before_stages: if before.is_empty() {
-                    Mt4Stages::FRAGMENT
-                } else {
-                    before
-                },
-                visibility_device: vis,
-            }));
+        if let Some(b) = self.take_after_queue_barrier_for(
+            Mt4Stages::ALL_RENDER,
+            Mt4Stages::ALL_COMPUTE,
+            Mt4Stages::FRAGMENT,
+        ) {
+            cmds.push(RenderCmd::Barrier(b));
         }
         let rp = CompiledRenderPass {
             color_attachments: Vec::new(),
@@ -661,6 +691,11 @@ impl<'a> PassBuilder<'a> {
         let pass_idx = self.passes.len();
         self.record_render_pass_timeline(pass_idx, &rp);
         self.passes.push(CompiledPass::Render(Box::new(rp)));
+        self.record_barrier(
+            Mt4Stages::ALL_RENDER,
+            Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE,
+            true,
+        );
     }
 
     /// Emits any pending clears that cannot fold into an upcoming draw on `current_rtvs`/`current_dsv`.
@@ -687,7 +722,12 @@ impl<'a> PassBuilder<'a> {
         let mut remaining_dsv = Vec::new();
         let dsv_clears = core::mem::take(&mut self.pending_dsv_clears);
         for c in dsv_clears {
-            if self.current_dsv == Some(c.dsv_handle) {
+            let matches_current = self.current_dsv == Some(c.dsv_handle);
+            let aliases_other = self.current_dsv.is_some_and(|cur| {
+                cur != c.dsv_handle
+                    && targets_overlap(self.dsv_key(c.dsv_handle), c.dsv_handle, self.dsv_key(cur), cur)
+            });
+            if matches_current && !aliases_other {
                 remaining_dsv.push(c);
             } else {
                 self.emit_standalone_dsv_clear(c);
@@ -714,21 +754,12 @@ impl<'a> PassBuilder<'a> {
         let (w, h) = self.infer_rt_dims(&rtv_handles, dsv_handle);
 
         let mut cmds = Vec::new();
-        if let Some((after, before, vis)) = self.pending_after_queue.take() {
-            cmds.push(RenderCmd::Barrier(Mt4Barrier {
-                scope: BarrierScope::AfterQueue,
-                after_stages: if after.is_empty() {
-                    Mt4Stages::ALL_COMPUTE
-                } else {
-                    after
-                },
-                before_stages: if before.is_empty() {
-                    Mt4Stages::FRAGMENT
-                } else {
-                    before
-                },
-                visibility_device: vis,
-            }));
+        if let Some(b) = self.take_after_queue_barrier_for(
+            Mt4Stages::ALL_RENDER,
+            Mt4Stages::ALL_COMPUTE,
+            Mt4Stages::FRAGMENT,
+        ) {
+            cmds.push(RenderCmd::Barrier(b));
         }
 
         let color_attachments = rtv_clears
@@ -774,6 +805,11 @@ impl<'a> PassBuilder<'a> {
         let pass_idx = self.passes.len();
         self.record_render_pass_timeline(pass_idx, &rp);
         self.passes.push(CompiledPass::Render(Box::new(rp)));
+        self.record_barrier(
+            Mt4Stages::ALL_RENDER,
+            Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE,
+            true,
+        );
     }
 
     fn infer_rt_dims(&self, rtvs: &[u64], dsv: Option<u64>) -> (u32, u32) {
@@ -895,21 +931,12 @@ impl<'a> PassBuilder<'a> {
         } else {
             self.flush_unmatched_pending_clears();
             let mut rp = self.new_render_pass_from_current();
-            if let Some((after, before, vis)) = self.pending_after_queue.take() {
-                rp.commands.push(RenderCmd::Barrier(Mt4Barrier {
-                    scope: BarrierScope::AfterQueue,
-                    after_stages: if after.is_empty() {
-                        Mt4Stages::ALL_COMPUTE
-                    } else {
-                        after
-                    },
-                    before_stages: if before.is_empty() {
-                        Mt4Stages::ALL_RENDER
-                    } else {
-                        before
-                    },
-                    visibility_device: vis,
-                }));
+            if let Some(b) = self.take_after_queue_barrier_for(
+                Mt4Stages::ALL_RENDER,
+                Mt4Stages::ALL_COMPUTE,
+                Mt4Stages::ALL_RENDER,
+            ) {
+                rp.commands.push(RenderCmd::Barrier(b));
             }
             self.pending_gfx_cmds.clear();
             self.open_render = Some(rp);
@@ -930,21 +957,12 @@ impl<'a> PassBuilder<'a> {
                 initial_state: self.compute_state.clone(),
                 commands: Vec::new(),
             };
-            if let Some((after, before, vis)) = self.pending_after_queue.take() {
-                cp.commands.push(ComputeCmd::Barrier(Mt4Barrier {
-                    scope: BarrierScope::AfterQueue,
-                    after_stages: if after.is_empty() {
-                        Mt4Stages::ALL_RENDER
-                    } else {
-                        after
-                    },
-                    before_stages: if before.is_empty() {
-                        Mt4Stages::ALL_COMPUTE
-                    } else {
-                        before
-                    },
-                    visibility_device: vis,
-                }));
+            if let Some(b) = self.take_after_queue_barrier_for(
+                Mt4Stages::ALL_COMPUTE,
+                Mt4Stages::ALL_RENDER,
+                Mt4Stages::ALL_COMPUTE,
+            ) {
+                cp.commands.push(ComputeCmd::Barrier(b));
             }
             self.pending_compute_cmds.clear();
             self.open_compute = Some(cp);
@@ -1218,32 +1236,44 @@ impl<'a> PassBuilder<'a> {
                     self.current_dsv = dsv_handle;
                 }
             }
-            DecodedCmd::ClearRenderTargetView { rtv_handle, color } => {
+            DecodedCmd::ClearRenderTargetView {
+                rtv_handle,
+                color,
+                rects,
+            } => {
                 self.flush_open_compute();
-                if self.open_render.is_some() {
+                let had_open_render = self.open_render.is_some();
+                if had_open_render {
                     self.flush_open_render();
+                    self.record_barrier(Mt4Stages::ALL_RENDER, Mt4Stages::ALL_RENDER, true);
                 }
-                if self.gfx_state.predication.is_some() {
+                if self.gfx_state.predication.is_some() || !rects.is_empty() {
+                    let had_pending = !self.pending_rtv_clears.is_empty()
+                        || !self.pending_dsv_clears.is_empty();
                     self.flush_all_pending_clears();
+                    if had_pending {
+                        self.record_barrier(Mt4Stages::ALL_RENDER, Mt4Stages::ALL_RENDER, true);
+                    }
                     let (w, h) = self.infer_rt_dims(&[rtv_handle], None);
                     let mut cmds = Vec::new();
-                    if let Some((after, before, vis)) = self.pending_after_queue.take() {
-                        cmds.push(RenderCmd::Barrier(Mt4Barrier {
+                    let barrier = self
+                        .take_after_queue_barrier_for(
+                            Mt4Stages::ALL_RENDER,
+                            Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE,
+                            Mt4Stages::ALL_RENDER,
+                        )
+                        .unwrap_or(Mt4Barrier {
                             scope: BarrierScope::AfterQueue,
-                            after_stages: if after.is_empty() {
-                                Mt4Stages::ALL_COMPUTE
-                            } else {
-                                after
-                            },
-                            before_stages: if before.is_empty() {
-                                Mt4Stages::FRAGMENT
-                            } else {
-                                before
-                            },
-                            visibility_device: vis,
-                        }));
-                    }
-                    cmds.push(RenderCmd::PredicatedClearRtv { rtv_handle, color });
+                            after_stages: Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE,
+                            before_stages: Mt4Stages::ALL_RENDER,
+                            visibility_device: true,
+                        });
+                    cmds.push(RenderCmd::Barrier(barrier));
+                    cmds.push(RenderCmd::PredicatedClearRtv {
+                        rtv_handle,
+                        color,
+                        rects,
+                    });
                     let rp = CompiledRenderPass {
                         color_attachments: vec![ColorAttachmentIR {
                             rtv_handle,
@@ -1263,6 +1293,7 @@ impl<'a> PassBuilder<'a> {
                     let pass_idx = self.passes.len();
                     self.record_render_pass_timeline(pass_idx, &rp);
                     self.passes.push(CompiledPass::Render(Box::new(rp)));
+                    self.record_barrier(Mt4Stages::ALL_RENDER, Mt4Stages::ALL_RENDER, true);
                     return Ok(());
                 }
                 let new_key = self.rtv_key(rtv_handle);
@@ -1271,6 +1302,7 @@ impl<'a> PassBuilder<'a> {
                 });
                 if aliases_other {
                     self.flush_all_pending_clears();
+                    self.record_barrier(Mt4Stages::ALL_RENDER, Mt4Stages::ALL_RENDER, true);
                 }
                 if let Some(entry) = self
                     .pending_rtv_clears
@@ -1282,14 +1314,78 @@ impl<'a> PassBuilder<'a> {
                     self.pending_rtv_clears.push((rtv_handle, color));
                 }
             }
-            DecodedCmd::ClearDepthStencilView { dsv_handle, flags, stencil, depth } => {
+            DecodedCmd::ClearDepthStencilView {
+                dsv_handle,
+                flags,
+                stencil,
+                depth,
+                rects,
+            } => {
                 self.flush_open_compute();
-                if self.open_render.is_some() {
+                let had_open_render = self.open_render.is_some();
+                if had_open_render {
                     self.flush_open_render();
+                    self.record_barrier(Mt4Stages::ALL_RENDER, Mt4Stages::ALL_RENDER, true);
                 }
                 let clear_depth = (flags & 1) != 0;
                 let clear_stencil = (flags & 2) != 0;
                 if !clear_depth && !clear_stencil {
+                    return Ok(());
+                }
+                if self.gfx_state.predication.is_some() || !rects.is_empty() {
+                    let had_pending = !self.pending_rtv_clears.is_empty()
+                        || !self.pending_dsv_clears.is_empty();
+                    self.flush_all_pending_clears();
+                    if had_pending {
+                        self.record_barrier(Mt4Stages::ALL_RENDER, Mt4Stages::ALL_RENDER, true);
+                    }
+                    let (w, h) = self.infer_rt_dims(&[], Some(dsv_handle));
+                    let mut cmds = Vec::new();
+                    let barrier = self
+                        .take_after_queue_barrier_for(
+                            Mt4Stages::ALL_RENDER,
+                            Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE,
+                            Mt4Stages::ALL_RENDER,
+                        )
+                        .unwrap_or(Mt4Barrier {
+                            scope: BarrierScope::AfterQueue,
+                            after_stages: Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE,
+                            before_stages: Mt4Stages::ALL_RENDER,
+                            visibility_device: true,
+                        });
+                    cmds.push(RenderCmd::Barrier(barrier));
+                    cmds.push(RenderCmd::ClearDsvRect {
+                        dsv_handle,
+                        flags,
+                        depth,
+                        stencil,
+                        rects,
+                    });
+                    let rp = CompiledRenderPass {
+                        color_attachments: Vec::new(),
+                        depth_attachment: clear_depth.then_some(DepthAttachmentIR {
+                            dsv_handle,
+                            load_action: LoadAction::Load,
+                            store_action: StoreAction::Store,
+                            clear_depth: depth,
+                        }),
+                        stencil_attachment: clear_stencil.then_some(StencilAttachmentIR {
+                            dsv_handle,
+                            load_action: LoadAction::Load,
+                            store_action: StoreAction::Store,
+                            clear_stencil: stencil as u32,
+                        }),
+                        render_target_width: w,
+                        render_target_height: h,
+                        visibility_query_heap: None,
+                        visibility_zero_slots: Vec::new(),
+                        initial_state: self.gfx_state.clone(),
+                        commands: cmds,
+                    };
+                    let pass_idx = self.passes.len();
+                    self.record_render_pass_timeline(pass_idx, &rp);
+                    self.passes.push(CompiledPass::Render(Box::new(rp)));
+                    self.record_barrier(Mt4Stages::ALL_RENDER, Mt4Stages::ALL_RENDER, true);
                     return Ok(());
                 }
                 let new_key = self.dsv_key(dsv_handle);
@@ -1299,6 +1395,7 @@ impl<'a> PassBuilder<'a> {
                 });
                 if aliases_other {
                     self.flush_all_pending_clears();
+                    self.record_barrier(Mt4Stages::ALL_RENDER, Mt4Stages::ALL_RENDER, true);
                 }
                 if let Some(entry) = self
                     .pending_dsv_clears
@@ -1482,10 +1579,43 @@ impl<'a> PassBuilder<'a> {
                 self.gfx_state.predication = pred;
                 self.compute_state.predication = pred;
                 if let Some(rp) = self.open_render.as_mut() {
+                    rp.commands.append(&mut self.pending_gfx_cmds);
                     rp.commands.push(RenderCmd::SetPredication(pred));
                 }
                 if let Some(cp) = self.open_compute.as_mut() {
                     cp.commands.push(ComputeCmd::SetPredication(pred));
+                }
+            }
+            DecodedCmd::SoSetTargets(so) => {
+                let start = so.start_slot as usize;
+                let count = so.num_views as usize;
+                for i in 0..count {
+                    let slot = start + i;
+                    if slot < 4 && i < 4 {
+                        self.gfx_state.so_targets[slot] = so.views[i];
+                    }
+                }
+                if let Some(rp) = self.open_render.as_mut() {
+                    rp.commands.append(&mut self.pending_gfx_cmds);
+                    rp.commands.push(RenderCmd::SoSetTargets(so));
+                }
+            }
+            DecodedCmd::EndRenderPass => {
+                if self.open_render.is_some() {
+                    self.flush_open_render();
+                    self.record_barrier(Mt4Stages::ALL_RENDER, Mt4Stages::ALL_RENDER, true);
+                }
+                self.flush_all_pending_clears();
+            }
+            DecodedCmd::WriteBufferImmediate(params) => {
+                let had_render = self.open_render.is_some() || self.has_pending_render_work;
+                self.flush_open_render();
+                if had_render {
+                    self.record_barrier(Mt4Stages::ALL_RENDER, Mt4Stages::DISPATCH, true);
+                }
+                if !params.is_empty() {
+                    let cp = self.ensure_open_compute();
+                    cp.commands.push(ComputeCmd::WriteBufferImmediate(params));
                 }
             }
             DecodedCmd::CopyBufferRegion(c) => {

@@ -189,5 +189,6 @@ fn preamble_bitfield_and_f32tof16_helpers_handle_width32_and_inf() {
     .expect("translate cs_u0.dxil");
     assert!(tr.msl_source.contains("if (w >= 32u) return v >> o;"));
     assert!(tr.msl_source.contains("uint mask = (w >= 32u) ? (0xFFFFFFFFu << o)"));
-    assert!(tr.msl_source.contains("if (exp > 142u) return sign | 0x7C00u;"));
+    assert!(tr.msl_source.contains("if (exp == 0xFFu) return sign | ((mant != 0u) ? 0x7E00u : 0x7C00u);"));
+    assert!(tr.msl_source.contains("if (exp > 142u) return sign | 0x7BFFu;"));
 }

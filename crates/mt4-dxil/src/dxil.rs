@@ -325,6 +325,19 @@ fn stage_from_model_str(s: &str) -> Option<ShaderStage> {
 }
 
 const DXIL_NUM_THREADS_TAG: u64 = 4;
+const DXIL_WAVE_SIZE_TAG: u64 = 23;
+const APPLE_SILICON_SIMD_WIDTH: u64 = 32;
+
+fn validate_wave_size_range(min_ws: u64, max_ws: u64) -> Result<(), DxilError> {
+    if (min_ws != 0 && APPLE_SILICON_SIMD_WIDTH < min_ws)
+        || (max_ws != 0 && APPLE_SILICON_SIMD_WIDTH > max_ws)
+    {
+        return Err(DxilError::UnsupportedOp(format!(
+            "requested wave size {min_ws}..={max_ws} is unsupported on {APPLE_SILICON_SIMD_WIDTH}-wide SIMD hardware"
+        )));
+    }
+    Ok(())
+}
 
 impl DxilContainer {
     pub fn parse(bytes: &[u8]) -> Result<Self, DxilError> {
@@ -385,6 +398,17 @@ impl DxilContainer {
             match fourcc {
                 b"DXIL" => dxil_payload = Some(&bytes[start..end]),
                 b"ILDB" => ildb_payload = Some(&bytes[start..end]),
+                b"PSV0" => {
+                    let psv = &bytes[start..end];
+                    if psv.len() >= 28 {
+                        let info_sz = read_u32(psv, 0)?;
+                        if info_sz >= 24 {
+                            let min_ws = read_u32(psv, 20)? as u64;
+                            let max_ws = read_u32(psv, 24)? as u64;
+                            validate_wave_size_range(min_ws, max_ws)?;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -548,6 +572,29 @@ impl<'a> DxilProgram<'a> {
                                             threads_per_threadgroup =
                                                 [parse_dim(0)?, parse_dim(1)?, parse_dim(2)?];
                                         }
+                                    }
+                                } else if tag == Some(DXIL_WAVE_SIZE_TAG) {
+                                    if let Some(ws_id) = kv[i + 1] {
+                                        let (min_ws, max_ws) = match module.metadata.get(ws_id) {
+                                            Some(MdNode::Tuple(ws)) => {
+                                                let min_v = ws
+                                                    .first()
+                                                    .and_then(|o| *o)
+                                                    .and_then(|id| md_const_u64(module, id))
+                                                    .unwrap_or(0);
+                                                let max_v = ws
+                                                    .get(1)
+                                                    .and_then(|o| *o)
+                                                    .and_then(|id| md_const_u64(module, id))
+                                                    .unwrap_or(min_v);
+                                                (min_v, max_v)
+                                            }
+                                            _ => {
+                                                let v = md_const_u64(module, ws_id).unwrap_or(0);
+                                                (v, v)
+                                            }
+                                        };
+                                        validate_wave_size_range(min_ws, max_ws)?;
                                     }
                                 }
                                 i += 2;

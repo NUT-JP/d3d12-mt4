@@ -9,3 +9,4 @@
 108 stdcall D3D12EnableExperimentalFeatures(long ptr ptr ptr)
 109 stdcall D3D12SerializeRootSignature(ptr long ptr ptr)
 110 stdcall D3D12SerializeVersionedRootSignature(ptr ptr ptr)
+111 stdcall D3D12GetInterface(ptr ptr ptr)

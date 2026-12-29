@@ -70,6 +70,9 @@ typedef enum Mt4CmdOp {
     MT4_CMD_CLEAR_UNORDERED_ACCESS_VIEW = 57u,
     MT4_CMD_RESOLVE_SUBRESOURCE = 58u,
     MT4_CMD_SET_PREDICATION = 59u,
+    MT4_CMD_SO_SET_TARGETS = 60u,
+    MT4_CMD_END_RENDER_PASS = 61u,
+    MT4_CMD_WRITE_BUFFER_IMMEDIATE = 62u,
 } Mt4CmdOp;
 
 typedef enum Mt4UnixOp {
@@ -160,6 +163,8 @@ uint64_t dsv_handle;
 typedef struct Mt4CmdClearRenderTargetView {
 uint64_t rtv_handle;
 float color[4];
+uint32_t rect_count;
+uint32_t _pad_rect;
 } Mt4CmdClearRenderTargetView;
 
 typedef struct Mt4CmdClearDepthStencilView {
@@ -168,7 +173,7 @@ uint32_t flags;
 uint8_t stencil;
 uint8_t _pad[3];
 float depth;
-uint32_t _pad2;
+uint32_t rect_count;
 } Mt4CmdClearDepthStencilView;
 
 typedef struct Mt4CmdIaSetPrimitiveTopology {
@@ -396,6 +401,29 @@ uint32_t op;
 uint32_t _pad;
 } Mt4CmdSetPredication;
 
+typedef struct Mt4StreamOutputViewWire {
+uint64_t buffer_location;
+uint64_t size_in_bytes;
+uint64_t buffer_filled_size_location;
+} Mt4StreamOutputViewWire;
+
+typedef struct Mt4CmdSoSetTargets {
+uint32_t start_slot;
+uint32_t num_views;
+Mt4StreamOutputViewWire views[4];
+} Mt4CmdSoSetTargets;
+
+typedef struct Mt4WriteBufferImmediateParamWire {
+uint64_t dest_gpu_va;
+uint32_t value;
+uint32_t mode;
+} Mt4WriteBufferImmediateParamWire;
+
+typedef struct Mt4CmdWriteBufferImmediate {
+uint32_t count;
+uint32_t _pad;
+} Mt4CmdWriteBufferImmediate;
+
 typedef struct Mt4UnixInitArgs {
 uint32_t abi_version;
 uint32_t out_metal4_supported;
@@ -580,7 +608,7 @@ uint32_t sampler_cmp_func;
 float sampler_min_lod;
 float sampler_max_lod;
 float sampler_border_color[4];
-uint32_t _pad;
+uint32_t dsv_flags;
 } Mt4UnixCreateViewArgs;
 
 typedef struct Mt4UnixCopyDescriptorsSimpleArgs {
@@ -610,6 +638,16 @@ uint32_t aligned_byte_offset;
 uint32_t input_slot_class;
 uint32_t instance_data_step_rate;
 } Mt4InputElementWire;
+
+typedef struct Mt4SoDeclarationEntryWire {
+uint8_t semantic_name[64];
+uint32_t stream;
+uint32_t semantic_index;
+uint8_t start_component;
+uint8_t component_count;
+uint8_t output_slot;
+uint8_t _pad;
+} Mt4SoDeclarationEntryWire;
 
 typedef struct Mt4UnixCreateGraphicsPipelineStateArgs {
 uint64_t device;
@@ -641,6 +679,14 @@ uint8_t stencil_read_mask;
 uint8_t stencil_write_mask;
 uint8_t has_stream_output;
 uint8_t _pad_st[1];
+uint8_t front_stencil_fail_op;
+uint8_t front_stencil_depth_fail_op;
+uint8_t front_stencil_pass_op;
+uint8_t front_stencil_func;
+uint8_t back_stencil_fail_op;
+uint8_t back_stencil_depth_fail_op;
+uint8_t back_stencil_pass_op;
+uint8_t back_stencil_func;
 uint32_t blend_enable[8];
 uint32_t src_blend[8];
 uint32_t dst_blend[8];
@@ -649,6 +695,12 @@ uint32_t src_blend_alpha[8];
 uint32_t dst_blend_alpha[8];
 uint32_t blend_op_alpha[8];
 uint8_t render_target_write_mask[8];
+const Mt4SoDeclarationEntryWire *so_entries_ptr;
+uint32_t num_so_entries;
+uint32_t so_num_strides;
+uint32_t so_strides[4];
+uint32_t so_rasterized_stream;
+uint32_t ib_strip_cut_value;
 uint64_t out_pso;
 } Mt4UnixCreateGraphicsPipelineStateArgs;
 
@@ -800,16 +852,18 @@ _Static_assert(offsetof(Mt4CmdOmSetRenderTargets, num_rtvs) == 0, "offset mismat
 _Static_assert(offsetof(Mt4CmdOmSetRenderTargets, has_dsv) == 4, "offset mismatch: Mt4CmdOmSetRenderTargets.has_dsv");
 _Static_assert(offsetof(Mt4CmdOmSetRenderTargets, rtv_handles) == 8, "offset mismatch: Mt4CmdOmSetRenderTargets.rtv_handles");
 _Static_assert(offsetof(Mt4CmdOmSetRenderTargets, dsv_handle) == 72, "offset mismatch: Mt4CmdOmSetRenderTargets.dsv_handle");
-_Static_assert(sizeof(Mt4CmdClearRenderTargetView) == 24, "size mismatch: Mt4CmdClearRenderTargetView");
+_Static_assert(sizeof(Mt4CmdClearRenderTargetView) == 32, "size mismatch: Mt4CmdClearRenderTargetView");
 _Static_assert(offsetof(Mt4CmdClearRenderTargetView, rtv_handle) == 0, "offset mismatch: Mt4CmdClearRenderTargetView.rtv_handle");
 _Static_assert(offsetof(Mt4CmdClearRenderTargetView, color) == 8, "offset mismatch: Mt4CmdClearRenderTargetView.color");
+_Static_assert(offsetof(Mt4CmdClearRenderTargetView, rect_count) == 24, "offset mismatch: Mt4CmdClearRenderTargetView.rect_count");
+_Static_assert(offsetof(Mt4CmdClearRenderTargetView, _pad_rect) == 28, "offset mismatch: Mt4CmdClearRenderTargetView._pad_rect");
 _Static_assert(sizeof(Mt4CmdClearDepthStencilView) == 24, "size mismatch: Mt4CmdClearDepthStencilView");
 _Static_assert(offsetof(Mt4CmdClearDepthStencilView, dsv_handle) == 0, "offset mismatch: Mt4CmdClearDepthStencilView.dsv_handle");
 _Static_assert(offsetof(Mt4CmdClearDepthStencilView, flags) == 8, "offset mismatch: Mt4CmdClearDepthStencilView.flags");
 _Static_assert(offsetof(Mt4CmdClearDepthStencilView, stencil) == 12, "offset mismatch: Mt4CmdClearDepthStencilView.stencil");
 _Static_assert(offsetof(Mt4CmdClearDepthStencilView, _pad) == 13, "offset mismatch: Mt4CmdClearDepthStencilView._pad");
 _Static_assert(offsetof(Mt4CmdClearDepthStencilView, depth) == 16, "offset mismatch: Mt4CmdClearDepthStencilView.depth");
-_Static_assert(offsetof(Mt4CmdClearDepthStencilView, _pad2) == 20, "offset mismatch: Mt4CmdClearDepthStencilView._pad2");
+_Static_assert(offsetof(Mt4CmdClearDepthStencilView, rect_count) == 20, "offset mismatch: Mt4CmdClearDepthStencilView.rect_count");
 _Static_assert(sizeof(Mt4CmdIaSetPrimitiveTopology) == 8, "size mismatch: Mt4CmdIaSetPrimitiveTopology");
 _Static_assert(offsetof(Mt4CmdIaSetPrimitiveTopology, topology) == 0, "offset mismatch: Mt4CmdIaSetPrimitiveTopology.topology");
 _Static_assert(offsetof(Mt4CmdIaSetPrimitiveTopology, _pad) == 4, "offset mismatch: Mt4CmdIaSetPrimitiveTopology._pad");
@@ -967,6 +1021,21 @@ _Static_assert(offsetof(Mt4CmdSetPredication, resource) == 0, "offset mismatch: 
 _Static_assert(offsetof(Mt4CmdSetPredication, offset) == 8, "offset mismatch: Mt4CmdSetPredication.offset");
 _Static_assert(offsetof(Mt4CmdSetPredication, op) == 16, "offset mismatch: Mt4CmdSetPredication.op");
 _Static_assert(offsetof(Mt4CmdSetPredication, _pad) == 20, "offset mismatch: Mt4CmdSetPredication._pad");
+_Static_assert(sizeof(Mt4StreamOutputViewWire) == 24, "size mismatch: Mt4StreamOutputViewWire");
+_Static_assert(offsetof(Mt4StreamOutputViewWire, buffer_location) == 0, "offset mismatch: Mt4StreamOutputViewWire.buffer_location");
+_Static_assert(offsetof(Mt4StreamOutputViewWire, size_in_bytes) == 8, "offset mismatch: Mt4StreamOutputViewWire.size_in_bytes");
+_Static_assert(offsetof(Mt4StreamOutputViewWire, buffer_filled_size_location) == 16, "offset mismatch: Mt4StreamOutputViewWire.buffer_filled_size_location");
+_Static_assert(sizeof(Mt4CmdSoSetTargets) == 104, "size mismatch: Mt4CmdSoSetTargets");
+_Static_assert(offsetof(Mt4CmdSoSetTargets, start_slot) == 0, "offset mismatch: Mt4CmdSoSetTargets.start_slot");
+_Static_assert(offsetof(Mt4CmdSoSetTargets, num_views) == 4, "offset mismatch: Mt4CmdSoSetTargets.num_views");
+_Static_assert(offsetof(Mt4CmdSoSetTargets, views) == 8, "offset mismatch: Mt4CmdSoSetTargets.views");
+_Static_assert(sizeof(Mt4WriteBufferImmediateParamWire) == 16, "size mismatch: Mt4WriteBufferImmediateParamWire");
+_Static_assert(offsetof(Mt4WriteBufferImmediateParamWire, dest_gpu_va) == 0, "offset mismatch: Mt4WriteBufferImmediateParamWire.dest_gpu_va");
+_Static_assert(offsetof(Mt4WriteBufferImmediateParamWire, value) == 8, "offset mismatch: Mt4WriteBufferImmediateParamWire.value");
+_Static_assert(offsetof(Mt4WriteBufferImmediateParamWire, mode) == 12, "offset mismatch: Mt4WriteBufferImmediateParamWire.mode");
+_Static_assert(sizeof(Mt4CmdWriteBufferImmediate) == 8, "size mismatch: Mt4CmdWriteBufferImmediate");
+_Static_assert(offsetof(Mt4CmdWriteBufferImmediate, count) == 0, "offset mismatch: Mt4CmdWriteBufferImmediate.count");
+_Static_assert(offsetof(Mt4CmdWriteBufferImmediate, _pad) == 4, "offset mismatch: Mt4CmdWriteBufferImmediate._pad");
 _Static_assert(sizeof(Mt4UnixInitArgs) == 152, "size mismatch: Mt4UnixInitArgs");
 _Static_assert(offsetof(Mt4UnixInitArgs, abi_version) == 0, "offset mismatch: Mt4UnixInitArgs.abi_version");
 _Static_assert(offsetof(Mt4UnixInitArgs, out_metal4_supported) == 4, "offset mismatch: Mt4UnixInitArgs.out_metal4_supported");
@@ -1113,7 +1182,7 @@ _Static_assert(offsetof(Mt4UnixCreateViewArgs, sampler_cmp_func) == 128, "offset
 _Static_assert(offsetof(Mt4UnixCreateViewArgs, sampler_min_lod) == 132, "offset mismatch: Mt4UnixCreateViewArgs.sampler_min_lod");
 _Static_assert(offsetof(Mt4UnixCreateViewArgs, sampler_max_lod) == 136, "offset mismatch: Mt4UnixCreateViewArgs.sampler_max_lod");
 _Static_assert(offsetof(Mt4UnixCreateViewArgs, sampler_border_color) == 140, "offset mismatch: Mt4UnixCreateViewArgs.sampler_border_color");
-_Static_assert(offsetof(Mt4UnixCreateViewArgs, _pad) == 156, "offset mismatch: Mt4UnixCreateViewArgs._pad");
+_Static_assert(offsetof(Mt4UnixCreateViewArgs, dsv_flags) == 156, "offset mismatch: Mt4UnixCreateViewArgs.dsv_flags");
 _Static_assert(sizeof(Mt4UnixCopyDescriptorsSimpleArgs) == 40, "size mismatch: Mt4UnixCopyDescriptorsSimpleArgs");
 _Static_assert(offsetof(Mt4UnixCopyDescriptorsSimpleArgs, device) == 0, "offset mismatch: Mt4UnixCopyDescriptorsSimpleArgs.device");
 _Static_assert(offsetof(Mt4UnixCopyDescriptorsSimpleArgs, num) == 8, "offset mismatch: Mt4UnixCopyDescriptorsSimpleArgs.num");
@@ -1136,7 +1205,15 @@ _Static_assert(offsetof(Mt4InputElementWire, input_slot) == 72, "offset mismatch
 _Static_assert(offsetof(Mt4InputElementWire, aligned_byte_offset) == 76, "offset mismatch: Mt4InputElementWire.aligned_byte_offset");
 _Static_assert(offsetof(Mt4InputElementWire, input_slot_class) == 80, "offset mismatch: Mt4InputElementWire.input_slot_class");
 _Static_assert(offsetof(Mt4InputElementWire, instance_data_step_rate) == 84, "offset mismatch: Mt4InputElementWire.instance_data_step_rate");
-_Static_assert(sizeof(Mt4UnixCreateGraphicsPipelineStateArgs) == 392, "size mismatch: Mt4UnixCreateGraphicsPipelineStateArgs");
+_Static_assert(sizeof(Mt4SoDeclarationEntryWire) == 76, "size mismatch: Mt4SoDeclarationEntryWire");
+_Static_assert(offsetof(Mt4SoDeclarationEntryWire, semantic_name) == 0, "offset mismatch: Mt4SoDeclarationEntryWire.semantic_name");
+_Static_assert(offsetof(Mt4SoDeclarationEntryWire, stream) == 64, "offset mismatch: Mt4SoDeclarationEntryWire.stream");
+_Static_assert(offsetof(Mt4SoDeclarationEntryWire, semantic_index) == 68, "offset mismatch: Mt4SoDeclarationEntryWire.semantic_index");
+_Static_assert(offsetof(Mt4SoDeclarationEntryWire, start_component) == 72, "offset mismatch: Mt4SoDeclarationEntryWire.start_component");
+_Static_assert(offsetof(Mt4SoDeclarationEntryWire, component_count) == 73, "offset mismatch: Mt4SoDeclarationEntryWire.component_count");
+_Static_assert(offsetof(Mt4SoDeclarationEntryWire, output_slot) == 74, "offset mismatch: Mt4SoDeclarationEntryWire.output_slot");
+_Static_assert(offsetof(Mt4SoDeclarationEntryWire, _pad) == 75, "offset mismatch: Mt4SoDeclarationEntryWire._pad");
+_Static_assert(sizeof(Mt4UnixCreateGraphicsPipelineStateArgs) == 440, "size mismatch: Mt4UnixCreateGraphicsPipelineStateArgs");
 _Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, device) == 0, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.device");
 _Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, root_signature) == 8, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.root_signature");
 _Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, vs_ptr) == 16, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.vs_ptr");
@@ -1166,15 +1243,29 @@ _Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, stencil_read_mas
 _Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, stencil_write_mask) == 149, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.stencil_write_mask");
 _Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, has_stream_output) == 150, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.has_stream_output");
 _Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, _pad_st) == 151, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs._pad_st");
-_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, blend_enable) == 152, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.blend_enable");
-_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, src_blend) == 184, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.src_blend");
-_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, dst_blend) == 216, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.dst_blend");
-_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, blend_op) == 248, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.blend_op");
-_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, src_blend_alpha) == 280, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.src_blend_alpha");
-_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, dst_blend_alpha) == 312, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.dst_blend_alpha");
-_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, blend_op_alpha) == 344, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.blend_op_alpha");
-_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, render_target_write_mask) == 376, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.render_target_write_mask");
-_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, out_pso) == 384, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.out_pso");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, front_stencil_fail_op) == 152, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.front_stencil_fail_op");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, front_stencil_depth_fail_op) == 153, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.front_stencil_depth_fail_op");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, front_stencil_pass_op) == 154, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.front_stencil_pass_op");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, front_stencil_func) == 155, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.front_stencil_func");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, back_stencil_fail_op) == 156, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.back_stencil_fail_op");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, back_stencil_depth_fail_op) == 157, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.back_stencil_depth_fail_op");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, back_stencil_pass_op) == 158, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.back_stencil_pass_op");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, back_stencil_func) == 159, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.back_stencil_func");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, blend_enable) == 160, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.blend_enable");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, src_blend) == 192, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.src_blend");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, dst_blend) == 224, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.dst_blend");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, blend_op) == 256, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.blend_op");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, src_blend_alpha) == 288, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.src_blend_alpha");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, dst_blend_alpha) == 320, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.dst_blend_alpha");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, blend_op_alpha) == 352, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.blend_op_alpha");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, render_target_write_mask) == 384, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.render_target_write_mask");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, so_entries_ptr) == 392, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.so_entries_ptr");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, num_so_entries) == 400, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.num_so_entries");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, so_num_strides) == 404, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.so_num_strides");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, so_strides) == 408, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.so_strides");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, so_rasterized_stream) == 424, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.so_rasterized_stream");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, ib_strip_cut_value) == 428, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.ib_strip_cut_value");
+_Static_assert(offsetof(Mt4UnixCreateGraphicsPipelineStateArgs, out_pso) == 432, "offset mismatch: Mt4UnixCreateGraphicsPipelineStateArgs.out_pso");
 _Static_assert(sizeof(Mt4UnixCreateComputePipelineStateArgs) == 40, "size mismatch: Mt4UnixCreateComputePipelineStateArgs");
 _Static_assert(offsetof(Mt4UnixCreateComputePipelineStateArgs, device) == 0, "offset mismatch: Mt4UnixCreateComputePipelineStateArgs.device");
 _Static_assert(offsetof(Mt4UnixCreateComputePipelineStateArgs, root_signature) == 8, "offset mismatch: Mt4UnixCreateComputePipelineStateArgs.root_signature");

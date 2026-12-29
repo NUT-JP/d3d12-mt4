@@ -14,9 +14,235 @@ use crate::sm5::{
     ResourceDecl, ResourceDim, ReturnType, SamplerDecl, Sm5Program, TgsmDecl,
 };
 use crate::{
-    DescType, DxbcError, DxbcStageInAttr, DxbcTranslation, RootBindingPlan, RootParamBinding,
-    StaticSamplerBinding, STAGE_IN_ATTRIBUTE_START_INDEX,
+    DescType, DxbcError, DxbcStageInAttr, DxbcTranslation, PixelShaderOptions, RootBindingPlan,
+    RootParamBinding, RtvFormatClass, StageOutputVar, StaticSamplerBinding, StreamOutputPlan,
+    STAGE_IN_ATTRIBUTE_START_INDEX,
 };
+
+/// Shared MSL 4 StreamOutput ABI structs, primitive/index resolver, vertex attribute puller,
+/// and bounds-checked SO buffer writer (reused by `mt4-dxil`).
+pub const MT4_SO_MSL_HELPERS: &str = r#"
+struct Mt4SoTarget {
+    uint64_t buf_va;
+    uint64_t buf_size;
+    uint64_t base_offset;
+    uint32_t stride;
+    uint32_t max_verts;
+};
+
+struct Mt4SoVb {
+    uint64_t va;
+    uint32_t size;
+    uint32_t stride;
+};
+
+struct Mt4SoDrawInfo {
+    uint32_t total_verts;
+    uint32_t emitted_per_inst;
+    uint32_t start_vertex;
+    uint32_t start_instance;
+    uint32_t topology;
+    uint32_t is_indexed;
+    uint32_t ib_is_u16;
+    uint32_t start_index;
+    uint64_t ib_va;
+    uint32_t ib_size;
+    uint32_t strip_cut;
+    uint64_t expanded_va;
+    uint32_t use_expanded;
+    uint32_t _pad0;
+    Mt4SoTarget targets[4];
+    Mt4SoVb vbs[16];
+};
+
+static inline uint mt4_so_load_u32(uint64_t addr) {
+    const device uchar* p = reinterpret_cast<const device uchar*>(addr);
+    return uint(p[0]) | (uint(p[1]) << 8u) | (uint(p[2]) << 16u) | (uint(p[3]) << 24u);
+}
+
+static inline uint mt4_so_load_u16(uint64_t addr) {
+    const device uchar* p = reinterpret_cast<const device uchar*>(addr);
+    return uint(p[0]) | (uint(p[1]) << 8u);
+}
+
+static inline uint mt4_so_resolve_vid(constant Mt4SoDrawInfo& so, uint out_v, thread uint& out_sv_vid) {
+    if (so.use_expanded != 0u && so.expanded_va != 0ul) {
+        uint idx_val = mt4_so_load_u32(so.expanded_va + uint64_t(out_v) * 4ul);
+        out_sv_vid = idx_val;
+        return uint(int(idx_val) + int(so.start_vertex));
+    }
+    uint raw_pos = out_v;
+    if (so.topology == 3u) {
+        uint seg = out_v >> 1u;
+        raw_pos = seg + (out_v & 1u);
+    } else if (so.topology == 5u) {
+        uint tri = out_v / 3u;
+        uint c = out_v % 3u;
+        if ((tri & 1u) != 0u) {
+            c = (c == 1u) ? 2u : ((c == 2u) ? 1u : 0u);
+        }
+        raw_pos = tri + c;
+    }
+    if (so.is_indexed != 0u) {
+        uint ib_idx = so.start_index + raw_pos;
+        uint idx_val = 0u;
+        if (so.ib_va != 0ul) {
+            if (so.ib_is_u16 != 0u) {
+                uint64_t off = uint64_t(ib_idx) * 2ul;
+                if (off + 2ul <= uint64_t(so.ib_size)) {
+                    idx_val = mt4_so_load_u16(so.ib_va + off);
+                }
+            } else {
+                uint64_t off = uint64_t(ib_idx) * 4ul;
+                if (off + 4ul <= uint64_t(so.ib_size)) {
+                    idx_val = mt4_so_load_u32(so.ib_va + off);
+                }
+            }
+        }
+        out_sv_vid = idx_val;
+        return uint(int(idx_val) + int(so.start_vertex));
+    }
+    out_sv_vid = raw_pos;
+    return so.start_vertex + raw_pos;
+}
+
+static inline float mt4_so_unpack_ufloat(uint bits, uint mbits) {
+    uint exp = bits >> mbits;
+    uint mant = bits & ((1u << mbits) - 1u);
+    if (exp == 0x1Fu) return as_type<float>(0x7F800000u | (mant << (23u - mbits)));
+    if (exp == 0u) return ldexp(float(mant), -14 - int(mbits));
+    return as_type<float>(((exp + 112u) << 23u) | (mant << (23u - mbits)));
+}
+
+static inline uint4 mt4_so_pull_attr(constant Mt4SoVb& vb, uint vert_idx, uint elem_off, uint dxgi_fmt) {
+    if (vb.va == 0ul) return uint4(0u);
+    uint64_t base = uint64_t(vert_idx) * uint64_t(vb.stride) + uint64_t(elem_off);
+    uint64_t lim = uint64_t(vb.size);
+    const uint f1 = 0x3F800000u;
+    switch (dxgi_fmt) {
+        case 2u: case 3u: case 4u: {
+            if (base + 16ul > lim) return uint4(0u);
+            return uint4(mt4_so_load_u32(vb.va + base), mt4_so_load_u32(vb.va + base + 4ul),
+                         mt4_so_load_u32(vb.va + base + 8ul), mt4_so_load_u32(vb.va + base + 12ul));
+        }
+        case 6u: case 7u: case 8u: {
+            if (base + 12ul > lim) return uint4(0u);
+            uint w = (dxgi_fmt == 6u) ? f1 : 1u;
+            return uint4(mt4_so_load_u32(vb.va + base), mt4_so_load_u32(vb.va + base + 4ul),
+                         mt4_so_load_u32(vb.va + base + 8ul), w);
+        }
+        case 16u: case 17u: case 18u: {
+            if (base + 8ul > lim) return uint4(0u);
+            uint w = (dxgi_fmt == 16u) ? f1 : 1u;
+            return uint4(mt4_so_load_u32(vb.va + base), mt4_so_load_u32(vb.va + base + 4ul), 0u, w);
+        }
+        case 41u: case 42u: case 43u: {
+            if (base + 4ul > lim) return uint4(0u);
+            uint w = (dxgi_fmt == 41u) ? f1 : 1u;
+            return uint4(mt4_so_load_u32(vb.va + base), 0u, 0u, w);
+        }
+        case 10u: case 11u: case 12u: case 13u: case 14u: {
+            if (base + 8ul > lim) return uint4(0u);
+            uint a = mt4_so_load_u16(vb.va + base);
+            uint b = mt4_so_load_u16(vb.va + base + 2ul);
+            uint c = mt4_so_load_u16(vb.va + base + 4ul);
+            uint d = mt4_so_load_u16(vb.va + base + 6ul);
+            if (dxgi_fmt == 10u) return as_type<uint4>(float4(float(as_type<half>(ushort(a))), float(as_type<half>(ushort(b))), float(as_type<half>(ushort(c))), float(as_type<half>(ushort(d)))));
+            if (dxgi_fmt == 11u) return as_type<uint4>(float4(a, b, c, d) / 65535.0f);
+            if (dxgi_fmt == 12u) return uint4(a, b, c, d);
+            if (dxgi_fmt == 13u) return as_type<uint4>(clamp(float4(short(a), short(b), short(c), short(d)) / 32767.0f, -1.0f, 1.0f));
+            return as_type<uint4>(int4(int(short(a)), int(short(b)), int(short(c)), int(short(d))));
+        }
+        case 34u: case 35u: case 36u: case 37u: case 38u: {
+            if (base + 4ul > lim) return uint4(0u);
+            uint a = mt4_so_load_u16(vb.va + base);
+            uint b = mt4_so_load_u16(vb.va + base + 2ul);
+            if (dxgi_fmt == 34u) return as_type<uint4>(float4(float(as_type<half>(ushort(a))), float(as_type<half>(ushort(b))), 0.0f, 1.0f));
+            if (dxgi_fmt == 35u) return as_type<uint4>(float4(float(a) / 65535.0f, float(b) / 65535.0f, 0.0f, 1.0f));
+            if (dxgi_fmt == 36u) return uint4(a, b, 0u, 1u);
+            if (dxgi_fmt == 37u) return as_type<uint4>(float4(clamp(float(short(a)) / 32767.0f, -1.0f, 1.0f), clamp(float(short(b)) / 32767.0f, -1.0f, 1.0f), 0.0f, 1.0f));
+            return as_type<uint4>(int4(int(short(a)), int(short(b)), 0, 1));
+        }
+        case 28u: case 30u: case 31u: case 32u: case 87u: {
+            if (base + 4ul > lim) return uint4(0u);
+            const device uchar* p = reinterpret_cast<const device uchar*>(vb.va + base);
+            uint4 c = uint4(p[0], p[1], p[2], p[3]);
+            if (dxgi_fmt == 87u) c = uint4(p[2], p[1], p[0], p[3]);
+            if (dxgi_fmt == 28u || dxgi_fmt == 87u) return as_type<uint4>(float4(c) / 255.0f);
+            if (dxgi_fmt == 30u) return c;
+            if (dxgi_fmt == 31u) return as_type<uint4>(clamp(float4(char(p[0]), char(p[1]), char(p[2]), char(p[3])) / 127.0f, -1.0f, 1.0f));
+            return as_type<uint4>(int4(int(char(p[0])), int(char(p[1])), int(char(p[2])), int(char(p[3]))));
+        }
+        case 49u: case 50u: case 51u: case 52u: {
+            if (base + 2ul > lim) return uint4(0u);
+            const device uchar* p = reinterpret_cast<const device uchar*>(vb.va + base);
+            if (dxgi_fmt == 49u) return as_type<uint4>(float4(float(p[0]) / 255.0f, float(p[1]) / 255.0f, 0.0f, 1.0f));
+            if (dxgi_fmt == 50u) return uint4(p[0], p[1], 0u, 1u);
+            if (dxgi_fmt == 51u) return as_type<uint4>(float4(clamp(float(char(p[0])) / 127.0f, -1.0f, 1.0f), clamp(float(char(p[1])) / 127.0f, -1.0f, 1.0f), 0.0f, 1.0f));
+            return as_type<uint4>(int4(int(char(p[0])), int(char(p[1])), 0, 1));
+        }
+        case 61u: case 62u: case 63u: case 64u: {
+            if (base + 1ul > lim) return uint4(0u);
+            uchar b0 = *reinterpret_cast<const device uchar*>(vb.va + base);
+            if (dxgi_fmt == 61u) return as_type<uint4>(float4(float(b0) / 255.0f, 0.0f, 0.0f, 1.0f));
+            if (dxgi_fmt == 62u) return uint4(b0, 0u, 0u, 1u);
+            if (dxgi_fmt == 63u) return as_type<uint4>(float4(clamp(float(char(b0)) / 127.0f, -1.0f, 1.0f), 0.0f, 0.0f, 1.0f));
+            return as_type<uint4>(int4(int(char(b0)), 0, 0, 1));
+        }
+        case 54u: case 56u: case 57u: case 58u: case 59u: {
+            if (base + 2ul > lim) return uint4(0u);
+            uint a = mt4_so_load_u16(vb.va + base);
+            if (dxgi_fmt == 54u) return as_type<uint4>(float4(float(as_type<half>(ushort(a))), 0.0f, 0.0f, 1.0f));
+            if (dxgi_fmt == 56u) return as_type<uint4>(float4(float(a) / 65535.0f, 0.0f, 0.0f, 1.0f));
+            if (dxgi_fmt == 57u) return uint4(a, 0u, 0u, 1u);
+            if (dxgi_fmt == 58u) return as_type<uint4>(float4(clamp(float(short(a)) / 32767.0f, -1.0f, 1.0f), 0.0f, 0.0f, 1.0f));
+            return as_type<uint4>(int4(int(short(a)), 0, 0, 1));
+        }
+        case 26u: {
+            if (base + 4ul > lim) return uint4(0u);
+            uint w = mt4_so_load_u32(vb.va + base);
+            float r = mt4_so_unpack_ufloat(w & 0x7FFu, 6u);
+            float g = mt4_so_unpack_ufloat((w >> 11u) & 0x7FFu, 6u);
+            float b = mt4_so_unpack_ufloat((w >> 22u) & 0x3FFu, 5u);
+            return as_type<uint4>(float4(r, g, b, 1.0f));
+        }
+        case 67u: {
+            if (base + 4ul > lim) return uint4(0u);
+            uint w = mt4_so_load_u32(vb.va + base);
+            int exp = int((w >> 27u) & 0x1Fu) - 24;
+            float r = ldexp(float(w & 0x1FFu), exp);
+            float g = ldexp(float((w >> 9u) & 0x1FFu), exp);
+            float b = ldexp(float((w >> 18u) & 0x1FFu), exp);
+            return as_type<uint4>(float4(r, g, b, 1.0f));
+        }
+        case 24u: case 25u: {
+            if (base + 4ul > lim) return uint4(0u);
+            uint w = mt4_so_load_u32(vb.va + base);
+            uint r = w & 0x3FFu;
+            uint g = (w >> 10u) & 0x3FFu;
+            uint b = (w >> 20u) & 0x3FFu;
+            uint a = (w >> 30u) & 0x3u;
+            if (dxgi_fmt == 24u) return as_type<uint4>(float4(float(r) / 1023.0f, float(g) / 1023.0f, float(b) / 1023.0f, float(a) / 3.0f));
+            return uint4(r, g, b, a);
+        }
+        default: {
+            if (base + 4ul > lim) return uint4(0u);
+            return uint4(mt4_so_load_u32(vb.va + base), 0u, 0u, f1);
+        }
+    }
+}
+
+static inline void mt4_so_write_u32(constant Mt4SoTarget& t, uint gid, uint field_byte_off, uint val) {
+    if (t.buf_va == 0ul || gid >= t.max_verts) return;
+    uint64_t off = t.base_offset + uint64_t(gid) * uint64_t(t.stride) + uint64_t(field_byte_off);
+    if (off + 4ul > t.buf_size) return;
+    device uchar* p = reinterpret_cast<device uchar*>(t.buf_va + off);
+    p[0] = uchar(val & 0xFFu);
+    p[1] = uchar((val >> 8u) & 0xFFu);
+    p[2] = uchar((val >> 16u) & 0xFFu);
+    p[3] = uchar((val >> 24u) & 0xFFu);
+}
+"#;
 
 const OFFSET_APPEND: u32 = u32::MAX;
 const D3D12_SHADER_VISIBILITY_ALL: u32 = 0;
@@ -111,6 +337,9 @@ struct Emitter<'a> {
     prog: &'a Sm5Program,
     params: Vec<ResolvedParam>,
     static_samplers: &'a [StaticSamplerBinding],
+    so_plan: Option<&'a StreamOutputPlan>,
+    ps_opts: Option<&'a PixelShaderOptions>,
+    stage_out_vars: Vec<StageOutputVar>,
     out: String,
     indent: usize,
     max_input_reg: usize,
@@ -188,6 +417,8 @@ pub fn emit_msl(
     container: &DxbcContainer,
     prog: &Sm5Program,
     root_plan: &RootBindingPlan,
+    so_plan: Option<&StreamOutputPlan>,
+    ps_opts: Option<&PixelShaderOptions>,
 ) -> Result<DxbcTranslation, DxbcError> {
     let params = resolve_plan(root_plan);
     let max_input_reg = compute_max_reg(
@@ -211,6 +442,9 @@ pub fn emit_msl(
         prog,
         params,
         static_samplers: &root_plan.static_samplers,
+        so_plan,
+        ps_opts,
+        stage_out_vars: Vec::new(),
         out: String::with_capacity(4096),
         indent: 0,
         max_input_reg,
@@ -219,13 +453,15 @@ pub fn emit_msl(
         ret_stmt: "return;".to_string(),
     };
 
-    let (entry_point, stage_in_attributes) = em.emit_module()?;
+    let (entry_point, so_entry_point, stage_in_attributes) = em.emit_module()?;
 
     Ok(DxbcTranslation {
         msl_source: em.out,
         entry_point,
+        so_entry_point,
         stage: prog.stage,
         stage_in_attributes,
+        stage_out_vars: em.stage_out_vars,
         threads_per_threadgroup: prog.thread_group,
     })
 }
@@ -236,7 +472,11 @@ fn compute_max_reg(
 ) -> usize {
     let mut count = 0usize;
     for r in sig_regs.chain(decl_regs) {
-        count = count.max(r as usize + 1);
+        // System-value signature elements (SV_Depth, SV_Coverage, SV_StencilRef, etc.) use
+        // sentinel register 0xFFFF_FFFF and are stored in dedicated scalars, not v_reg/o_reg.
+        if r < 64 {
+            count = count.max(r as usize + 1);
+        }
     }
     count
 }
@@ -266,7 +506,29 @@ fn msl_vec4_ty_for_sig(ty: SigComponentType) -> &'static str {
     }
 }
 
-fn msl_texture_type(dim: ResourceDim, ret: ReturnType, is_uav: bool, is_depth_cmp: bool) -> Result<String, DxbcError> {
+fn sig_type_to_format_class(ty: SigComponentType) -> RtvFormatClass {
+    match ty {
+        SigComponentType::Uint32 => RtvFormatClass::Uint,
+        SigComponentType::Sint32 => RtvFormatClass::Sint,
+        _ => RtvFormatClass::Float,
+    }
+}
+
+fn msl_vec4_ty_for_class(cls: RtvFormatClass) -> &'static str {
+    match cls {
+        RtvFormatClass::Uint => "uint4",
+        RtvFormatClass::Sint => "int4",
+        _ => "float4",
+    }
+}
+
+fn msl_texture_type(
+    dim: ResourceDim,
+    ret: ReturnType,
+    is_uav: bool,
+    is_depth_cmp: bool,
+    for_sample: bool,
+) -> Result<String, DxbcError> {
     if is_depth_cmp {
         return match dim {
             ResourceDim::Texture2D => Ok("depth2d<float, access::sample>".into()),
@@ -284,8 +546,11 @@ fn msl_texture_type(dim: ResourceDim, ret: ReturnType, is_uav: bool, is_depth_cm
     } else if matches!(
         dim,
         ResourceDim::Buffer | ResourceDim::Texture2DMS | ResourceDim::Texture2DMSArray
-    ) || matches!(ret, ReturnType::Uint | ReturnType::Sint)
-    {
+    ) {
+        "access::read"
+    } else if for_sample {
+        "access::sample"
+    } else if matches!(ret, ReturnType::Uint | ReturnType::Sint) {
         "access::read"
     } else {
         "access::sample"
@@ -320,6 +585,14 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_preamble(&mut self) {
+        if self
+            .prog
+            .instructions
+            .iter()
+            .any(|i| i.precise_mask != 0 || i.opcode == Opcode::Mad)
+        {
+            self.out.push_str("// MT4_PRECISE_MATH\n");
+        }
         self.out.push_str(
             r#"#include <metal_stdlib>
 using namespace metal;
@@ -370,11 +643,11 @@ static inline uint mt4_ishl(uint a, uint b) { return a << (b & 31u); }
 static inline uint mt4_ushr(uint a, uint b) { return a >> (b & 31u); }
 static inline uint mt4_ishr(int a, uint b) { return as_type<uint>(a >> (b & 31u)); }
 
-static inline uint mt4_firstbit_hi(uint v) { return (v == 0u) ? 0xFFFFFFFFu : (31u - clz(v)); }
+static inline uint mt4_firstbit_hi(uint v) { return (v == 0u) ? 0xFFFFFFFFu : clz(v); }
 static inline uint mt4_firstbit_lo(uint v) { return (v == 0u) ? 0xFFFFFFFFu : ctz(v); }
 static inline uint mt4_firstbit_shi(int x) {
     uint v = (x < 0) ? ~uint(x) : uint(x);
-    return (v == 0u) ? 0xFFFFFFFFu : (31u - clz(v));
+    return (v == 0u) ? 0xFFFFFFFFu : clz(v);
 }
 
 static inline uint mt4_ubfe(uint w, uint o, uint v) {
@@ -419,16 +692,79 @@ static inline uint mt4_f32tof16(float f) {
 }
 static inline uint mt4_f16tof32(uint u) { return as_type<uint>(float(as_type<half>(ushort(u & 0xFFFFu)))); }
 
+static inline float mt4_precise_mad(float a, float b, float c) {
+#pragma clang fp contract(off)
+    volatile float p = a * b;
+    return p + c;
+}
+
+static inline uint mt4_msad4(uint ref, uint src, uint accum) {
+    uint sum = accum;
+    for (uint i = 0u; i < 4u; ++i) {
+        uint r = (ref >> (i * 8u)) & 0xFFu;
+        uint s = (src >> (i * 8u)) & 0xFFu;
+        if (r != 0u) {
+            sum += (r >= s) ? (r - s) : (s - r);
+        }
+    }
+    return sum;
+}
+
+static inline float2 mt4_sample_pos(uint count, uint idx) {
+    if (count == 2u) {
+        const float2 p2[2] = { float2(4.0f, 4.0f), float2(-4.0f, -4.0f) };
+        return (idx < 2u) ? (p2[idx] / 16.0f) : float2(0.0f);
+    }
+    if (count == 4u) {
+        const float2 p4[4] = {
+            float2(-2.0f, -6.0f), float2(6.0f, -2.0f),
+            float2(-6.0f, 2.0f), float2(2.0f, 6.0f)
+        };
+        return (idx < 4u) ? (p4[idx] / 16.0f) : float2(0.0f);
+    }
+    if (count == 8u) {
+        const float2 p8[8] = {
+            float2(1.0f, -3.0f), float2(-1.0f, 3.0f), float2(5.0f, 1.0f), float2(-3.0f, -5.0f),
+            float2(-5.0f, 5.0f), float2(-7.0f, -1.0f), float2(3.0f, 7.0f), float2(7.0f, -7.0f)
+        };
+        return (idx < 8u) ? (p8[idx] / 16.0f) : float2(0.0f);
+    }
+    if (count == 16u) {
+        const float2 p16[16] = {
+            float2(1.0f, 1.0f), float2(-1.0f, -3.0f), float2(-3.0f, 2.0f), float2(4.0f, -1.0f),
+            float2(-5.0f, -2.0f), float2(2.0f, 5.0f), float2(5.0f, 3.0f), float2(3.0f, -5.0f),
+            float2(-2.0f, 6.0f), float2(0.0f, -7.0f), float2(-4.0f, -6.0f), float2(-6.0f, 4.0f),
+            float2(-8.0f, 0.0f), float2(7.0f, -4.0f), float2(6.0f, 7.0f), float2(-7.0f, -8.0f)
+        };
+        return (idx < 16u) ? (p16[idx] / 16.0f) : float2(0.0f);
+    }
+    return float2(0.0f);
+}
+
 static inline uint mt4_load_buf_u32(uint64_t va, uint byte_len, uint64_t byte_off, bool bounded) {
     if (va == 0ul) return 0u;
     if (bounded && (byte_off + 4ul > uint64_t(byte_len))) return 0u;
-    return *reinterpret_cast<const device uint*>(va + byte_off);
+    uint64_t addr = va + byte_off;
+    if ((addr & 3ul) == 0ul) {
+        return *reinterpret_cast<const device uint*>(addr);
+    }
+    const device uchar* p = reinterpret_cast<const device uchar*>(addr);
+    return uint(p[0]) | (uint(p[1]) << 8u) | (uint(p[2]) << 16u) | (uint(p[3]) << 24u);
 }
 
 static inline void mt4_store_buf_u32(uint64_t va, uint byte_len, uint64_t byte_off, uint val, bool bounded) {
     if (va == 0ul) return;
     if (bounded && (byte_off + 4ul > uint64_t(byte_len))) return;
-    *reinterpret_cast<device uint*>(va + byte_off) = val;
+    uint64_t addr = va + byte_off;
+    if ((addr & 3ul) == 0ul) {
+        *reinterpret_cast<device uint*>(addr) = val;
+        return;
+    }
+    device uchar* p = reinterpret_cast<device uchar*>(addr);
+    p[0] = uchar(val & 0xFFu);
+    p[1] = uchar((val >> 8u) & 0xFFu);
+    p[2] = uchar((val >> 16u) & 0xFFu);
+    p[3] = uchar((val >> 24u) & 0xFFu);
 }
 
 static inline uint4 mt4_load_cb_u4(uint64_t va, uint byte_len, uint vec_idx, bool bounded) {
@@ -436,12 +772,21 @@ static inline uint4 mt4_load_cb_u4(uint64_t va, uint byte_len, uint vec_idx, boo
     uint64_t off = uint64_t(vec_idx) * 16ul;
     if (bounded && (off + 16ul > uint64_t(byte_len))) {
         uint4 res = uint4(0u);
-        if (off + 4ul <= uint64_t(byte_len)) res.x = *reinterpret_cast<const device uint*>(va + off);
-        if (off + 8ul <= uint64_t(byte_len)) res.y = *reinterpret_cast<const device uint*>(va + off + 4ul);
-        if (off + 12ul <= uint64_t(byte_len)) res.z = *reinterpret_cast<const device uint*>(va + off + 8ul);
+        if (off + 4ul <= uint64_t(byte_len)) res.x = mt4_load_buf_u32(va, byte_len, off, false);
+        if (off + 8ul <= uint64_t(byte_len)) res.y = mt4_load_buf_u32(va, byte_len, off + 4ul, false);
+        if (off + 12ul <= uint64_t(byte_len)) res.z = mt4_load_buf_u32(va, byte_len, off + 8ul, false);
         return res;
     }
-    return *reinterpret_cast<const device uint4*>(va + off);
+    uint64_t addr = va + off;
+    if ((addr & 15ul) == 0ul) {
+        return *reinterpret_cast<const device uint4*>(addr);
+    }
+    return uint4(
+        mt4_load_buf_u32(va, byte_len, off, false),
+        mt4_load_buf_u32(va, byte_len, off + 4ul, false),
+        mt4_load_buf_u32(va, byte_len, off + 8ul, false),
+        mt4_load_buf_u32(va, byte_len, off + 12ul, false)
+    );
 }
 
 static inline uint4 mt4_pack_texel(float4 v) { return as_type<uint4>(v); }
@@ -587,7 +932,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         self.prog.tgsms.iter().find(|d| d.index == id)
     }
 
-    fn emit_module(&mut self) -> Result<(String, Vec<DxbcStageInAttr>), DxbcError> {
+    fn emit_module(&mut self) -> Result<(String, Option<String>, Vec<DxbcStageInAttr>), DxbcError> {
         self.emit_preamble();
         self.emit_root_args_struct();
         self.emit_icb();
@@ -595,15 +940,15 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         match self.prog.stage {
             ShaderStage::Compute => {
                 self.emit_compute_entry()?;
-                Ok(("main_cs".to_string(), Vec::new()))
+                Ok(("main_cs".to_string(), None, Vec::new()))
             }
             ShaderStage::Vertex => {
-                let attrs = self.emit_vertex_entry()?;
-                Ok(("main_vs".to_string(), attrs))
+                let (attrs, so_ep) = self.emit_vertex_entry()?;
+                Ok(("main_vs".to_string(), so_ep, attrs))
             }
             ShaderStage::Pixel => {
                 self.emit_pixel_entry()?;
-                Ok(("main_ps".to_string(), Vec::new()))
+                Ok(("main_ps".to_string(), None, Vec::new()))
             }
             other => Err(DxbcError::UnsupportedStage(other)),
         }
@@ -715,7 +1060,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         Ok(())
     }
 
-    fn emit_vertex_entry(&mut self) -> Result<Vec<DxbcStageInAttr>, DxbcError> {
+    fn emit_vertex_entry(&mut self) -> Result<(Vec<DxbcStageInAttr>, Option<String>), DxbcError> {
         let mut stage_in_attrs = Vec::new();
         let mut vs_in_fields: Vec<(usize, &SigElement, u32)> = Vec::new();
         let mut has_vertex_id = false;
@@ -757,12 +1102,24 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 SystemValue::RenderTargetArrayIndex => {
                     self.out
                         .push_str("    uint rt_index [[render_target_array_index]];\n");
+                    self.out
+                        .push_str("    uint4 rt_index_v [[user(s_sv_rt_idx)]] [[flat]];\n");
+                    self.stage_out_vars.push(StageOutputVar {
+                        user_tag: "s_sv_rt_idx".to_string(),
+                        format_class: RtvFormatClass::Uint,
+                    });
                 }
                 SystemValue::ViewportArrayIndex => {
                     self.out
                         .push_str("    uint vp_index [[viewport_array_index]];\n");
+                    self.out
+                        .push_str("    uint4 vp_index_v [[user(s_sv_vp_idx)]] [[flat]];\n");
+                    self.stage_out_vars.push(StageOutputVar {
+                        user_tag: "s_sv_vp_idx".to_string(),
+                        format_class: RtvFormatClass::Uint,
+                    });
                 }
-                SystemValue::None => {
+                SystemValue::None | SystemValue::ClipDistance | SystemValue::CullDistance => {
                     let ty = msl_vec4_ty_for_sig(elem.component_type);
                     let tag = elem.msl_user_tag();
                     let flat = if matches!(
@@ -774,6 +1131,10 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                         ""
                     };
                     let _ = writeln!(self.out, "    {ty} out_{idx} [[user({tag})]]{flat};");
+                    self.stage_out_vars.push(StageOutputVar {
+                        user_tag: tag,
+                        format_class: sig_type_to_format_class(elem.component_type),
+                    });
                 }
                 _ => {}
             }
@@ -795,6 +1156,9 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         self.line("VsOut vs_out = {};");
         for (idx, elem) in self.container.outputs.iter().enumerate() {
             let reg = elem.register;
+            if (reg as usize) >= self.max_output_reg {
+                continue;
+            }
             match elem.system_value {
                 SystemValue::Position => {
                     self.line(&format!("vs_out.pos = as_type<float4>(o_reg[{reg}]);"));
@@ -805,6 +1169,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                         "vs_out.rt_index = o_reg[{reg}].{};",
                         lane_char(lane)
                     ));
+                    self.line("vs_out.rt_index_v = uint4(vs_out.rt_index, 0u, 0u, 0u);");
                 }
                 SystemValue::ViewportArrayIndex => {
                     let lane = first_mask_lane(elem.mask);
@@ -812,8 +1177,9 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                         "vs_out.vp_index = o_reg[{reg}].{};",
                         lane_char(lane)
                     ));
+                    self.line("vs_out.vp_index_v = uint4(vs_out.vp_index, 0u, 0u, 0u);");
                 }
-                SystemValue::None => {
+                SystemValue::None | SystemValue::ClipDistance | SystemValue::CullDistance => {
                     let cast = match elem.component_type {
                         SigComponentType::Uint32 => format!("o_reg[{reg}]"),
                         SigComponentType::Sint32 => format!("as_type<int4>(o_reg[{reg}])"),
@@ -902,11 +1268,154 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         self.indent = 0;
         self.out.push_str("}\n");
 
-        Ok(stage_in_attrs)
+        let so_ep = if let Some(so_plan) = self.so_plan {
+            if !so_plan.entries.is_empty() {
+                self.emit_vertex_so_entry(so_plan, &vs_in_fields)?;
+                Some("main_vs_so".to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok((stage_in_attrs, so_ep))
+    }
+
+    fn emit_vertex_so_entry(
+        &mut self,
+        so_plan: &StreamOutputPlan,
+        vs_in_fields: &[(usize, &SigElement, u32)],
+    ) -> Result<(), DxbcError> {
+        self.out.push_str(MT4_SO_MSL_HELPERS);
+        if self.max_output_reg > 0 {
+            self.out.push_str(
+                "\nstatic inline void mt4_write_so(thread const uint4* o_reg, constant Mt4SoDrawInfo& so, uint gid) {\n",
+            );
+            self.ret_stmt = "mt4_write_so(o_reg, so, gid); return;".to_string();
+        } else {
+            self.out.push_str(
+                "\nstatic inline void mt4_write_so(constant Mt4SoDrawInfo& so, uint gid) {\n",
+            );
+            self.ret_stmt = "mt4_write_so(so, gid); return;".to_string();
+        }
+        self.indent = 1;
+        let mut slot_byte_off = [0u32; 4];
+        for entry in &so_plan.entries {
+            if entry.stream != 0 || entry.output_slot >= 4 {
+                continue;
+            }
+            let slot = entry.output_slot as usize;
+            let field_off = slot_byte_off[slot];
+            slot_byte_off[slot] = slot_byte_off[slot].saturating_add((entry.component_count as u32) * 4);
+            if entry.semantic_name.is_empty() {
+                continue;
+            }
+            if let Some(out_elem) = self.container.outputs.iter().find(|o| {
+                o.semantic_name.eq_ignore_ascii_case(&entry.semantic_name)
+                    && o.semantic_index == entry.semantic_index
+            }) {
+                let reg = out_elem.register;
+                let base_lane = first_mask_lane(out_elem.mask);
+                for c in 0..entry.component_count {
+                    let lane = base_lane + (entry.start_component + c) as usize;
+                    if lane < 4 && (reg as usize) < self.max_output_reg {
+                        let off = field_off + (c as u32) * 4;
+                        self.line(&format!(
+                            "mt4_so_write_u32(so.targets[{slot}], gid, {off}u, o_reg[{reg}].{});",
+                            lane_char(lane)
+                        ));
+                    }
+                }
+            }
+        }
+        self.indent = 0;
+        self.out.push_str("}\n");
+
+        let mut fn_params = Vec::new();
+        if self.has_root_args {
+            fn_params.push("constant Mt4RootArgs* root_args [[buffer(2)]]".to_string());
+        }
+        fn_params.push("constant Mt4SoDrawInfo& so [[buffer(3)]]".to_string());
+        self.emit_static_sampler_params(&mut fn_params);
+        fn_params.push("uint gid [[thread_position_in_grid]]".to_string());
+
+        self.out.push_str("\nkernel void main_vs_so(\n");
+        for (i, p) in fn_params.iter().enumerate() {
+            let comma = if i + 1 < fn_params.len() { "," } else { "" };
+            let _ = writeln!(self.out, "    {p}{comma}");
+        }
+        self.out.push_str(") {\n");
+        self.indent = 1;
+        self.line("if (gid >= so.total_verts) return;");
+        self.line("uint inst = (so.emitted_per_inst > 0u) ? (gid / so.emitted_per_inst) : 0u;");
+        self.line("uint out_v = (so.emitted_per_inst > 0u) ? (gid % so.emitted_per_inst) : 0u;");
+        self.line("uint sv_vid = 0u;");
+        self.line("uint vb_vid = mt4_so_resolve_vid(so, out_v, sv_vid);");
+        self.line("uint v_vid = sv_vid;");
+        self.line("uint v_base_vert = 0u;");
+        self.line("uint v_iid = inst;");
+        self.line("uint v_base_inst = 0u;");
+        self.line("(void)vb_vid; (void)v_vid; (void)v_base_vert; (void)v_iid; (void)v_base_inst;");
+        self.emit_local_regs();
+
+        for (_, elem, _) in vs_in_fields {
+            if let Some(ve) = so_plan.input_elements.iter().find(|ie| {
+                ie.semantic_name.eq_ignore_ascii_case(&elem.semantic_name)
+                    && ie.semantic_index == elem.semantic_index
+            }) {
+                if ve.input_slot < 16 {
+                    let reg = elem.register;
+                    let idx_expr = if ve.per_instance {
+                        if ve.step_rate == 0 {
+                            "so.start_instance".to_string()
+                        } else {
+                            format!("(so.start_instance + (inst / {}u))", ve.step_rate)
+                        }
+                    } else {
+                        "vb_vid".to_string()
+                    };
+                    self.line(&format!(
+                        "v_reg[{reg}] = mt4_so_pull_attr(so.vbs[{}], {idx_expr}, {}u, {}u);",
+                        ve.input_slot, ve.byte_offset, ve.format
+                    ));
+                }
+            }
+        }
+        for elem in &self.container.inputs {
+            let reg = elem.register;
+            match elem.system_value {
+                SystemValue::VertexId => {
+                    for lane in 0..4 {
+                        if (elem.mask & (1 << lane)) != 0 {
+                            self.line(&format!("v_reg[{reg}].{} = sv_vid;", lane_char(lane)));
+                        }
+                    }
+                }
+                SystemValue::InstanceId => {
+                    for lane in 0..4 {
+                        if (elem.mask & (1 << lane)) != 0 {
+                            self.line(&format!("v_reg[{reg}].{} = inst;", lane_char(lane)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.emit_body()?;
+        let ret = self.ret_stmt.clone();
+        self.line(&ret);
+        self.indent = 0;
+        self.out.push_str("}\n");
+        Ok(())
     }
 
     fn emit_pixel_entry(&mut self) -> Result<(), DxbcError> {
-        let mut ps_in_fields: Vec<(usize, &SigElement, InterpMode)> = Vec::new();
+        let vs_outputs = self.ps_opts.and_then(|o| o.vs_outputs.as_deref());
+
+        let mut ps_in_fields: Vec<(usize, &SigElement, InterpMode, RtvFormatClass, String)> =
+            Vec::new();
         let mut has_pos_in = false;
         let mut has_ff_in = false;
         let mut has_prim_in = self.uses_operand_kind(OperandType::InputPrimitiveId);
@@ -924,7 +1433,16 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 SystemValue::RenderTargetArrayIndex => has_rt_idx_in = true,
                 SystemValue::ViewportArrayIndex => has_vp_idx_in = true,
                 SystemValue::Coverage => has_cov_in = true,
-                SystemValue::None => {
+                SystemValue::None | SystemValue::ClipDistance | SystemValue::CullDistance => {
+                    let tag = elem.msl_user_tag();
+                    let cls = if let Some(vs_vars) = vs_outputs {
+                        match vs_vars.iter().find(|v| v.user_tag == tag) {
+                            Some(v) => v.format_class,
+                            None => continue,
+                        }
+                    } else {
+                        sig_type_to_format_class(elem.component_type)
+                    };
                     let interp = self
                         .prog
                         .inputs
@@ -933,21 +1451,22 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                         .map(|d| d.interp)
                         .unwrap_or(InterpMode::Linear);
                     let idx = ps_in_fields.len();
-                    ps_in_fields.push((idx, elem, interp));
+                    ps_in_fields.push((idx, elem, interp, cls, tag));
                 }
                 _ => {}
             }
         }
+        let has_rt_idx_varying = has_rt_idx_in
+            && vs_outputs.is_none_or(|vs| vs.iter().any(|o| o.user_tag == "s_sv_rt_idx"));
+        let has_vp_idx_varying = has_vp_idx_in
+            && vs_outputs.is_none_or(|vs| vs.iter().any(|o| o.user_tag == "s_sv_vp_idx"));
+        let has_ps_in_struct = !ps_in_fields.is_empty() || has_rt_idx_varying || has_vp_idx_varying;
 
-        if !ps_in_fields.is_empty() {
+        if has_ps_in_struct {
             self.out.push_str("\nstruct PsIn {\n");
-            for (idx, elem, interp) in &ps_in_fields {
-                let ty = msl_vec4_ty_for_sig(elem.component_type);
-                let tag = elem.msl_user_tag();
-                let is_int = matches!(
-                    elem.component_type,
-                    SigComponentType::Uint32 | SigComponentType::Sint32
-                );
+            for (idx, _elem, interp, cls, tag) in &ps_in_fields {
+                let ty = msl_vec4_ty_for_class(*cls);
+                let is_int = matches!(cls, RtvFormatClass::Uint | RtvFormatClass::Sint);
                 let qual = if is_int || *interp == InterpMode::Constant {
                     " [[flat]]"
                 } else {
@@ -961,6 +1480,14 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                     }
                 };
                 let _ = writeln!(self.out, "    {ty} in_{idx} [[user({tag})]]{qual};");
+            }
+            if has_rt_idx_varying {
+                self.out
+                    .push_str("    uint4 ps_rt_idx_v [[user(s_sv_rt_idx)]] [[flat]];\n");
+            }
+            if has_vp_idx_varying {
+                self.out
+                    .push_str("    uint4 ps_vp_idx_v [[user(s_sv_vp_idx)]] [[flat]];\n");
             }
             self.out.push_str("};\n");
         }
@@ -989,33 +1516,66 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 .outputs
                 .iter()
                 .any(|e| e.system_value == SystemValue::Coverage);
-        let color_outs: Vec<&SigElement> = self
-            .container
-            .outputs
-            .iter()
-            .filter(|e| e.system_value == SystemValue::Target)
-            .collect();
-        let mut seen_rts = [false; 8];
-        for elem in &color_outs {
-            let rt = elem.semantic_index as usize;
-            if rt >= 8 || seen_rts[rt] {
-                return Err(DxbcError::EmitError(format!(
-                    "invalid or duplicate SV_Target{} in pixel shader output signature",
-                    elem.semantic_index
-                )));
+        let has_stencil_out = self.uses_operand_kind(OperandType::OutputStencilRef)
+            || self
+                .container
+                .outputs
+                .iter()
+                .any(|e| e.system_value == SystemValue::StencilRef);
+        let color_outs: Vec<(&SigElement, RtvFormatClass)> = {
+            let raw: Vec<&SigElement> = self
+                .container
+                .outputs
+                .iter()
+                .filter(|e| e.system_value == SystemValue::Target)
+                .collect();
+            let mut seen_rts = [false; 8];
+            let mut kept = Vec::new();
+            let dual_src = self.ps_opts.is_some_and(|o| o.dual_source_blending);
+            for elem in raw {
+                let rt = elem.semantic_index as usize;
+                if rt >= 8 || seen_rts[rt] {
+                    return Err(DxbcError::EmitError(format!(
+                        "invalid or duplicate SV_Target{} in pixel shader output signature",
+                        elem.semantic_index
+                    )));
+                }
+                seen_rts[rt] = true;
+                let cls_slot = if dual_src && rt == 1 { 0 } else { rt };
+                let cls = match self.ps_opts.map(|o| o.rtv_formats[cls_slot]) {
+                    Some(RtvFormatClass::Unused) => continue,
+                    Some(RtvFormatClass::Float) => RtvFormatClass::Float,
+                    Some(RtvFormatClass::Uint) => RtvFormatClass::Uint,
+                    Some(RtvFormatClass::Sint) => RtvFormatClass::Sint,
+                    Some(RtvFormatClass::Auto) | None => {
+                        sig_type_to_format_class(elem.component_type)
+                    }
+                };
+                kept.push((elem, cls));
             }
-            seen_rts[rt] = true;
-        }
-        let has_ps_out =
-            !color_outs.is_empty() || has_depth_out || has_depth_ge || has_depth_le || has_mask_out;
+            kept
+        };
+        let has_ps_out = !color_outs.is_empty()
+            || has_depth_out
+            || has_depth_ge
+            || has_depth_le
+            || has_mask_out
+            || has_stencil_out;
 
         let any_depth = has_depth_out || has_depth_ge || has_depth_le;
+        let dual_src = self.ps_opts.is_some_and(|o| o.dual_source_blending);
         if has_ps_out {
             self.out.push_str("\nstruct PsOut {\n");
-            for elem in &color_outs {
-                let ty = msl_vec4_ty_for_sig(elem.component_type);
+            for (elem, cls) in &color_outs {
+                let ty = msl_vec4_ty_for_class(*cls);
                 let rt = elem.semantic_index;
-                let _ = writeln!(self.out, "    {ty} color{rt} [[color({rt})]];");
+                if dual_src && rt == 0 {
+                    let _ = writeln!(self.out, "    {ty} color{rt} [[color(0), index(0)]];");
+                } else if dual_src && rt == 1 {
+                    let _ = writeln!(self.out, "    {ty} color{rt} [[color(0), index(1)]];");
+                } else {
+                    let _ = writeln!(self.out, "    {ty} color{rt} [[color({rt})]];");
+                }
             }
             if has_depth_out {
                 self.out.push_str("    float depth [[depth(any)]];\n");
@@ -1026,6 +1586,9 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             }
             if has_mask_out {
                 self.out.push_str("    uint sample_mask [[sample_mask]];\n");
+            }
+            if has_stencil_out {
+                self.out.push_str("    uint stencil [[stencil]];\n");
             }
             self.out.push_str("};\n");
 
@@ -1043,6 +1606,10 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 helper_params.push("uint o_mask");
                 helper_args.push("o_mask");
             }
+            if has_stencil_out {
+                helper_params.push("uint o_stencil");
+                helper_args.push("o_stencil");
+            }
             let _ = writeln!(
                 self.out,
                 "\nstatic inline PsOut mt4_pack_ps_out({}) {{",
@@ -1051,12 +1618,15 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             self.ret_stmt = format!("return mt4_pack_ps_out({});", helper_args.join(", "));
             self.indent = 1;
             self.line("PsOut ps_out = {};");
-            for elem in &color_outs {
+            for (elem, cls) in &color_outs {
                 let reg = elem.register;
+                if (reg as usize) >= self.max_output_reg {
+                    continue;
+                }
                 let rt = elem.semantic_index;
-                let cast = match elem.component_type {
-                    SigComponentType::Uint32 => format!("o_reg[{reg}]"),
-                    SigComponentType::Sint32 => format!("as_type<int4>(o_reg[{reg}])"),
+                let cast = match cls {
+                    RtvFormatClass::Uint => format!("o_reg[{reg}]"),
+                    RtvFormatClass::Sint => format!("as_type<int4>(o_reg[{reg}])"),
                     _ => format!("as_type<float4>(o_reg[{reg}])"),
                 };
                 self.line(&format!("ps_out.color{rt} = {cast};"));
@@ -1067,6 +1637,9 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             if has_mask_out {
                 self.line("ps_out.sample_mask = o_mask;");
             }
+            if has_stencil_out {
+                self.line("ps_out.stencil = o_stencil;");
+            }
             self.line("return ps_out;");
             self.indent = 0;
             self.out.push_str("}\n");
@@ -1075,7 +1648,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         }
 
         let mut fn_params = Vec::new();
-        if !ps_in_fields.is_empty() {
+        if has_ps_in_struct {
             fn_params.push("PsIn in [[stage_in]]".to_string());
         }
         if self.has_root_args {
@@ -1093,12 +1666,6 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         }
         if has_sample_in {
             fn_params.push("uint ps_sample [[sample_id]]".to_string());
-        }
-        if has_rt_idx_in {
-            fn_params.push("uint ps_rt_idx [[render_target_array_index]]".to_string());
-        }
-        if has_vp_idx_in {
-            fn_params.push("uint ps_vp_idx [[viewport_array_index]]".to_string());
         }
         if has_cov_in {
             fn_params.push("uint v_cov [[sample_mask]]".to_string());
@@ -1119,15 +1686,21 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         if has_mask_out {
             self.line("uint o_mask = 0xFFFFFFFFu;");
         }
+        if has_stencil_out {
+            self.line("uint o_stencil = 0u;");
+        }
 
-        for (idx, elem, _) in &ps_in_fields {
+        for (idx, elem, _, cls, _) in &ps_in_fields {
             let reg = elem.register;
+            if (reg as usize) >= self.max_input_reg {
+                continue;
+            }
             for lane in 0..4 {
                 if (elem.mask & (1 << lane)) != 0 {
                     let lc = lane_char(lane);
-                    let val = match elem.component_type {
-                        SigComponentType::Uint32 => format!("in.in_{idx}.{lc}"),
-                        SigComponentType::Sint32 => format!("mt4_i2u(in.in_{idx}.{lc})"),
+                    let val = match cls {
+                        RtvFormatClass::Uint => format!("in.in_{idx}.{lc}"),
+                        RtvFormatClass::Sint => format!("mt4_i2u(in.in_{idx}.{lc})"),
                         _ => format!("mt4_f2u(in.in_{idx}.{lc})"),
                     };
                     self.line(&format!("v_reg[{reg}].{lc} = {val};"));
@@ -1136,6 +1709,9 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         }
         for elem in &self.container.inputs {
             let reg = elem.register;
+            if (reg as usize) >= self.max_input_reg {
+                continue;
+            }
             match elem.system_value {
                 SystemValue::Position => {
                     for lane in 0..4 {
@@ -1170,16 +1746,26 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                     }
                 }
                 SystemValue::RenderTargetArrayIndex => {
+                    let src = if has_rt_idx_varying {
+                        "in.ps_rt_idx_v.x"
+                    } else {
+                        "0u"
+                    };
                     for lane in 0..4 {
                         if (elem.mask & (1 << lane)) != 0 {
-                            self.line(&format!("v_reg[{reg}].{} = ps_rt_idx;", lane_char(lane)));
+                            self.line(&format!("v_reg[{reg}].{} = {src};", lane_char(lane)));
                         }
                     }
                 }
                 SystemValue::ViewportArrayIndex => {
+                    let src = if has_vp_idx_varying {
+                        "in.ps_vp_idx_v.x"
+                    } else {
+                        "0u"
+                    };
                     for lane in 0..4 {
                         if (elem.mask & (1 << lane)) != 0 {
-                            self.line(&format!("v_reg[{reg}].{} = ps_vp_idx;", lane_char(lane)));
+                            self.line(&format!("v_reg[{reg}].{} = {src};", lane_char(lane)));
                         }
                     }
                 }
@@ -1482,6 +2068,10 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             }
             OperandType::OutputCoverageMask => {
                 self.line(&format!("o_mask = ({val_vec4_expr}).x;"));
+                return Ok(());
+            }
+            OperandType::OutputStencilRef => {
+                self.line(&format!("o_stencil = ({val_vec4_expr}).x;"));
                 return Ok(());
             }
             _ => {}
@@ -1865,11 +2455,14 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             | Opcode::AtomicIMax
             | Opcode::AtomicIMin
             | Opcode::AtomicUMax
-            | Opcode::AtomicUMin => 3,
+            | Opcode::AtomicUMin
+            | Opcode::SamplePos => 3,
+            Opcode::SampleInfo => 2,
             Opcode::MovC
             | Opcode::Mad
             | Opcode::IMad
             | Opcode::UMad
+            | Opcode::Msad
             | Opcode::UBfe
             | Opcode::IBfe
             | Opcode::IMul
@@ -1882,6 +2475,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             | Opcode::LdMs
             | Opcode::Sample
             | Opcode::Gather4
+            | Opcode::Gather4Po
             | Opcode::AtomicCmpStore
             | Opcode::ImmAtomicIAdd
             | Opcode::ImmAtomicAnd
@@ -1899,6 +2493,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             | Opcode::SampleC
             | Opcode::SampleCLz
             | Opcode::Gather4C
+            | Opcode::Gather4PoC
             | Opcode::ImmAtomicCmpExch => 5,
             Opcode::SampleD => 6,
             _ => 0,
@@ -1966,12 +2561,10 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             }
             Opcode::Mad => {
                 self.emit_float_alu(&ops[0], ins.saturate, |em, l| {
-                    Ok(format!(
-                        "fma({}, {}, {})",
-                        em.eval_f32(&ops[1], l)?,
-                        em.eval_f32(&ops[2], l)?,
-                        em.eval_f32(&ops[3], l)?
-                    ))
+                    let a = em.eval_f32(&ops[1], l)?;
+                    let b = em.eval_f32(&ops[2], l)?;
+                    let c = em.eval_f32(&ops[3], l)?;
+                    Ok(format!("mt4_precise_mad({a}, {b}, {c})"))
                 })?;
             }
             Opcode::Min => {
@@ -2619,9 +3212,23 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             | Opcode::SampleC
             | Opcode::SampleCLz
             | Opcode::Gather4
-            | Opcode::Gather4C => {
+            | Opcode::Gather4C
+            | Opcode::Gather4Po
+            | Opcode::Gather4PoC => {
                 self.emit_tex_sample(ins.opcode, ops, ins.sample_offset)?;
             }
+            Opcode::Msad => {
+                self.emit_lane_alu(&ops[0], false, |em, l| {
+                    Ok(format!(
+                        "mt4_msad4({}, {}, {})",
+                        em.eval_u32(&ops[1], l)?,
+                        em.eval_u32(&ops[2], l)?,
+                        em.eval_u32(&ops[3], l)?
+                    ))
+                })?;
+            }
+            Opcode::SampleInfo => self.emit_sample_info(ops, ins.controls)?,
+            Opcode::SamplePos => self.emit_sample_pos(ops)?,
             Opcode::ResInfo => self.emit_resinfo(ops, ins.controls)?,
             Opcode::BufInfo => self.emit_bufinfo(ops)?,
             Opcode::ImmAtomicAlloc | Opcode::ImmAtomicConsume => {
@@ -2851,9 +3458,11 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         &mut self,
         res_op: &Operand,
         is_depth_cmp: bool,
+        for_sample: bool,
     ) -> Result<ResourceDecl, DxbcError> {
         let (decl, binding, dyn_reg) = self.resolve_resource_binding(res_op)?;
-        let tex_ty = msl_texture_type(decl.dim, decl.return_type, decl.is_uav, is_depth_cmp)?;
+        let tex_ty =
+            msl_texture_type(decl.dim, decl.return_type, decl.is_uav, is_depth_cmp, for_sample)?;
         match binding {
             BindingLoc::TableEntry {
                 param_idx,
@@ -2894,7 +3503,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
 
         self.line("{");
         self.indent += 1;
-        let decl = self.emit_tex_entry_binding(res_op, false)?;
+        let decl = self.emit_tex_entry_binding(res_op, false, false)?;
         let cx = self.eval_i32(addr_op, 0)?;
         let cy = self.eval_i32(addr_op, 1)?;
         let cz = self.eval_i32(addr_op, 2)?;
@@ -3013,7 +3622,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         let (res_op, addr_op, val_op) = (&ops[0], &ops[1], &ops[2]);
         self.line("{");
         self.indent += 1;
-        let decl = self.emit_tex_entry_binding(res_op, false)?;
+        let decl = self.emit_tex_entry_binding(res_op, false, false)?;
         let vx = self.eval_u32(val_op, 0)?;
         let vy = self.eval_u32(val_op, 1)?;
         let vz = self.eval_u32(val_op, 2)?;
@@ -3085,13 +3694,24 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         ops: &[Operand],
         offset: [i8; 3],
     ) -> Result<(), DxbcError> {
-        let (dst, addr_op, res_op, samp_op) = (&ops[0], &ops[1], &ops[2], &ops[3]);
-        let is_cmp = matches!(opcode, Opcode::SampleC | Opcode::SampleCLz | Opcode::Gather4C);
-        let is_gather = matches!(opcode, Opcode::Gather4 | Opcode::Gather4C);
+        let is_po = matches!(opcode, Opcode::Gather4Po | Opcode::Gather4PoC);
+        let (dst, addr_op, res_op, samp_op) = if is_po {
+            (&ops[0], &ops[1], &ops[3], &ops[4])
+        } else {
+            (&ops[0], &ops[1], &ops[2], &ops[3])
+        };
+        let is_cmp = matches!(
+            opcode,
+            Opcode::SampleC | Opcode::SampleCLz | Opcode::Gather4C | Opcode::Gather4PoC
+        );
+        let is_gather = matches!(
+            opcode,
+            Opcode::Gather4 | Opcode::Gather4C | Opcode::Gather4Po | Opcode::Gather4PoC
+        );
 
         self.line("{");
         self.indent += 1;
-        let decl = self.emit_tex_entry_binding(res_op, is_cmp)?;
+        let decl = self.emit_tex_entry_binding(res_op, is_cmp, true)?;
         let samp_expr = self.resolve_sampler_expr(samp_op)?;
         let u = self.eval_f32(addr_op, 0)?;
         let v = self.eval_f32(addr_op, 1)?;
@@ -3106,9 +3726,27 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 args.push(u);
                 args.push(format!("uint(max(0.0f, floor(({v}) + 0.5f)))"));
             }
-            ResourceDim::Texture2D => args.push(format!("float2({u}, {v})")),
+            ResourceDim::Texture2D => {
+                if is_po {
+                    let ox = self.eval_i32(&ops[2], 0)?;
+                    let oy = self.eval_i32(&ops[2], 1)?;
+                    args.push(format!(
+                        "(float2({u}, {v}) + float2(float({ox}) / float(max(_te.tex.get_width(), 1u)), float({oy}) / float(max(_te.tex.get_height(), 1u))))"
+                    ));
+                } else {
+                    args.push(format!("float2({u}, {v})"));
+                }
+            }
             ResourceDim::Texture2DArray => {
-                args.push(format!("float2({u}, {v})"));
+                if is_po {
+                    let ox = self.eval_i32(&ops[2], 0)?;
+                    let oy = self.eval_i32(&ops[2], 1)?;
+                    args.push(format!(
+                        "(float2({u}, {v}) + float2(float({ox}) / float(max(_te.tex.get_width(), 1u)), float({oy}) / float(max(_te.tex.get_height(), 1u))))"
+                    ));
+                } else {
+                    args.push(format!("float2({u}, {v})"));
+                }
                 args.push(format!("uint(max(0.0f, floor(({w}) + 0.5f)))"));
             }
             ResourceDim::Texture3D => args.push(format!("float3({u}, {v}, {w})")),
@@ -3125,7 +3763,8 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         }
 
         if is_cmp {
-            let ref_val = self.eval_f32(&ops[4], ops[4].first_selected_lane())?;
+            let cmp_op = if is_po { &ops[5] } else { &ops[4] };
+            let ref_val = self.eval_f32(cmp_op, cmp_op.first_selected_lane())?;
             args.push(ref_val);
         }
 
@@ -3241,12 +3880,77 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         Ok(())
     }
 
+    fn emit_sample_info(&mut self, ops: &[Operand], controls: u32) -> Result<(), DxbcError> {
+        let (dst, src_op) = (&ops[0], &ops[1]);
+        let ret_uint = (controls & 1) != 0;
+        self.line("{");
+        self.indent += 1;
+        self.line("uint _sc = 1u;");
+        if src_op.kind == OperandType::Rasterizer {
+            let sc = self.ps_opts.map_or(1, |o| o.sample_count.max(1));
+            self.line(&format!("_sc = {sc}u;"));
+        } else {
+            let decl = self.emit_tex_entry_binding(src_op, false, false)?;
+            self.line("if (_te_raw.tex_id != 0ul) {");
+            if matches!(
+                decl.dim,
+                ResourceDim::Texture2DMS | ResourceDim::Texture2DMSArray
+            ) {
+                self.line("    _sc = _te.tex.get_num_samples();");
+            } else {
+                self.line("    _sc = 1u;");
+            }
+            self.line("} else { _sc = 0u; }");
+        }
+        let val_expr = if ret_uint {
+            "uint4(_sc, 0u, 0u, 0u)"
+        } else {
+            "as_type<uint4>(float4(float(_sc), 0.0f, 0.0f, 0.0f))"
+        };
+        let swizzled = Self::apply_resource_swizzle(src_op, val_expr);
+        self.emit_store_dst(dst, &swizzled)?;
+        self.indent -= 1;
+        self.line("}");
+        Ok(())
+    }
+
+    fn emit_sample_pos(&mut self, ops: &[Operand]) -> Result<(), DxbcError> {
+        let (dst, src_op, idx_op) = (&ops[0], &ops[1], &ops[2]);
+        let idx = self.eval_u32(idx_op, idx_op.first_selected_lane())?;
+        self.line("{");
+        self.indent += 1;
+        self.line("uint _sc = 1u;");
+        if src_op.kind == OperandType::Rasterizer {
+            let sc = self.ps_opts.map_or(1, |o| o.sample_count.max(1));
+            self.line(&format!("_sc = {sc}u;"));
+        } else {
+            let decl = self.emit_tex_entry_binding(src_op, false, false)?;
+            self.line("if (_te_raw.tex_id != 0ul) {");
+            if matches!(
+                decl.dim,
+                ResourceDim::Texture2DMS | ResourceDim::Texture2DMSArray
+            ) {
+                self.line("    _sc = _te.tex.get_num_samples();");
+            } else {
+                self.line("    _sc = 1u;");
+            }
+            self.line("} else { _sc = 0u; }");
+        }
+        self.line(&format!("float2 _sp = mt4_sample_pos(_sc, {idx});"));
+        let swizzled =
+            Self::apply_resource_swizzle(src_op, "as_type<uint4>(float4(_sp.x, _sp.y, 0.0f, 0.0f))");
+        self.emit_store_dst(dst, &swizzled)?;
+        self.indent -= 1;
+        self.line("}");
+        Ok(())
+    }
+
     fn emit_resinfo(&mut self, ops: &[Operand], controls: u32) -> Result<(), DxbcError> {
         let (dst, mip_op, res_op) = (&ops[0], &ops[1], &ops[2]);
         let ret_mode = ResInfoReturnType::from_controls(controls);
         self.line("{");
         self.indent += 1;
-        let decl = self.emit_tex_entry_binding(res_op, false)?;
+        let decl = self.emit_tex_entry_binding(res_op, false, false)?;
         let mip = self.eval_u32(mip_op, mip_op.first_selected_lane())?;
         self.line(&format!("uint _mip = {mip};"));
         self.line("uint4 _dims = uint4(0u);");
@@ -3311,7 +4015,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         self.line("{");
         self.indent += 1;
         if decl_peek.dim == ResourceDim::Buffer {
-            let _ = self.emit_tex_entry_binding(res_op, false)?;
+            let _ = self.emit_tex_entry_binding(res_op, false, false)?;
             self.line("uint _cnt = 0u;");
             self.line("if (_te_raw.tex_id != 0ul) {");
             self.line("    uint _pad = uint((_te.metadata >> 32) & 0xFFFFul);");
@@ -3472,7 +4176,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 } else {
                     ReturnType::Uint
                 };
-                let tex_ty = msl_texture_type(decl.dim, ret_ty, true, false)?;
+                let tex_ty = msl_texture_type(decl.dim, ret_ty, true, false, false)?;
                 let BindingLoc::TableEntry {
                     param_idx,
                     offset_in_descriptors,

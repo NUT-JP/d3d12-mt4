@@ -625,6 +625,14 @@ fragment float4 fs_ind(VsOut in [[stage_in]]) {
         stencil_write_mask: 0xff,
         has_stream_output: 0,
         _pad_st: [0; 1],
+        front_stencil_fail_op: 1,
+        front_stencil_depth_fail_op: 1,
+        front_stencil_pass_op: 1,
+        front_stencil_func: 8,
+        back_stencil_fail_op: 1,
+        back_stencil_depth_fail_op: 1,
+        back_stencil_pass_op: 1,
+        back_stencil_func: 8,
         blend_enable: [0; 8],
         src_blend: [2; 8],
         dst_blend: [1; 8],
@@ -633,6 +641,12 @@ fragment float4 fs_ind(VsOut in [[stage_in]]) {
         dst_blend_alpha: [1; 8],
         blend_op_alpha: [1; 8],
         render_target_write_mask: [0x0f; 8],
+        so_entries_ptr: core::ptr::null(),
+        num_so_entries: 0,
+        so_num_strides: 0,
+        so_strides: [0; 4],
+        so_rasterized_stream: 0,
+        ib_strip_cut_value: 0,
         out_pso: 0,
     };
     assert_eq!(
@@ -774,7 +788,7 @@ fragment float4 fs_ind(VsOut in [[stage_in]]) {
         sampler_min_lod: 0.0,
         sampler_max_lod: 0.0,
         sampler_border_color: [0.0; 4],
-        _pad: 0,
+        dsv_flags: 0,
     };
     assert_eq!(
         unsafe { call_op(&engine, Mt4UnixOp::CreateView, &mut create_rtv) },
@@ -862,6 +876,8 @@ fragment float4 fs_ind(VsOut in [[stage_in]]) {
         &CmdClearRenderTargetView {
             rtv_handle: rtv_heap.out_cpu_start,
             color: [0.0, 0.0, 0.0, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -977,6 +993,8 @@ fragment float4 fs_ind(VsOut in [[stage_in]]) {
         &CmdClearRenderTargetView {
             rtv_handle: rtv_heap.out_cpu_start,
             color: [0.0, 0.0, 0.0, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1198,7 +1216,7 @@ fn query_heap_timestamp_occlusion_and_binary_occlusion_on_gpu() {
         sampler_min_lod: 0.0,
         sampler_max_lod: 0.0,
         sampler_border_color: [0.0; 4],
-        _pad: 0,
+        dsv_flags: 0,
     };
     assert_eq!(
         unsafe { call_op(&engine, Mt4UnixOp::CreateView, &mut create_rtv) },
@@ -1285,6 +1303,14 @@ fragment float4 fs_white() {
         stencil_write_mask: 0xff,
         has_stream_output: 0,
         _pad_st: [0; 1],
+        front_stencil_fail_op: 1,
+        front_stencil_depth_fail_op: 1,
+        front_stencil_pass_op: 1,
+        front_stencil_func: 8,
+        back_stencil_fail_op: 1,
+        back_stencil_depth_fail_op: 1,
+        back_stencil_pass_op: 1,
+        back_stencil_func: 8,
         blend_enable: [0; 8],
         src_blend: [2; 8],
         dst_blend: [1; 8],
@@ -1293,6 +1319,12 @@ fragment float4 fs_white() {
         dst_blend_alpha: [1; 8],
         blend_op_alpha: [1; 8],
         render_target_write_mask: [0x0f; 8],
+        so_entries_ptr: core::ptr::null(),
+        num_so_entries: 0,
+        so_num_strides: 0,
+        so_strides: [0; 4],
+        so_rasterized_stream: 0,
+        ib_strip_cut_value: 0,
         out_pso: 0,
     };
     assert_eq!(
@@ -1348,6 +1380,8 @@ fragment float4 fs_white() {
         &CmdClearRenderTargetView {
             rtv_handle: rtv_heap.out_cpu_start,
             color: [0.0, 0.0, 0.0, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1359,7 +1393,7 @@ fragment float4 fs_white() {
             stencil: 0,
             _pad: [0; 3],
             depth: 0.5,
-            _pad2: 0,
+            rect_count: 0,
         },
     );
     push_cmd(

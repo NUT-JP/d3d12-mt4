@@ -330,7 +330,7 @@ fn end_to_end_unix_op_compute_copy_render_readback() {
         sampler_min_lod: 0.0,
         sampler_max_lod: 0.0,
         sampler_border_color: [0.0; 4],
-        _pad: 0,
+        dsv_flags: 0,
     };
     assert_eq!(
         unsafe { call_op(&engine, Mt4UnixOp::CreateView, &mut create_srv) },
@@ -501,6 +501,14 @@ fragment float4 fs_copy_tint(VsOut in [[stage_in]], texture2d<float> src_tex [[t
         stencil_write_mask: 0xff,
         has_stream_output: 0,
         _pad_st: [0; 1],
+        front_stencil_fail_op: 1,
+        front_stencil_depth_fail_op: 1,
+        front_stencil_pass_op: 1,
+        front_stencil_func: 8,
+        back_stencil_fail_op: 1,
+        back_stencil_depth_fail_op: 1,
+        back_stencil_pass_op: 1,
+        back_stencil_func: 8,
         blend_enable: [0; 8],
         src_blend: [2; 8],
         dst_blend: [1; 8],
@@ -509,6 +517,12 @@ fragment float4 fs_copy_tint(VsOut in [[stage_in]], texture2d<float> src_tex [[t
         dst_blend_alpha: [1; 8],
         blend_op_alpha: [1; 8],
         render_target_write_mask: [0x0f; 8],
+        so_entries_ptr: core::ptr::null(),
+        num_so_entries: 0,
+        so_num_strides: 0,
+        so_strides: [0; 4],
+        so_rasterized_stream: 0,
+        ib_strip_cut_value: 0,
         out_pso: 0,
     };
     assert_eq!(
@@ -605,6 +619,8 @@ fragment float4 fs_copy_tint(VsOut in [[stage_in]], texture2d<float> src_tex [[t
         &CmdClearRenderTargetView {
             rtv_handle: rtv_heap.out_cpu_start,
             color: [0.0, 0.0, 0.0, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(&mut pod, CmdOp::SetGraphicsRootSignature, &CmdSetHandle { handle: gfx_rs_args.out_rs });
@@ -1098,7 +1114,7 @@ fn swapchain_offscreen_backbuffers_and_bounds_checks() {
             sampler_min_lod: 0.0,
             sampler_max_lod: 0.0,
             sampler_border_color: [0.0; 4],
-            _pad: 0,
+            dsv_flags: 0,
         })
         .unwrap();
 
@@ -1138,6 +1154,8 @@ fn swapchain_offscreen_backbuffers_and_bounds_checks() {
         &CmdClearRenderTargetView {
             rtv_handle: rtv_cpu,
             color: [0.25, 0.5, 0.75, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd_tail(
@@ -1424,7 +1442,7 @@ fn phase2_integrated_end_to_end_cache_tbdr_bindless_multiqueue_residency() {
         sampler_min_lod: 0.0,
         sampler_max_lod: 0.0,
         sampler_border_color: [0.0; 4],
-        _pad: 0,
+        dsv_flags: 0,
     };
     // cpu_srv[0] = SRV(src_tex), cpu_srv[1] = CBV(src_upload)
     engine.create_view(&base_view_args).unwrap();
@@ -1631,6 +1649,14 @@ fragment float4 fs_tint(constant Tint &t [[buffer(0)]], texture2d<float> tex [[t
                 stencil_write_mask: 0xff,
                 has_stream_output: 0,
                 _pad_st: [0; 1],
+                front_stencil_fail_op: 1,
+                front_stencil_depth_fail_op: 1,
+                front_stencil_pass_op: 1,
+                front_stencil_func: 8,
+                back_stencil_fail_op: 1,
+                back_stencil_depth_fail_op: 1,
+                back_stencil_pass_op: 1,
+                back_stencil_func: 8,
                 blend_enable: [0; 8],
                 src_blend: [2; 8],
                 dst_blend: [1; 8],
@@ -1639,6 +1665,12 @@ fragment float4 fs_tint(constant Tint &t [[buffer(0)]], texture2d<float> tex [[t
                 dst_blend_alpha: [1; 8],
                 blend_op_alpha: [1; 8],
                 render_target_write_mask: [0x0f; 8],
+                so_entries_ptr: core::ptr::null(),
+                num_so_entries: 0,
+                so_num_strides: 0,
+                so_strides: [0; 4],
+                so_rasterized_stream: 0,
+                ib_strip_cut_value: 0,
                 out_pso: 0,
             },
         )
@@ -1705,6 +1737,8 @@ fragment float4 fs_tint(constant Tint &t [[buffer(0)]], texture2d<float> tex [[t
         &CmdClearRenderTargetView {
             rtv_handle: rtv_transient,
             color: [0.0, 0.0, 0.0, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1771,6 +1805,8 @@ fragment float4 fs_tint(constant Tint &t [[buffer(0)]], texture2d<float> tex [[t
         &CmdClearRenderTargetView {
             rtv_handle: rtv_final,
             color: [0.0, 0.0, 0.0, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(
@@ -1818,6 +1854,8 @@ fragment float4 fs_tint(constant Tint &t [[buffer(0)]], texture2d<float> tex [[t
         &CmdClearRenderTargetView {
             rtv_handle: rtv_transient_alias,
             color: [1.0, 1.0, 1.0, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
         },
     );
     push_cmd(

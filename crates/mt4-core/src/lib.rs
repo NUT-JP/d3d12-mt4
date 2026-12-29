@@ -257,7 +257,11 @@ impl Mt4Engine {
                 }
             }
             x if x == Mt4ObjectKind::Fence as u32 => {
-                self.tables.fences.remove(Handle::from_raw(handle));
+                if let Some(fence) = self.tables.fences.remove(Handle::from_raw(handle)) {
+                    // D3D12 contract: releasing the final fence reference unblocks all
+                    // pending GPU queue waits and CPU event waiters on that fence.
+                    fence.destroy_signal_max();
+                }
             }
             x if x == Mt4ObjectKind::SwapChain as u32 => {
                 self.tables.swapchains.remove(Handle::from_raw(handle));
@@ -691,17 +695,18 @@ impl Mt4Engine {
             device.register_resource_handle(&counter_res, args.counter_resource);
             entry.resource_id = final_va;
         }
-        if let Some(tex) = &entry.texture {
-            let vraw = mt4_hal::Mt4Allocation::allocation_raw(tex) as usize;
-            if vraw != 0 {
-                device.residency.add_raw_allocation(vraw);
-            }
-        }
+        let new_vraw = entry
+            .texture
+            .as_ref()
+            .map_or(0, |tex| mt4_hal::Mt4Allocation::allocation_raw(tex) as usize);
         if matches!(entry.kind, DescriptorKind::Rtv | DescriptorKind::Dsv) {
             let snap_id = device.record_view_snapshot(entry.clone());
             entry.snapshot_id = snap_id;
         }
         let prev = heap.swap_slot(slot_idx, entry)?;
+        if new_vraw != 0 {
+            device.residency.add_raw_allocation(new_vraw);
+        }
         if let Some(old_tex) = prev.and_then(|p| p.texture) {
             let old_raw = mt4_hal::Mt4Allocation::allocation_raw(&old_tex) as usize;
             if old_raw != 0 {
@@ -735,13 +740,28 @@ impl Mt4Engine {
                 args.heap_type, dst_heap.heap_type, src_heap.heap_type
             )));
         }
-        descriptor_heap::copy_descriptors_simple(
+        let (added_vraws, displaced_textures) = descriptor_heap::copy_descriptors_simple(
             &dst_heap,
             dst_start,
             &src_heap,
             src_start,
             args.num as usize,
-        )
+        )?;
+        for vraw in added_vraws {
+            device.residency.add_raw_allocation(vraw);
+        }
+        if !displaced_textures.is_empty() {
+            let trackers = device.queue_trackers();
+            for old_tex in displaced_textures {
+                let old_raw = mt4_hal::Mt4Allocation::allocation_raw(&old_tex) as usize;
+                if old_raw != 0 {
+                    device
+                        .residency
+                        .retire_allocation(&trackers, old_raw, Box::new(old_tex));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn create_root_signature(
@@ -762,11 +782,16 @@ impl Mt4Engine {
         args: &UnixCreateComputePipelineStateArgs,
     ) -> Mt4Result<Handle<PipelineStateTag>> {
         let device = self.get_device(dev)?;
-        let root_sig = self
-            .tables
-            .root_signatures
-            .get(rs)
-            .ok_or_else(|| Mt4Error::InvalidArg("invalid RootSignature handle".into()))?;
+        let root_sig = if rs.is_null() {
+            let embedded = RootSignatureState::from_blob(&device.hal, cs_bytes)
+                .map_err(|e| Mt4Error::InvalidArg(format!("missing embedded root signature: {e}")))?;
+            Arc::new(embedded)
+        } else {
+            self.tables
+                .root_signatures
+                .get(rs)
+                .ok_or_else(|| Mt4Error::InvalidArg("invalid RootSignature handle".into()))?
+        };
         let pso = device
             .pso_cache
             .create_compute_pso(&device.hal, root_sig, cs_bytes, args)?;
@@ -786,18 +811,55 @@ impl Mt4Engine {
         input_elements: &[InputElementWire],
         args: &UnixCreateGraphicsPipelineStateArgs,
     ) -> Mt4Result<Handle<PipelineStateTag>> {
+        self.create_graphics_pipeline_state_with_so(
+            dev,
+            rs,
+            vs_bytes,
+            ps_bytes,
+            input_elements,
+            &[],
+            args,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_graphics_pipeline_state_with_so(
+        &self,
+        dev: Handle<DeviceTag>,
+        rs: Handle<RootSignatureTag>,
+        vs_bytes: &[u8],
+        ps_bytes: Option<&[u8]>,
+        input_elements: &[InputElementWire],
+        so_entries: &[mt4_wire::SoDeclarationEntryWire],
+        args: &UnixCreateGraphicsPipelineStateArgs,
+    ) -> Mt4Result<Handle<PipelineStateTag>> {
         let device = self.get_device(dev)?;
-        let root_sig = self
-            .tables
-            .root_signatures
-            .get(rs)
-            .ok_or_else(|| Mt4Error::InvalidArg("invalid RootSignature handle".into()))?;
-        let pso = device.pso_cache.create_graphics_pso(
+        let root_sig = if rs.is_null() {
+            let embedded = RootSignatureState::from_blob(&device.hal, vs_bytes)
+                .or_else(|e| {
+                    if let Some(ps) = ps_bytes {
+                        RootSignatureState::from_blob(&device.hal, ps)
+                    } else {
+                        Err(e)
+                    }
+                })
+                .map_err(|e| {
+                    Mt4Error::InvalidArg(format!("missing embedded root signature: {e}"))
+                })?;
+            Arc::new(embedded)
+        } else {
+            self.tables
+                .root_signatures
+                .get(rs)
+                .ok_or_else(|| Mt4Error::InvalidArg("invalid RootSignature handle".into()))?
+        };
+        let pso = device.pso_cache.create_graphics_pso_with_so(
             &device.hal,
             root_sig,
             vs_bytes,
             ps_bytes,
             input_elements,
+            so_entries,
             args,
         )?;
         let handle = self.tables.pipelines.insert(pso);
@@ -1223,12 +1285,21 @@ impl Mt4Engine {
             }
             core::slice::from_raw_parts(a.input_elements_ptr, a.num_input_elements as usize)
         };
-        let h = self.create_graphics_pipeline_state(
+        let so_entries = if a.num_so_entries == 0 {
+            &[]
+        } else {
+            if a.so_entries_ptr.is_null() || a.num_so_entries > 128 {
+                return Err(Mt4Error::InvalidArg("invalid so_entries_ptr/num_so_entries".into()));
+            }
+            core::slice::from_raw_parts(a.so_entries_ptr, a.num_so_entries as usize)
+        };
+        let h = self.create_graphics_pipeline_state_with_so(
             Handle::from_raw(a.device),
             Handle::from_raw(a.root_signature),
             vs,
             ps,
             elems,
+            so_entries,
             a,
         )?;
         a.out_pso = h.raw();

@@ -134,6 +134,17 @@ impl CommandQueueState {
         epoch
     }
 
+    pub fn execute_internal(&self, cmd_buf: &Mt4CommandBuffer) -> u64 {
+        let _exec_guard = self.execute_lock.lock().unwrap();
+        self.device.residency.commit_pending();
+        self.hal.commit(&[cmd_buf]);
+
+        let epoch = self.tracker.next_epoch();
+        self.hal.signal_event(&self.tracker.event, epoch);
+        self.tracker.mark_submitted(epoch);
+        epoch
+    }
+
     pub fn signal(&self, fence: &Arc<FenceState>, value: u64) {
         let _exec_guard = self.execute_lock.lock().unwrap();
         let epoch = self.tracker.next_epoch();

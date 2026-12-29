@@ -1,12 +1,13 @@
 //! DXGI SwapChain backed by `CAMetalLayer` (via optional `MetalLayerProvider`) + persistent offscreen backbuffers.
 
 use core::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::io::Write;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use mt4_hal::{
     Mt4Allocation, Mt4CommandAllocator, Mt4CommandBuffer, Mt4Device, Mt4MetalLayer, Mt4Origin,
-    Mt4PixelFormat, Mt4Size, Mt4Stages, Mt4StorageMode, Mt4TextureType, Mt4TextureUsage,
-    Mt4VisibilityOptions, TextureDescriptor,
+    Mt4PixelFormat, Mt4ResourceOptions, Mt4Size, Mt4Stages, Mt4StorageMode, Mt4Texture,
+    Mt4TextureType, Mt4TextureUsage, Mt4VisibilityOptions, TextureDescriptor,
 };
 use mt4_wire::{Handle, ResourceTag};
 
@@ -71,8 +72,26 @@ struct SwapChainInner {
     mt4_format: Mt4PixelFormat,
     buffer_count: u32,
     current_index: u32,
+    present_count: u64,
     backbuffer_handles: Vec<Handle<ResourceTag>>,
     slots: Vec<PresentSlot>,
+}
+
+fn capture_config() -> Option<&'static (u64, String)> {
+    static CFG: OnceLock<Option<(u64, String)>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let path = std::env::var("MT4_CAPTURE_PATH").ok()?;
+        if path.is_empty() {
+            return None;
+        }
+        let frame = std::env::var("MT4_CAPTURE_FRAME")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(10)
+            .max(1);
+        Some((frame, path))
+    })
+    .as_ref()
 }
 
 pub struct SwapChainState {
@@ -124,6 +143,7 @@ impl SwapChainState {
                 mt4_format,
                 buffer_count,
                 current_index: 0,
+                present_count: 0,
                 backbuffer_handles,
                 slots,
             }),
@@ -148,6 +168,24 @@ impl SwapChainState {
         let idx = guard.current_index as usize;
         let buffer_count = guard.buffer_count;
         let bb_handle = guard.backbuffer_handles[idx];
+        let fmt = guard.mt4_format;
+        guard.present_count += 1;
+        let frame_no = guard.present_count;
+
+        if let Some((target_frame, capture_path)) = capture_config() {
+            if frame_no == *target_frame {
+                if let Some(bb_res) = self.queue.device.tables.resources.get(bb_handle) {
+                    if let Some(src_tex) = bb_res.as_texture() {
+                        let _ = self.capture_texture_ppm(
+                            src_tex,
+                            fmt,
+                            &mut guard.slots[idx],
+                            capture_path,
+                        );
+                    }
+                }
+            }
+        }
 
         if let Some(surf) = &self.surface {
             if let Some(drawable) = surf.layer.next_drawable() {
@@ -210,6 +248,100 @@ impl SwapChainState {
         }
 
         guard.current_index = (guard.current_index + 1) % buffer_count;
+        Ok(())
+    }
+
+    fn capture_texture_ppm(
+        &self,
+        src_tex: &Mt4Texture,
+        fmt: Mt4PixelFormat,
+        slot: &mut PresentSlot,
+        out_path: &str,
+    ) -> Mt4Result<()> {
+        let w = src_tex.width().max(1);
+        let h = src_tex.height().max(1);
+        let bpr = (w * 4).next_multiple_of(256);
+        let total_bytes = (bpr as u64) * (h as u64);
+        let readback = self
+            .queue
+            .device
+            .hal
+            .new_buffer(total_bytes, Mt4ResourceOptions::STORAGE_MODE_SHARED)?;
+        let raw_alloc = readback.allocation_raw();
+        self.queue.device.residency.add_allocation(&readback);
+
+        if slot.last_epoch > 0 {
+            self.queue.tracker.wait_epoch(slot.last_epoch, 5_000);
+        }
+        slot.alloc.reset();
+        slot.cmd_buf.begin(&mut slot.alloc);
+        slot.cmd_buf
+            .use_residency_set(self.queue.device.residency.residency_set());
+        {
+            let mut enc = slot.cmd_buf.compute_encoder()?;
+            enc.barrier_after_queue_stages(
+                Mt4Stages::ALL_RENDER | Mt4Stages::ALL_COMPUTE,
+                Mt4Stages::BLIT,
+                Mt4VisibilityOptions::DEVICE,
+            );
+            enc.copy_texture_to_buffer(
+                src_tex,
+                0,
+                0,
+                Mt4Origin { x: 0, y: 0, z: 0 },
+                Mt4Size {
+                    width: w as u64,
+                    height: h as u64,
+                    depth: 1,
+                },
+                &readback,
+                0,
+                bpr,
+                bpr * h,
+            );
+            enc.end();
+        }
+        slot.cmd_buf.end();
+
+        let epoch = self.queue.execute_internal(&slot.cmd_buf);
+        slot.last_epoch = epoch;
+        let _ = self.queue.tracker.wait_epoch(epoch, 5_000);
+
+        let bgra = matches!(
+            fmt,
+            Mt4PixelFormat::BGRA8_UNORM | Mt4PixelFormat::BGRA8_UNORM_SRGB
+        );
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        if let Some(bytes) = unsafe { readback.as_slice() } {
+            for y in 0..(h as usize) {
+                let row = &bytes[(y * bpr as usize)..(y * bpr as usize + (w as usize) * 4)];
+                for px in row.chunks_exact(4) {
+                    if bgra {
+                        rgb.extend_from_slice(&[px[2], px[1], px[0]]);
+                    } else {
+                        rgb.extend_from_slice(&[px[0], px[1], px[2]]);
+                    }
+                }
+            }
+        }
+
+        let trackers = self.queue.device.queue_trackers();
+        self.queue.device.residency.retire_allocation(
+            &trackers,
+            raw_alloc as usize,
+            Box::new(readback),
+        );
+
+        if rgb.len() == (w as usize) * (h as usize) * 3 {
+            let tmp_path = format!("{out_path}.tmp");
+            if let Ok(mut f) = std::fs::File::create(&tmp_path) {
+                let _ = write!(f, "P6\n{w} {h}\n255\n");
+                let _ = f.write_all(&rgb);
+                let _ = f.flush();
+                drop(f);
+                let _ = std::fs::rename(&tmp_path, out_path);
+            }
+        }
         Ok(())
     }
 

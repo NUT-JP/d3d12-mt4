@@ -4,3 +4,4 @@
 4 stdcall DXGID3D10CreateDevice(ptr ptr ptr long ptr ptr)
 5 stdcall DXGID3D10RegisterLayers(ptr long)
 6 stdcall DXGIGetDebugInterface1(long ptr ptr)
+7 stdcall DXGIDeclareAdapterRemovalSupport()

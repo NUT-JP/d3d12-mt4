@@ -478,6 +478,7 @@ struct Mt4DxgiSwapChain {
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC fs_desc;
     uint64_t buffer_handles[4];
     UINT max_latency;
+    HANDLE waitable_obj;
 };
 
 typedef struct Mt4ScBackbufferTracker {
@@ -549,6 +550,10 @@ static ULONG STDMETHODCALLTYPE dxgi_sc_release(IDXGISwapChain4 *iface) {
     Mt4DxgiSwapChain *self = (Mt4DxgiSwapChain *)iface;
     ULONG rc = mt4_ref_dec(&self->refcount);
     if (rc == 0) {
+        if (self->waitable_obj) {
+            CloseHandle(self->waitable_obj);
+            self->waitable_obj = NULL;
+        }
         mt4_destroy_handle(self->handle, MT4_OBJ_SWAP_CHAIN);
         if (self->mt4_queue) {
             self->mt4_queue->lpVtbl->Release(self->mt4_queue);
@@ -613,7 +618,11 @@ static HRESULT STDMETHODCALLTYPE dxgi_sc_present(
     args.swapchain = self->handle;
     args.sync_interval = sync_interval;
     args.flags = flags;
-    return mt4_call_unix(MT4_UNIX_SWAP_CHAIN_PRESENT, &args);
+    HRESULT hr = mt4_call_unix(MT4_UNIX_SWAP_CHAIN_PRESENT, &args);
+    if (SUCCEEDED(hr) && self->waitable_obj && !(flags & DXGI_PRESENT_TEST)) {
+        ReleaseSemaphore(self->waitable_obj, 1, NULL);
+    }
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_sc_get_buffer(
@@ -868,6 +877,16 @@ static HRESULT STDMETHODCALLTYPE dxgi_sc_get_source_size(
 static HRESULT STDMETHODCALLTYPE dxgi_sc_set_max_latency(
     IDXGISwapChain4 *iface, UINT max_latency) {
     Mt4DxgiSwapChain *self = (Mt4DxgiSwapChain *)iface;
+    if (max_latency == 0 || max_latency > 16) return E_INVALIDARG;
+    if (self->waitable_obj) {
+        if (max_latency > self->max_latency) {
+            ReleaseSemaphore(self->waitable_obj, (LONG)(max_latency - self->max_latency), NULL);
+        } else if (max_latency < self->max_latency) {
+            for (UINT i = 0; i < self->max_latency - max_latency; ++i) {
+                WaitForSingleObject(self->waitable_obj, 0);
+            }
+        }
+    }
     self->max_latency = max_latency;
     return S_OK;
 }
@@ -881,8 +900,20 @@ static HRESULT STDMETHODCALLTYPE dxgi_sc_get_max_latency(
 }
 
 static HANDLE STDMETHODCALLTYPE dxgi_sc_get_waitable_obj(IDXGISwapChain4 *iface) {
-    (void)iface;
-    return NULL;
+    Mt4DxgiSwapChain *self = (Mt4DxgiSwapChain *)iface;
+    if (!self->waitable_obj) return NULL;
+    HANDLE dup = NULL;
+    if (!DuplicateHandle(
+            GetCurrentProcess(),
+            self->waitable_obj,
+            GetCurrentProcess(),
+            &dup,
+            0,
+            FALSE,
+            DUPLICATE_SAME_ACCESS)) {
+        return NULL;
+    }
+    return dup;
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_sc_set_matrix_transform(
@@ -1159,6 +1190,9 @@ static HRESULT STDMETHODCALLTYPE dxgi_factory_create_swap_chain_for_hwnd(
         sc->buffer_handles[i] = args.out_buffers[i];
     }
     sc->max_latency = 1;
+    if (pDesc->Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+        sc->waitable_obj = CreateSemaphoreW(NULL, 1, 16, NULL);
+    }
 
     *ppSwapChain = (IDXGISwapChain1 *)sc;
     return S_OK;
@@ -1391,6 +1425,10 @@ HRESULT WINAPI DXGIGetDebugInterface1(UINT flags, REFIID riid, void **debug) {
     (void)flags; (void)riid;
     if (debug) *debug = NULL;
     return DXGI_ERROR_SDK_COMPONENT_MISSING;
+}
+
+HRESULT WINAPI DXGIDeclareAdapterRemovalSupport(void) {
+    return S_OK;
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {

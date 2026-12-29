@@ -1504,6 +1504,15 @@ typedef struct Mt4RenderPassResolveItem {
     DXGI_FORMAT fmt;
 } Mt4RenderPassResolveItem;
 
+DEFINE_GUID(MT4_IID_ID3D12GraphicsCommandList8,
+    0xee936ef9, 0x599d, 0x4d28, 0x93, 0x8e, 0x23, 0xc4, 0xad, 0x05, 0xce, 0x51);
+
+typedef struct Mt4D3D12GraphicsCommandList8Vtbl {
+    ID3D12GraphicsCommandList7Vtbl base;
+    void (STDMETHODCALLTYPE *OMSetFrontAndBackStencilRef)(
+        ID3D12GraphicsCommandList7 *iface, UINT front_ref, UINT back_ref);
+} Mt4D3D12GraphicsCommandList8Vtbl;
+
 struct Mt4D3D12CommandList {
     const ID3D12GraphicsCommandList7Vtbl *lpVtbl;
     Mt4ComObjShim mt4;
@@ -1520,7 +1529,8 @@ struct Mt4D3D12CommandList {
     Mt4RenderPassResolveItem rp_resolves[16];
 };
 
-static const ID3D12GraphicsCommandList7Vtbl g_cmdlist_vtbl;
+static const Mt4D3D12GraphicsCommandList8Vtbl g_cmdlist_vtbl_ext;
+#define g_cmdlist_vtbl (g_cmdlist_vtbl_ext.base)
 
 static BOOL mt4_cmdlist_is_recording(ID3D12CommandList *iface) {
     Mt4D3D12CommandList *cl = (Mt4D3D12CommandList *)iface;
@@ -1542,7 +1552,8 @@ static HRESULT STDMETHODCALLTYPE cmdlist_qi(
         IsEqualIID(riid, &IID_ID3D12GraphicsCommandList4) ||
         IsEqualIID(riid, &IID_ID3D12GraphicsCommandList5) ||
         IsEqualIID(riid, &IID_ID3D12GraphicsCommandList6) ||
-        IsEqualIID(riid, &IID_ID3D12GraphicsCommandList7)) {
+        IsEqualIID(riid, &IID_ID3D12GraphicsCommandList7) ||
+        IsEqualIID(riid, &MT4_IID_ID3D12GraphicsCommandList8)) {
         *ppv = iface;
         iface->lpVtbl->AddRef(iface);
         return S_OK;
@@ -1599,6 +1610,18 @@ static HRESULT STDMETHODCALLTYPE cmdlist_close(ID3D12GraphicsCommandList7 *iface
         HRESULT err = self->recording_error;
         self->recording_error = S_OK;
         return err;
+    }
+    if (self->list_type == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+        Mt4UnixCloseCommandListArgs args;
+        args.list = self->handle;
+        args.chunks_ptr = NULL;
+        args.chunk_count = 0;
+        args._pad = 0;
+        HRESULT hr = mt4_call_unix(MT4_UNIX_CLOSE_COMMAND_LIST, &args);
+        if (SUCCEEDED(hr)) {
+            self->is_closed = TRUE;
+        }
+        return hr;
     }
     uint32_t count = self->stream.chunk_count;
     Mt4ChunkSlice stack_slices[16];
@@ -1964,7 +1987,29 @@ static void STDMETHODCALLTYPE cmdlist_resource_barrier(
 
 static void STDMETHODCALLTYPE cmdlist_execute_bundle(
     ID3D12GraphicsCommandList7 *iface, ID3D12GraphicsCommandList *bundle) {
-    (void)iface; (void)bundle;
+    Mt4D3D12CommandList *self = (Mt4D3D12CommandList *)iface;
+    if (!self || !bundle) return;
+    Mt4D3D12CommandList *b = (Mt4D3D12CommandList *)bundle;
+    if (b->lpVtbl != &g_cmdlist_vtbl || b->list_type != D3D12_COMMAND_LIST_TYPE_BUNDLE || !b->is_closed) {
+        return;
+    }
+    for (Mt4CmdChunkNode *n = b->stream.head; n != NULL; n = n->next) {
+        uint32_t off = 0;
+        while (off + (uint32_t)sizeof(Mt4CmdHeader) <= n->used) {
+            Mt4CmdHeader hdr;
+            memcpy(&hdr, n->data + off, sizeof(hdr));
+            if (hdr.byte_len < (uint32_t)sizeof(Mt4CmdHeader) || off + hdr.byte_len > n->used) {
+                break;
+            }
+            uint8_t *dst = mt4_cmd_alloc_bytes(&self->stream, hdr.byte_len);
+            if (!dst) {
+                self->recording_error = E_OUTOFMEMORY;
+                return;
+            }
+            memcpy(dst, n->data + off, hdr.byte_len);
+            off += hdr.byte_len;
+        }
+    }
 }
 
 static void STDMETHODCALLTYPE cmdlist_set_descriptor_heaps(
@@ -2734,7 +2779,14 @@ static void STDMETHODCALLTYPE cmdlist_barrier(
     }
 }
 
-static const ID3D12GraphicsCommandList7Vtbl g_cmdlist_vtbl = {
+static void STDMETHODCALLTYPE cmdlist_om_set_front_and_back_stencil_ref(
+    ID3D12GraphicsCommandList7 *iface, UINT front_ref, UINT back_ref) {
+    (void)back_ref;
+    cmdlist_om_set_stencil_ref(iface, front_ref);
+}
+
+static const Mt4D3D12GraphicsCommandList8Vtbl g_cmdlist_vtbl_ext = {
+    {
     cmdlist_qi, cmdlist_addref, cmdlist_release,
     cmdlist_get_priv, cmdlist_set_priv, cmdlist_set_priv_iface, cmdlist_set_name,
     cmdlist_get_device,
@@ -2811,6 +2863,8 @@ static const ID3D12GraphicsCommandList7Vtbl g_cmdlist_vtbl = {
     cmdlist_rs_set_shading_rate_img,
     cmdlist_dispatch_mesh,
     cmdlist_barrier,
+    },
+    cmdlist_om_set_front_and_back_stencil_ref,
 };
 
 /* ============================================================================

@@ -2,9 +2,20 @@
 
 Clean-room Rust Direct3D 12 to Apple Metal 4 translation pipeline for Apple Silicon (macOS 26+ and Wine 12 ARM64EC).
 
-![Rotating 3D Direct3D 12 cube rendered through Wine, pure-Rust mt4-dxbc, and Apple Metal 4](docs/images/d3d12_cube.png)
+![Unmodified Microsoft D3D12Multithreading (SquidRoom, SM6.0 DXIL) rendered on Apple Metal 4 via d3d12-mt4](docs/images/d3d12_multithreading.png)
 
-*Live frame from `pe/samples/d3d12_cube.c`: Windows x86_64 Direct3D 12 windowed `IDXGISwapChain3` rendering translated by `d3d12-mt4` and pure-Rust `mt4-dxbc` onto Apple Metal 4 with zero Apple shader binaries and zero LLVM.*
+*Unmodified Microsoft DirectX-Graphics-Samples `D3D12Multithreading` (`SquidRoom`, SM6.0 DXIL compiled with `dxc.exe`, 3 parallel worker command-list threads, BC1 diffuse and normal maps, 2x2 PCF shadow mapping, and Enhanced Barriers) translated by pure-Rust `mt4-dxil` and `d3d12-mt4` onto Apple Metal 4 with zero Apple shader binaries and zero LLVM.*
+
+## Verified unmodified external Direct3D 12 apps
+
+All screenshots below come directly from the Metal 4 SwapChain backbuffer of unmodified upstream Windows x86_64 `.exe` binaries running through Wine 12 ARM64EC, `d3d12-mt4`, and pure-Rust `mt4-dxbc` / `mt4-dxil` (`irconv=no`, zero LLVM, zero Rosetta 2):
+
+| Unmodified Windows D3D12 app | Shader pipeline and exercised features | Captured Metal 4 frame |
+|---|---|---|
+| Microsoft `D3D12Multithreading` (`SquidRoom`) | Pure-Rust `mt4-dxil` (SM6.0 DXIL), 3 parallel worker threads (`ID3D12GraphicsCommandList8`), Enhanced Barriers (`CreateCommittedResource3`), BC1 normal maps, 2x2 PCF shadows | ![D3D12Multithreading on Metal 4](docs/images/d3d12_multithreading.png) |
+| Microsoft `D3D12DynamicIndexing` (`occcity`) | Pure-Rust `mt4-dxil` (SM6.0 DXIL), unbounded `Texture2D[]` dynamic indexing, `D3D12_COMMAND_LIST_TYPE_BUNDLE` (`ExecuteBundle`), BC1 textures, `D32_FLOAT` depth | ![D3D12DynamicIndexing on Metal 4](docs/images/d3d12_dynamic_indexing.png) |
+| `ocornut/imgui` (`example_win32_directx12`) | Pure-Rust `mt4-dxbc` (SM4/5 via `d3dcompiler_47.dll`), `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, font atlas upload, dynamic VB/IB, scissor rects, alpha blending | ![Dear ImGui DX12 on Metal 4](docs/images/imgui_dx12.png) |
+| Built-in `pe/samples/d3d12_cube.c` | Pure-Rust `mt4-dxbc`, `IDXGISwapChain3::Present`, live `ResizeBuffers` (640x480 to 800x600), GPU readback check | ![d3d12_cube on Metal 4](docs/images/d3d12_cube.png) |
 
 ## Architecture
 
@@ -44,7 +55,7 @@ Measured on Apple M5 Max (18-core CPU, macOS 27.3.1, `rustc 1.95.0`):
 - **Standalone Metal 4 render example (`MTL_DEBUG_LAYER=1 cargo run -p mt4-hal --example triangle_render`)**: Passes pixel readback and PPM output verification under Metal API Validation.
 - **Formal verification (`python3 verification/mt4_ir_z3.py && cargo test -p mt4-ir --test formal_oracle`)**: 16 of 16 unbounded Z3 SMT theorems proven (68 D3D12 constants synced against `crates/mt4-ir/src/barrier.rs`) and 3 of 3 bounded operational oracle suites passed.
 - **Zero LLVM check (`cargo tree --workspace | grep -i llvm`)**: Empty output.
-- **Live 3D Direct3D 12 SwapChain app (`pe/samples/d3d12_cube.c`)**: Renders 60 animated 640x480 frames through `IDXGISwapChain3::Present`, verifies lit cube pixels on readback, executes `ResizeBuffers` to 800x600 plus 5 additional frames, writes a 921,615-byte PPM frame capture, and exits 0.
+- **Live 3D Direct3D 12 SwapChain apps**: Unmodified Microsoft `D3D12Multithreading` (SM6.0 DXIL), unmodified Microsoft `D3D12DynamicIndexing` (SM6.0 DXIL + `ExecuteBundle`), unmodified `ocornut/imgui` `example_win32_directx12` (SM4/5 DXBC + waitable SwapChain), and built-in `pe/samples/d3d12_cube.c` (with `ResizeBuffers` 640x480 to 800x600) all render and pass frame verification on Apple Metal 4.
 - **External `vkd3d-proton` `d3d12.exe` conformance (pure Rust `mt4-dxbc` and `mt4-dxil`, `irconv=no`, zero Apple binaries, zero LLVM, zero Rosetta 2, `--jobs 4 --timeout 35`)**:
   - **Core suite (53 tests, `--suite core`)**: 50 PASS, 0 FAIL, 3 SKIP, 0 CRASH, 0 TIMEOUT (50 of 50 runnable tests pass, or 100.0%, in 58.1 s). Passes include compute-lowered StreamOutput (`SOSetTargets` in `test_execute_indirect_state`), GPU-driven `SetPredication` (`test_execute_indirect_state_predication`: 1,572 of 1,572), `ExecuteIndirect` (direct, indirect count clamping, multi-dispatch, indirect root constants, indirect root descriptors, and indirect VBO offsets), all non-skipped Enhanced Barrier tests, sparse MRT, RTV/DSV/UAV clears, and compute CBV and `RWBuffer` workloads. The 3 skips require unadvertised tiers (`ExecuteIndirect` Tier 1.1 and `ID3D12Device12` castable formats).
   - **Full non-stress suite (587 tests, `--suite all`)**: 308 PASS, 133 FAIL, 140 SKIP, 4 CRASH, 2 TIMEOUT (308 of 447 runnable tests pass, or 68.9%, in 122.0 s; up 101 passes from Wave 4's 207-pass baseline, with timeouts cut from 65 to 2). This total includes 42 pure-Rust DXIL and SM6 passes (up from 28), covering `test_shader_instructions_dxil`, `test_atomic_instructions_dxil`, `test_bindless_cbv_dxil`, `test_bindless_srv_dxil`, `test_bindless_uav_dxil`, `test_bindless_uav_counter_dxil`, `test_bindless_samplers_dxil`, `test_dual_source_blending_dxil`, `test_face_culling_dxil`, `test_instance_id_dxil`, `test_shader_sm64_packed`, `test_shader_sm66_wave_size`, `test_fp16_rounding_behavior_sm62`, `test_derivative_hoisting_dxil`, `test_memory_model_uav_coherence_thread_group_dxil`, and `test_render_a8_dxil`. All 4 `CRASH` entries are upstream `vkd3d-proton` guest test bugs (3 tests omit `return;` after `skip(); destroy_test_context();`, and `test_clear_unordered_access_view_buffer` reads `BUFFER_SIZE / format_size` `uint32_t` values past a `BUFFER_SIZE`-byte readback buffer on 8-bit and 16-bit formats); `d3d12-mt4` has 0 crashes.
@@ -63,7 +74,7 @@ Interleaved warm steady-state runs (`--runs 7 --warmup 2`, Apple M5 Max, 18 CPUs
 
 ### Native Rust core and Metal 4 GPU tests
 
-Building the full workspace requires Apple Silicon with macOS 26+, Xcode Command Line Tools (`clang` and Metal 4 SDK headers), and Rust 1.80+. The pure-Rust crates (`mt4-wire`, `mt4-ir`, `mt4-dxbc`, `mt4-dxil`) build and test without a Metal 4 GPU.
+Building the full workspace requires Apple Silicon with macOS 26+, Xcode Command Line Tools (`clang` and Metal 4 SDK headers), and Rust 1.87+. The pure-Rust crates (`mt4-wire`, `mt4-ir`, `mt4-dxbc`, `mt4-dxil`) build and test without a Metal 4 GPU.
 
 Run all workspace unit, integration, and GPU tests:
 

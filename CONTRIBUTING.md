@@ -13,7 +13,7 @@ All code in this repository is clean-room.
 
 ## Development environment
 
-### Pure-Rust crates (any macOS host with Rust 1.80+)
+### Pure-Rust crates (any macOS host with Rust 1.87+)
 
 You can develop and test `mt4-wire`, `mt4-ir`, `mt4-dxbc`, and `mt4-dxil` without a Metal 4 GPU:
 

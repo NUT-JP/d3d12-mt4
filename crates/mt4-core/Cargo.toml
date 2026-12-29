@@ -2,10 +2,17 @@
 name = "mt4-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Clean-room Direct3D 12 to Apple Metal 4 runtime engine: bindless heaps, sharded PSO cache, residency, StreamOutput, ExecuteIndirect, and SwapChain"
+readme = "README.md"
+keywords = ["d3d12", "metal", "metal4", "graphics", "macos"]
+categories = ["graphics", "rendering::graphics-api", "os::macos-apis"]
 
 [dependencies]
-mt4-wire = { path = "../mt4-wire" }
-mt4-sys = { path = "../mt4-sys" }
-mt4-hal = { path = "../mt4-hal" }
-mt4-ir = { path = "../mt4-ir" }
-mt4-shader = { path = "../mt4-shader" }
+mt4-wire = { version = "0.1.0", path = "../mt4-wire" }
+mt4-sys = { version = "0.1.0", path = "../mt4-sys" }
+mt4-hal = { version = "0.1.0", path = "../mt4-hal" }
+mt4-ir = { version = "0.1.0", path = "../mt4-ir" }
+mt4-shader = { version = "0.1.0", path = "../mt4-shader" }

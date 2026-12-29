@@ -2,11 +2,16 @@
 name = "mt4-wine"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Wine 12 ARM64EC unixlib cdylib (d3d12mt4.so) bridging PE shims and CAMetalLayer presentation to mt4-core"
+publish = false
 
 [lib]
 crate-type = ["cdylib"]
 
 [dependencies]
-mt4-wire = { path = "../mt4-wire" }
-mt4-hal = { path = "../mt4-hal" }
-mt4-core = { path = "../mt4-core" }
+mt4-wire = { version = "0.1.0", path = "../mt4-wire" }
+mt4-hal = { version = "0.1.0", path = "../mt4-hal" }
+mt4-core = { version = "0.1.0", path = "../mt4-core" }

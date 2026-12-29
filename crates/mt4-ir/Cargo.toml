@@ -2,9 +2,11 @@
 name = "mt4-ir"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "Pure safe Rust Direct3D 12 command stream decoder, TBDR pass optimizer, and Apple Metal 4 barrier resolver"
+readme = "README.md"
 keywords = ["d3d12", "metal", "metal4", "graphics", "ir"]
 categories = ["graphics", "rendering"]
 

@@ -2,6 +2,7 @@
 name = "mt4-bench"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "Interleaved Metal 4 vs Metal 3 serial-MTLFence A/B benchmark harness with byte-for-byte parity checks and GPU hardware timestamp breakdowns"

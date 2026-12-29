@@ -1104,13 +1104,19 @@ impl<'a> PassBuilder<'a> {
                 }
             }
             DecodedCmd::SetGraphicsRootSignature(h) => {
-                self.gfx_state.root_signature = Some(h);
+                if self.gfx_state.root_signature != Some(h) {
+                    self.gfx_state.root_signature = Some(h);
+                    self.gfx_state.root_bindings.clear();
+                }
                 if self.open_render.is_some() {
                     self.pending_gfx_cmds.push(RenderCmd::SetRootSignature(h));
                 }
             }
             DecodedCmd::SetComputeRootSignature(h) => {
-                self.compute_state.root_signature = Some(h);
+                if self.compute_state.root_signature != Some(h) {
+                    self.compute_state.root_signature = Some(h);
+                    self.compute_state.root_bindings.clear();
+                }
                 if self.open_compute.is_some() {
                     self.pending_compute_cmds.push(ComputeCmd::SetRootSignature(h));
                 }

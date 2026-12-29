@@ -857,6 +857,27 @@ int main(void) {
         CHECK_HR(IDXGISwapChain3_GetContainingOutput(swapchain, &out0));
         IDXGIOutput_Release(out0);
 
+        /* DXGIOutput6 HDR/display query (used by Godot 4.8 D3D12) */
+        IDXGIOutput *ad_out0 = NULL;
+        CHECK_HR(IDXGIAdapter4_EnumOutputs(adapter4, 0, &ad_out0));
+        IDXGIOutput6 *out6 = NULL;
+        CHECK_HR(IDXGIOutput_QueryInterface(ad_out0, &IID_IDXGIOutput6, (void **)&out6));
+        DXGI_OUTPUT_DESC1 odesc1 = { 0 };
+        CHECK_HR(IDXGIOutput6_GetDesc1(out6, &odesc1));
+        if (odesc1.BitsPerColor != 8 || odesc1.MaxLuminance <= 0.0f) {
+            fprintf(stderr, "FAIL IDXGIOutput6::GetDesc1 bits=%u maxLum=%f\n",
+                    odesc1.BitsPerColor, odesc1.MaxLuminance);
+            return 1;
+        }
+        UINT hw_comp = 0xdeadbeefu;
+        CHECK_HR(IDXGIOutput6_CheckHardwareCompositionSupport(out6, &hw_comp));
+        if (hw_comp != 0) {
+            fprintf(stderr, "FAIL IDXGIOutput6::CheckHardwareCompositionSupport=%u\n", hw_comp);
+            return 1;
+        }
+        IDXGIOutput6_Release(out6);
+        IDXGIOutput_Release(ad_out0);
+
         /* F1.3: SwapChain::GetDevice(IID_ID3D12Device) */
         ID3D12Device *sc_dev = NULL;
         CHECK_HR(IDXGISwapChain3_GetDevice(swapchain, &IID_ID3D12Device, (void **)&sc_dev));

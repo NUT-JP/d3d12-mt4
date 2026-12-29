@@ -2084,3 +2084,96 @@ fn multi_slice_range_overlap_and_overwrite_soundness() {
         panic!("expected render pass 0");
     }
 }
+
+#[test]
+fn switching_root_signature_clears_stale_bindings_while_repeating_preserves() {
+    let mut stream = Vec::new();
+    // Bind rs_a and root param 5
+    push_cmd(&mut stream, CmdOp::SetGraphicsRootSignature, &CmdSetHandle { handle: 0xAA });
+    push_cmd_with_tail(
+        &mut stream,
+        CmdOp::SetGraphicsRoot32BitConstants,
+        &CmdSetRoot32BitConstants {
+            root_param: 5,
+            num_32bit: 1,
+            dest_offset: 0,
+            _pad: 0,
+        },
+        &[123u32],
+    );
+    // Switching to rs_b invalidates previous bindings (root param 5 must disappear)
+    push_cmd(&mut stream, CmdOp::SetGraphicsRootSignature, &CmdSetHandle { handle: 0xBB });
+    push_cmd(
+        &mut stream,
+        CmdOp::OmSetRenderTargets,
+        &CmdOmSetRenderTargets {
+            num_rtvs: 1,
+            has_dsv: 0,
+            rtv_handles: [0xA001, 0, 0, 0, 0, 0, 0, 0],
+            dsv_handle: 0,
+        },
+    );
+    push_cmd(
+        &mut stream,
+        CmdOp::DrawInstanced,
+        &CmdDrawInstanced {
+            vertex_count: 3,
+            instance_count: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        },
+    );
+    // Repeating rs_b preserves bindings set under rs_b
+    push_cmd_with_tail(
+        &mut stream,
+        CmdOp::SetGraphicsRoot32BitConstants,
+        &CmdSetRoot32BitConstants {
+            root_param: 1,
+            num_32bit: 1,
+            dest_offset: 0,
+            _pad: 0,
+        },
+        &[77u32],
+    );
+    push_cmd(&mut stream, CmdOp::SetGraphicsRootSignature, &CmdSetHandle { handle: 0xBB });
+    push_cmd(
+        &mut stream,
+        CmdOp::OmSetRenderTargets,
+        &CmdOmSetRenderTargets {
+            num_rtvs: 1,
+            has_dsv: 0,
+            rtv_handles: [0xA002, 0, 0, 0, 0, 0, 0, 0],
+            dsv_handle: 0,
+        },
+    );
+    push_cmd(
+        &mut stream,
+        CmdOp::DrawInstanced,
+        &CmdDrawInstanced {
+            vertex_count: 3,
+            instance_count: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        },
+    );
+
+    let passes = compile_command_stream(&[&stream], &SubresourceArrayLookup).unwrap();
+    assert_eq!(passes.len(), 2);
+    if let CompiledPass::Render(p0) = &passes[0] {
+        assert_eq!(p0.initial_state.root_signature, Some(0xBB));
+        assert!(
+            p0.initial_state.root_bindings.is_empty(),
+            "switching root signature must clear stale bindings, got {:?}",
+            p0.initial_state.root_bindings
+        );
+    } else {
+        panic!("expected render pass 0");
+    }
+    if let CompiledPass::Render(p1) = &passes[1] {
+        assert_eq!(p1.initial_state.root_signature, Some(0xBB));
+        assert_eq!(p1.initial_state.root_bindings.len(), 1);
+        assert_eq!(p1.initial_state.root_bindings[0].0, 1);
+    } else {
+        panic!("expected render pass 1");
+    }
+}

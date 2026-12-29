@@ -16,5 +16,5 @@ build = "build.rs"
 cc = "1"
 
 [dependencies]
-mt4-sys = { version = "0.1.0", path = "../mt4-sys" }
-mt4-hal = { version = "0.1.0", path = "../mt4-hal" }
+mt4-sys = { version = "0.2.0", path = "../mt4-sys" }
+mt4-hal = { version = "0.2.0", path = "../mt4-hal" }

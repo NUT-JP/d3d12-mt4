@@ -12,20 +12,26 @@ typedef struct Mt4DxgiSwapChain Mt4DxgiSwapChain;
 static HRESULT create_dxgi_adapter(Mt4DxgiFactory *factory, UINT idx, REFIID riid, void **ppv);
 
 /* ============================================================================
- * IDXGIOutput
+ * IDXGIOutput6
  * ============================================================================ */
 
 struct Mt4DxgiOutput {
-    const IDXGIOutputVtbl *lpVtbl;
+    const IDXGIOutput6Vtbl *lpVtbl;
     volatile LONG refcount;
     Mt4DxgiAdapter *parent;
 };
 
-static HRESULT STDMETHODCALLTYPE dxgi_output_qi(IDXGIOutput *iface, REFIID riid, void **ppv) {
+static HRESULT STDMETHODCALLTYPE dxgi_output_qi(IDXGIOutput6 *iface, REFIID riid, void **ppv) {
     if (!ppv) return E_POINTER;
     if (IsEqualIID(riid, &IID_IUnknown) ||
         IsEqualIID(riid, &IID_IDXGIObject) ||
-        IsEqualIID(riid, &IID_IDXGIOutput)) {
+        IsEqualIID(riid, &IID_IDXGIOutput) ||
+        IsEqualIID(riid, &IID_IDXGIOutput1) ||
+        IsEqualIID(riid, &IID_IDXGIOutput2) ||
+        IsEqualIID(riid, &IID_IDXGIOutput3) ||
+        IsEqualIID(riid, &IID_IDXGIOutput4) ||
+        IsEqualIID(riid, &IID_IDXGIOutput5) ||
+        IsEqualIID(riid, &IID_IDXGIOutput6)) {
         *ppv = iface;
         iface->lpVtbl->AddRef(iface);
         return S_OK;
@@ -34,12 +40,12 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_qi(IDXGIOutput *iface, REFIID riid,
     return E_NOINTERFACE;
 }
 
-static ULONG STDMETHODCALLTYPE dxgi_output_addref(IDXGIOutput *iface) {
+static ULONG STDMETHODCALLTYPE dxgi_output_addref(IDXGIOutput6 *iface) {
     Mt4DxgiOutput *self = (Mt4DxgiOutput *)iface;
     return mt4_ref_inc(&self->refcount);
 }
 
-static ULONG STDMETHODCALLTYPE dxgi_output_release(IDXGIOutput *iface) {
+static ULONG STDMETHODCALLTYPE dxgi_output_release(IDXGIOutput6 *iface) {
     Mt4DxgiOutput *self = (Mt4DxgiOutput *)iface;
     ULONG rc = mt4_ref_dec(&self->refcount);
     if (rc == 0) {
@@ -52,22 +58,22 @@ static ULONG STDMETHODCALLTYPE dxgi_output_release(IDXGIOutput *iface) {
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_output_set_private_data(
-    IDXGIOutput *iface, REFGUID guid, UINT data_size, const void *data) {
+    IDXGIOutput6 *iface, REFGUID guid, UINT data_size, const void *data) {
     (void)iface; (void)guid; (void)data_size; (void)data;
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE dxgi_output_set_private_data_iface(
-    IDXGIOutput *iface, REFGUID guid, const IUnknown *object) {
+    IDXGIOutput6 *iface, REFGUID guid, const IUnknown *object) {
     (void)iface; (void)guid; (void)object;
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE dxgi_output_get_private_data(
-    IDXGIOutput *iface, REFGUID guid, UINT *data_size, void *data) {
+    IDXGIOutput6 *iface, REFGUID guid, UINT *data_size, void *data) {
     (void)iface; (void)guid; (void)data_size; (void)data;
     return DXGI_ERROR_NOT_FOUND;
 }
 static HRESULT STDMETHODCALLTYPE dxgi_output_get_parent(
-    IDXGIOutput *iface, REFIID riid, void **parent) {
+    IDXGIOutput6 *iface, REFIID riid, void **parent) {
     Mt4DxgiOutput *self = (Mt4DxgiOutput *)iface;
     if (!self->parent) return E_FAIL;
     return ((IDXGIAdapter4 *)self->parent)->lpVtbl->QueryInterface(
@@ -75,7 +81,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_get_parent(
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_output_get_desc(
-    IDXGIOutput *iface, DXGI_OUTPUT_DESC *desc) {
+    IDXGIOutput6 *iface, DXGI_OUTPUT_DESC *desc) {
     (void)iface;
     if (!desc) return E_INVALIDARG;
     memset(desc, 0, sizeof(*desc));
@@ -94,7 +100,7 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_get_desc(
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_output_get_display_mode_list(
-    IDXGIOutput *iface, DXGI_FORMAT format, UINT flags, UINT *mode_count, DXGI_MODE_DESC *desc) {
+    IDXGIOutput6 *iface, DXGI_FORMAT format, UINT flags, UINT *mode_count, DXGI_MODE_DESC *desc) {
     (void)iface; (void)flags;
     if (!mode_count) return E_INVALIDARG;
     if (!desc) {
@@ -113,62 +119,179 @@ static HRESULT STDMETHODCALLTYPE dxgi_output_get_display_mode_list(
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_output_find_closest(
-    IDXGIOutput *iface, const DXGI_MODE_DESC *mode, DXGI_MODE_DESC *closest, IUnknown *device) {
+    IDXGIOutput6 *iface, const DXGI_MODE_DESC *mode, DXGI_MODE_DESC *closest, IUnknown *device) {
     (void)iface; (void)device;
     if (!mode || !closest) return E_INVALIDARG;
     *closest = *mode;
     return S_OK;
 }
 
-static HRESULT STDMETHODCALLTYPE dxgi_output_wait_vblank(IDXGIOutput *iface) {
+static HRESULT STDMETHODCALLTYPE dxgi_output_wait_vblank(IDXGIOutput6 *iface) {
     (void)iface;
     return S_OK;
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_output_take_ownership(
-    IDXGIOutput *iface, IUnknown *device, WINBOOL exclusive) {
+    IDXGIOutput6 *iface, IUnknown *device, WINBOOL exclusive) {
     (void)iface; (void)device; (void)exclusive;
     return S_OK;
 }
 
-static void STDMETHODCALLTYPE dxgi_output_release_ownership(IDXGIOutput *iface) {
+static void STDMETHODCALLTYPE dxgi_output_release_ownership(IDXGIOutput6 *iface) {
     (void)iface;
 }
 
 static HRESULT STDMETHODCALLTYPE dxgi_output_get_gamma_caps(
-    IDXGIOutput *iface, DXGI_GAMMA_CONTROL_CAPABILITIES *caps) {
+    IDXGIOutput6 *iface, DXGI_GAMMA_CONTROL_CAPABILITIES *caps) {
     (void)iface; (void)caps;
     return E_NOTIMPL;
 }
 static HRESULT STDMETHODCALLTYPE dxgi_output_set_gamma(
-    IDXGIOutput *iface, const DXGI_GAMMA_CONTROL *ctrl) {
+    IDXGIOutput6 *iface, const DXGI_GAMMA_CONTROL *ctrl) {
     (void)iface; (void)ctrl;
     return E_NOTIMPL;
 }
 static HRESULT STDMETHODCALLTYPE dxgi_output_get_gamma(
-    IDXGIOutput *iface, DXGI_GAMMA_CONTROL *ctrl) {
+    IDXGIOutput6 *iface, DXGI_GAMMA_CONTROL *ctrl) {
     (void)iface; (void)ctrl;
     return E_NOTIMPL;
 }
 static HRESULT STDMETHODCALLTYPE dxgi_output_set_display_surface(
-    IDXGIOutput *iface, IDXGISurface *surf) {
+    IDXGIOutput6 *iface, IDXGISurface *surf) {
     (void)iface; (void)surf;
     return E_NOTIMPL;
 }
 static HRESULT STDMETHODCALLTYPE dxgi_output_get_display_surface(
-    IDXGIOutput *iface, IDXGISurface *surf) {
+    IDXGIOutput6 *iface, IDXGISurface *surf) {
     (void)iface; (void)surf;
     return E_NOTIMPL;
 }
 static HRESULT STDMETHODCALLTYPE dxgi_output_get_frame_stats(
-    IDXGIOutput *iface, DXGI_FRAME_STATISTICS *stats) {
+    IDXGIOutput6 *iface, DXGI_FRAME_STATISTICS *stats) {
     (void)iface;
     if (!stats) return E_INVALIDARG;
     memset(stats, 0, sizeof(*stats));
     return S_OK;
 }
 
-static const IDXGIOutputVtbl g_dxgi_output_vtbl = {
+static HRESULT STDMETHODCALLTYPE dxgi_output_get_display_mode_list1(
+    IDXGIOutput6 *iface, DXGI_FORMAT enum_format, UINT flags, UINT *num_modes, DXGI_MODE_DESC1 *desc) {
+    (void)iface; (void)flags;
+    if (!num_modes) return E_INVALIDARG;
+    if (!desc) {
+        *num_modes = 1;
+        return S_OK;
+    }
+    if (*num_modes == 0) return DXGI_ERROR_MORE_DATA;
+    int cx = GetSystemMetrics(SM_CXSCREEN);
+    int cy = GetSystemMetrics(SM_CYSCREEN);
+    memset(desc, 0, sizeof(*desc));
+    desc->Width = cx > 0 ? (UINT)cx : 1920u;
+    desc->Height = cy > 0 ? (UINT)cy : 1080u;
+    desc->RefreshRate.Numerator = 60;
+    desc->RefreshRate.Denominator = 1;
+    desc->Format = enum_format;
+    desc->ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE;
+    desc->Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
+    desc->Stereo = FALSE;
+    *num_modes = 1;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dxgi_output_find_closest1(
+    IDXGIOutput6 *iface, const DXGI_MODE_DESC1 *mode, DXGI_MODE_DESC1 *closest, IUnknown *device) {
+    (void)iface; (void)device;
+    if (!mode || !closest) return E_INVALIDARG;
+    *closest = *mode;
+    if (closest->Width == 0) closest->Width = 1920u;
+    if (closest->Height == 0) closest->Height = 1080u;
+    if (closest->Format == DXGI_FORMAT_UNKNOWN) closest->Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (closest->RefreshRate.Numerator == 0 || closest->RefreshRate.Denominator == 0) {
+        closest->RefreshRate.Numerator = 60;
+        closest->RefreshRate.Denominator = 1;
+    }
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dxgi_output_get_display_surface1(
+    IDXGIOutput6 *iface, IDXGIResource *dest) {
+    (void)iface; (void)dest;
+    return E_NOTIMPL;
+}
+
+static HRESULT STDMETHODCALLTYPE dxgi_output_duplicate_output(
+    IDXGIOutput6 *iface, IUnknown *device, IDXGIOutputDuplication **dup) {
+    (void)iface; (void)device;
+    if (dup) *dup = NULL;
+    return DXGI_ERROR_UNSUPPORTED;
+}
+
+static WINBOOL STDMETHODCALLTYPE dxgi_output_supports_overlays(IDXGIOutput6 *iface) {
+    (void)iface;
+    return FALSE;
+}
+
+static HRESULT STDMETHODCALLTYPE dxgi_output_check_overlay_support(
+    IDXGIOutput6 *iface, DXGI_FORMAT fmt, IUnknown *dev, UINT *flags) {
+    (void)iface; (void)fmt; (void)dev;
+    if (!flags) return E_INVALIDARG;
+    *flags = 0;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dxgi_output_check_overlay_cs_support(
+    IDXGIOutput6 *iface, DXGI_FORMAT fmt, DXGI_COLOR_SPACE_TYPE cs, IUnknown *dev, UINT *flags) {
+    (void)iface; (void)fmt; (void)cs; (void)dev;
+    if (!flags) return E_INVALIDARG;
+    *flags = 0;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dxgi_output_duplicate_output1(
+    IDXGIOutput6 *iface, IUnknown *dev, UINT flags, UINT fmt_count,
+    const DXGI_FORMAT *fmts, IDXGIOutputDuplication **dup) {
+    (void)iface; (void)dev; (void)flags; (void)fmt_count; (void)fmts;
+    if (dup) *dup = NULL;
+    return DXGI_ERROR_UNSUPPORTED;
+}
+
+static HRESULT STDMETHODCALLTYPE dxgi_output_get_desc1(
+    IDXGIOutput6 *iface, DXGI_OUTPUT_DESC1 *desc) {
+    if (!desc) return E_INVALIDARG;
+    DXGI_OUTPUT_DESC base;
+    HRESULT hr = dxgi_output_get_desc(iface, &base);
+    if (FAILED(hr)) return hr;
+    memset(desc, 0, sizeof(*desc));
+    memcpy(desc->DeviceName, base.DeviceName, sizeof(desc->DeviceName));
+    desc->DesktopCoordinates = base.DesktopCoordinates;
+    desc->AttachedToDesktop = base.AttachedToDesktop;
+    desc->Rotation = base.Rotation;
+    desc->Monitor = base.Monitor;
+    desc->BitsPerColor = 8;
+    desc->ColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    desc->RedPrimary[0] = 0.640f;
+    desc->RedPrimary[1] = 0.330f;
+    desc->GreenPrimary[0] = 0.300f;
+    desc->GreenPrimary[1] = 0.600f;
+    desc->BluePrimary[0] = 0.150f;
+    desc->BluePrimary[1] = 0.060f;
+    desc->WhitePoint[0] = 0.3127f;
+    desc->WhitePoint[1] = 0.3290f;
+    desc->MinLuminance = 0.01f;
+    desc->MaxLuminance = 300.0f;
+    desc->MaxFullFrameLuminance = 300.0f;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE dxgi_output_check_hw_comp_support(
+    IDXGIOutput6 *iface, UINT *flags) {
+    (void)iface;
+    if (!flags) return E_INVALIDARG;
+    *flags = 0;
+    return S_OK;
+}
+
+static const IDXGIOutput6Vtbl g_dxgi_output_vtbl = {
     dxgi_output_qi,
     dxgi_output_addref,
     dxgi_output_release,
@@ -188,6 +311,16 @@ static const IDXGIOutputVtbl g_dxgi_output_vtbl = {
     dxgi_output_set_display_surface,
     dxgi_output_get_display_surface,
     dxgi_output_get_frame_stats,
+    dxgi_output_get_display_mode_list1,
+    dxgi_output_find_closest1,
+    dxgi_output_get_display_surface1,
+    dxgi_output_duplicate_output,
+    dxgi_output_supports_overlays,
+    dxgi_output_check_overlay_support,
+    dxgi_output_check_overlay_cs_support,
+    dxgi_output_duplicate_output1,
+    dxgi_output_get_desc1,
+    dxgi_output_check_hw_comp_support,
 };
 
 /* ============================================================================

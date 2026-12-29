@@ -12,4 +12,4 @@ keywords = ["dxil", "hlsl", "msl", "metal", "shader"]
 categories = ["graphics", "compilers", "rendering"]
 
 [dependencies]
-mt4-dxbc = { version = "0.1.0", path = "../mt4-dxbc" }
+mt4-dxbc = { version = "0.2.0", path = "../mt4-dxbc" }

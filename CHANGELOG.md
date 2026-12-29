@@ -2,10 +2,14 @@
 
 All notable changes to `d3d12-mt4` are documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-29
 
 ### Added
 
+- **Unmodified Godot Engine 4.8-stable (`--rendering-driver d3d12`) bring-up on Apple Metal 4**: Verified unmodified upstream `Godot_v4.8-stable_win64.exe` (`Forward Mobile`) running 74+ SM6.6 DXIL compute, vertex, and pixel shaders (`SceneForwardMobileShaderRD`, `SkyShaderRD`, `ShadowFrustumShaderRD`, `TonemapMobileShaderRD`, `CanvasShaderRD`) through pure-Rust `mt4-dxil` onto Apple Metal 4 with zero LLVM, zero Apple binaries, and zero D3D12 errors. `Forward+` initializes and compiles its clustered shaders with zero MSL/D3D12 errors (`WaveActiveBallot` struct return fix included).
+- **`IDXGIOutput1`..`IDXGIOutput6` support (`pe/dxgi/dxgi.c`, `pe/tests/d3d12_smoke.c`)**: Upgraded `Mt4DxgiOutput` to `IDXGIOutput6` (`GetDesc1`, `GetDisplayModeList1`, `FindClosestMatchingMode1`, `GetDisplaySurfaceData1`, `DuplicateOutput`, `DuplicateOutput1`, `SupportsOverlays`, `CheckOverlaySupport`, `CheckOverlayColorSpaceSupport`, `CheckHardwareCompositionSupport`) with smoke-test coverage.
+- **`dx.op.viewID.i32` (opcode `138`) in `mt4-dxil`**: Lowered SM6.1 `ViewID` to `0u` when multiview is not advertised, unblocking Godot 4.8 `SceneForwardMobileShaderRD` PSO creation.
+- **Prefix `system32` backup and sync (`scripts/install_wine.sh`)**: Added `--prefix DIR` (and default `DIR/wineprefix` for `--yaagl-dir`) so pre-existing DXMT `Wine builtin DLL` files in `system32/` are backed up to `.mt4-orig` and synced cleanly without shadowing `d3d12-mt4` or touching `wine.app`.
 - **Standalone direct Metal 3.1+/4 binding mode, reflection, and disassembly/IR APIs (`mt4-dxbc`, `mt4-dxil`)**:
   - Added `MslBindingModel::Standalone`, `MslArgumentSpace`, `StandaloneMslBinding`, `translate_dxbc_standalone`, and `translate_dxil_standalone` emitting direct `[[buffer(0..)]]`, `[[texture(0..)]]`, `[[sampler(0..)]]`, and vertex `[[attribute(0..)]]` parameters verified against `xcrun metal -std=metal3.1 -Wall -Wextra -Wno-unused-function -Werror`.
   - Added public reflection (`reflect_dxbc`, `reflect_dxil`), root-binding inference (`infer_root_binding_plan`), SM4/5 disassembly (`disassemble_dxbc`), and DXIL LLVM 3.7 SSA IR formatting (`format_dxil_ir`).
@@ -17,6 +21,8 @@ All notable changes to `d3d12-mt4` are documented in this file.
 
 ### Fixed
 
+- **`WaveActiveBallot` aggregate struct return (`crates/mt4-dxil/src/msl.rs`)**: Emit `.f0`/`.f1`/`.f2`/`.f3` field assignments when `dx.op.waveActiveBallot` (opcode `116`) returns `%dx.types.fouruint` (`LlvmType::Struct`), matching `ExtractVal` lowering and fixing Godot 4.8 `Forward+` shader compilation.
+- **D3D12 root-binding invalidation (`crates/mt4-ir/src/pass.rs`)**: Clear `root_bindings` when `SetGraphicsRootSignature` or `SetComputeRootSignature` switches to a different root signature (preserving bindings when the same handle is set again), preventing stale out-of-range root parameter indices on subsequent passes.
 - **`ID3D12Resource::Map` error contract (`pe/d3d12/d3d12.c`)**: Clear `*ppData` to `NULL` before returning `E_INVALIDARG` or unixlib failure codes.
 
 ## [0.1.0] - 2026-12-29

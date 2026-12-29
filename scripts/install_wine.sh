@@ -3,9 +3,9 @@
 # into a Wine 12 ARM64EC tree without ever modifying or re-signing wine.app.
 #
 # Usage:
-#   ./install_wine.sh install (--wine-dir DIR | --yaagl-dir DIR)
-#   ./install_wine.sh restore (--wine-dir DIR | --yaagl-dir DIR)
-#   ./install_wine.sh status  (--wine-dir DIR | --yaagl-dir DIR)
+#   ./install_wine.sh install (--wine-dir DIR | --yaagl-dir DIR) [--prefix DIR]
+#   ./install_wine.sh restore (--wine-dir DIR | --yaagl-dir DIR) [--prefix DIR]
+#   ./install_wine.sh status  (--wine-dir DIR | --yaagl-dir DIR) [--prefix DIR]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -13,11 +13,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 usage() {
   cat <<'EOF'
 Usage:
-  install_wine.sh {install|restore|status} [--wine-dir DIR | --yaagl-dir DIR]
+  install_wine.sh {install|restore|status} [--wine-dir DIR | --yaagl-dir DIR] [--prefix DIR]
 
 Options:
   --wine-dir DIR    Path to the Wine 12 ARM64EC root (contains lib/wine/aarch64-*)
-  --yaagl-dir DIR   Path to a Yaagl app support dir (uses DIR/wine)
+  --yaagl-dir DIR   Path to a Yaagl app support dir (uses DIR/wine and DIR/wineprefix if present)
+  --prefix DIR      Optional WINEPREFIX dir to sync/restore system32/{d3d12,dxgi,d3d12mt4}.dll
   -h, --help        Show this help message
 EOF
 }
@@ -37,6 +38,7 @@ fi
 
 WINE_DIR=""
 YAAGL_DIR=""
+PREFIX_DIR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -46,6 +48,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --yaagl-dir)
       YAAGL_DIR="${2:-}"
+      shift 2
+      ;;
+    --prefix)
+      PREFIX_DIR="${2:-}"
       shift 2
       ;;
     -h|--help)
@@ -62,6 +68,9 @@ done
 
 if [[ -n "$YAAGL_DIR" ]]; then
   WINE_DIR="$YAAGL_DIR/wine"
+  if [[ -z "$PREFIX_DIR" && -d "$YAAGL_DIR/wineprefix" ]]; then
+    PREFIX_DIR="$YAAGL_DIR/wineprefix"
+  fi
 fi
 
 if [[ -z "$WINE_DIR" ]]; then
@@ -112,6 +121,22 @@ case "$CMD" in
         echo "BACKUP   $WIN_DIR/$dll.mt4-orig"
       fi
     done
+    if [[ -n "$PREFIX_DIR" && -d "$PREFIX_DIR/drive_c/windows/system32" ]]; then
+      SYS32="$PREFIX_DIR/drive_c/windows/system32"
+      echo "Prefix system32: $SYS32"
+      for f in "$SYS32/d3d12.dll" "$SYS32/dxgi.dll" "$SYS32/d3d12mt4.dll"; do
+        if [[ -f "$f" ]]; then
+          shasum -a 256 "$f"
+        else
+          echo "MISSING  $f"
+        fi
+      done
+      for dll in d3d12.dll dxgi.dll; do
+        if [[ -f "$SYS32/$dll.mt4-orig" ]]; then
+          echo "BACKUP   $SYS32/$dll.mt4-orig"
+        fi
+      done
+    fi
     if [[ -d "$WINE_APP" ]]; then
       verify_wine_app && echo "wine.app signature: OK"
     else
@@ -143,6 +168,20 @@ case "$CMD" in
     cp -f "$SCRIPT_DIR/aarch64-unix/d3d12mt4.so" "$UNIX_DIR/d3d12mt4.so"
     codesign --force --sign - "$UNIX_DIR/d3d12mt4.so" >/dev/null 2>&1 || true
 
+    if [[ -n "$PREFIX_DIR" && -d "$PREFIX_DIR/drive_c/windows/system32" ]]; then
+      SYS32="$PREFIX_DIR/drive_c/windows/system32"
+      for dll in d3d12.dll dxgi.dll; do
+        if [[ -f "$SYS32/$dll" && ! -f "$SYS32/$dll.mt4-orig" ]]; then
+          cp -p "$SYS32/$dll" "$SYS32/$dll.mt4-orig"
+          echo "Backed up prefix system32/$dll -> $dll.mt4-orig"
+        fi
+      done
+      cp -f "$SCRIPT_DIR/aarch64-windows/d3d12.dll" "$SYS32/d3d12.dll"
+      cp -f "$SCRIPT_DIR/aarch64-windows/dxgi.dll" "$SYS32/dxgi.dll"
+      cp -f "$SCRIPT_DIR/aarch64-windows/d3d12mt4.dll" "$SYS32/d3d12mt4.dll"
+      echo "Synced d3d12-mt4 DLLs into $SYS32"
+    fi
+
     verify_wine_app
     echo "Installed d3d12-mt4 into $WINE_DIR"
     if [[ -n "$YAAGL_DIR" && -d "$YAAGL_DIR/dxmt" ]]; then
@@ -163,6 +202,17 @@ case "$CMD" in
       fi
     done
     rm -f "$WIN_DIR/d3d12mt4.dll" "$UNIX_DIR/d3d12mt4.so"
+
+    if [[ -n "$PREFIX_DIR" && -d "$PREFIX_DIR/drive_c/windows/system32" ]]; then
+      SYS32="$PREFIX_DIR/drive_c/windows/system32"
+      for dll in d3d12.dll dxgi.dll; do
+        if [[ -f "$SYS32/$dll.mt4-orig" ]]; then
+          mv -f "$SYS32/$dll.mt4-orig" "$SYS32/$dll"
+          echo "Restored prefix system32/$dll from backup"
+        fi
+      done
+      rm -f "$SYS32/d3d12mt4.dll"
+    fi
 
     verify_wine_app
     echo "Restored $WINE_DIR"

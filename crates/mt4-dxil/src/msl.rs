@@ -3156,6 +3156,13 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             }
             // Wave & Quad intrinsics (SM6.0+)
             110..=123 | 135 | 136 => self.emit_wave_op(inst, op, args),
+            // ViewID (SM6.1 multiview; always 0 when multiview is not advertised)
+            138 => {
+                if let Some(v) = vid {
+                    self.line(&format!("v{v} = 0u;"));
+                }
+                Ok(())
+            }
             // RawBufferLoad(op, handle, index, elemOffset, mask, alignment)
             139 => self.emit_buffer_load(inst, args, true),
             // RawBufferStore(op, handle, index, elemOffset, v0, v1, v2, v3, mask, alignment)
@@ -3492,9 +3499,18 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             }
             116 => {
                 let c = self.eval_val(*args.get(1).unwrap_or(&0))?;
-                self.line(&format!(
-                    "{{ uint64_t _bm = uint64_t(simd_ballot({c})); v{vid} = uint4(uint(_bm & 0xFFFFFFFFul), uint(_bm >> 32ul), 0u, 0u); }}"
-                ));
+                if matches!(
+                    self.prog.module.type_of(inst.ty),
+                    Some(LlvmType::Struct { .. })
+                ) {
+                    self.line(&format!(
+                        "{{ uint64_t _bm = uint64_t(simd_ballot({c})); v{vid}.f0 = uint(_bm & 0xFFFFFFFFul); v{vid}.f1 = uint(_bm >> 32ul); v{vid}.f2 = 0u; v{vid}.f3 = 0u; }}"
+                    ));
+                } else {
+                    self.line(&format!(
+                        "{{ uint64_t _bm = uint64_t(simd_ballot({c})); v{vid} = uint4(uint(_bm & 0xFFFFFFFFul), uint(_bm >> 32ul), 0u, 0u); }}"
+                    ));
+                }
             }
             117 => {
                 let v = self.eval_val(*args.get(1).unwrap_or(&0))?;
@@ -4936,5 +4952,193 @@ fn handle_from_resource(res: &DxilResource, index_vid: Option<usize>) -> HandleI
         comp_type: res.comp_type,
         struct_stride: res.struct_stride,
         cb_size_bytes: res.cb_size_bytes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{BasicBlock, FunctionBody, FunctionDecl, LlvmModule};
+
+    #[test]
+    fn view_id_and_wave_active_ballot_struct_return_compile_metal31() {
+        // Types: 0=void, 1=i32, 2=i1, 3=%dx.types.fouruint {i32,i32,i32,i32}, 4=fn()
+        let types = vec![
+            LlvmType::Void,
+            LlvmType::Int(32),
+            LlvmType::Int(1),
+            LlvmType::Struct {
+                name: Some("dx.types.fouruint".into()),
+                fields: vec![1, 1, 1, 1],
+            },
+            LlvmType::Function {
+                ret: 0,
+                params: vec![],
+                is_vararg: false,
+            },
+        ];
+
+        // Constants: 10 = i32 138 (viewID), 11 = i32 116 (waveActiveBallot), 12 = i1 true
+        let mut global_consts = HashMap::new();
+        global_consts.insert(10, ConstVal::Int(1, 138));
+        global_consts.insert(11, ConstVal::Int(1, 116));
+        global_consts.insert(12, ConstVal::Int(2, 1));
+
+        let functions = vec![
+            FunctionDecl {
+                value_id: 1,
+                name: "main".into(),
+                fn_ty: 4,
+                is_proto: false,
+            },
+            FunctionDecl {
+                value_id: 2,
+                name: "dx.op.viewID.i32".into(),
+                fn_ty: 4,
+                is_proto: true,
+            },
+            FunctionDecl {
+                value_id: 3,
+                name: "dx.op.waveActiveBallot".into(),
+                fn_ty: 4,
+                is_proto: true,
+            },
+        ];
+
+        let mut value_types = HashMap::new();
+        value_types.insert(10, 1);
+        value_types.insert(11, 1);
+        value_types.insert(12, 2);
+        value_types.insert(20, 1);
+        value_types.insert(21, 3);
+        value_types.insert(22, 1);
+        value_types.insert(23, 1);
+
+        let body = FunctionBody {
+            decl_idx: 0,
+            param_value_ids: vec![],
+            local_consts: HashMap::new(),
+            value_types: value_types.clone(),
+            blocks: vec![BasicBlock {
+                instructions: vec![
+                    Inst {
+                        value_id: Some(20),
+                        ty: 1,
+                        kind: InstKind::Call {
+                            callee: 2,
+                            args: vec![10],
+                        },
+                    },
+                    Inst {
+                        value_id: Some(21),
+                        ty: 3,
+                        kind: InstKind::Call {
+                            callee: 3,
+                            args: vec![11, 12],
+                        },
+                    },
+                    Inst {
+                        value_id: Some(22),
+                        ty: 1,
+                        kind: InstKind::ExtractVal {
+                            agg: 21,
+                            indices: vec![0],
+                        },
+                    },
+                    Inst {
+                        value_id: Some(23),
+                        ty: 1,
+                        kind: InstKind::BinOp {
+                            op: 0,
+                            lhs: 20,
+                            rhs: 22,
+                            fast_math_flags: 0,
+                        },
+                    },
+                    Inst {
+                        value_id: None,
+                        ty: 0,
+                        kind: InstKind::Ret { val: None },
+                    },
+                ],
+            }],
+        };
+
+        let module = LlvmModule {
+            types,
+            globals: vec![],
+            functions,
+            global_consts,
+            value_types,
+            value_names: HashMap::new(),
+            metadata: vec![],
+            named_metadata: HashMap::new(),
+            bodies: vec![body],
+            num_module_values: 30,
+        };
+
+        let prog = DxilProgram {
+            module: &module,
+            stage: ShaderStage::Compute,
+            shader_model: (6, 1),
+            entry_name: "main".into(),
+            entry_body_idx: 0,
+            threads_per_threadgroup: [32, 1, 1],
+            inputs: vec![],
+            outputs: vec![],
+            srvs: vec![],
+            uavs: vec![],
+            cbvs: vec![],
+            samplers: vec![],
+        };
+
+        let tr = emit_msl(&prog, &RootBindingPlan::default(), None, None)
+            .expect("emit_msl viewID + waveActiveBallot");
+        assert!(tr.msl_source.contains("v20 = 0u;"), "missing viewID lowering:\n{}", tr.msl_source);
+        assert!(
+            tr.msl_source.contains("v21.f0 = uint(_bm & 0xFFFFFFFFul);"),
+            "missing struct waveActiveBallot lowering:\n{}",
+            tr.msl_source
+        );
+        assert!(
+            tr.msl_source.contains("v21.f1 = uint(_bm >> 32ul);"),
+            "missing struct waveActiveBallot upper half:\n{}",
+            tr.msl_source
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let dir = std::env::temp_dir().join("mt4_dxil_wave_test");
+            let _ = std::fs::create_dir_all(&dir);
+            let src = dir.join("viewid_ballot.metal");
+            let air = dir.join("viewid_ballot.air");
+            std::fs::write(&src, &tr.msl_source).expect("write temp metal");
+            let out = std::process::Command::new("xcrun")
+                .args([
+                    "-sdk",
+                    "macosx",
+                    "metal",
+                    "-std=metal3.1",
+                    "-Wall",
+                    "-Wextra",
+                    "-Wno-unused-function",
+                    "-Wno-unused-but-set-variable",
+                    "-Werror",
+                    "-c",
+                ])
+                .arg(&src)
+                .arg("-o")
+                .arg(&air)
+                .output()
+                .expect("run xcrun metal");
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&air);
+            assert!(
+                out.status.success(),
+                "xcrun metal failed:\nstdout: {}\nstderr: {}\n--- MSL ---\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+                tr.msl_source
+            );
+        }
     }
 }

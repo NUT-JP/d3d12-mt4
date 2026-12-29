@@ -13,11 +13,11 @@ categories = ["graphics", "compilers", "rendering"]
 build = "build.rs"
 
 [dependencies]
-mt4-dxbc = { version = "0.1.0", path = "../mt4-dxbc" }
-mt4-dxil = { version = "0.1.0", path = "../mt4-dxil" }
+mt4-dxbc = { version = "0.2.0", path = "../mt4-dxbc" }
+mt4-dxil = { version = "0.2.0", path = "../mt4-dxil" }
 
 [dev-dependencies]
-mt4-hal = { version = "0.1.0", path = "../mt4-hal" }
+mt4-hal = { version = "0.2.0", path = "../mt4-hal" }
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]

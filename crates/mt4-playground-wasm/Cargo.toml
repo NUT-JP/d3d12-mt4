@@ -13,5 +13,5 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-mt4-dxbc = { version = "0.1.0", path = "../mt4-dxbc" }
-mt4-dxil = { version = "0.1.0", path = "../mt4-dxil" }
+mt4-dxbc = { version = "0.2.0", path = "../mt4-dxbc" }
+mt4-dxil = { version = "0.2.0", path = "../mt4-dxil" }

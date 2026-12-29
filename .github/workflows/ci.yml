@@ -46,11 +46,12 @@ jobs:
           python3 -m pip install --quiet z3-solver
           python3 verification/mt4_ir_z3.py
 
-      - name: Verify standalone crate packaging manifests
+      - name: Verify standalone crate packaging manifests and helper scripts
         run: |
           for crate in mt4-wire mt4-ir mt4-dxbc mt4-dxil; do
             cargo package -p "$crate" --list --allow-dirty > /dev/null
           done
+          python3 -m py_compile scripts/run_vkd3d_tests.py scripts/run_via_terminal.py
 
   verify-metal4-gpu:
     name: Metal 4 hardware verification (macOS 26+ Apple Silicon)

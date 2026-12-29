@@ -1,6 +1,6 @@
 # mt4-bench
 
-Interleaved Metal 4 vs Metal 3 serial-`MTLFence` A/B benchmark harness with byte-for-byte output parity checks and hardware GPU timestamp breakdowns.
+Interleaved Metal 4 versus Metal 3 serial-`MTLFence` A/B benchmark runner with byte-for-byte output parity checks and hardware GPU timestamp breakdowns.
 
 ## Usage
 
@@ -8,7 +8,7 @@ Interleaved Metal 4 vs Metal 3 serial-`MTLFence` A/B benchmark harness with byte
 cargo run --release -p mt4-bench -- --runs 7 --warmup 2 --passes 64 --threads 4 --size 128
 ```
 
-The harness interleaves Metal 4 and Metal 3 iterations, records host load average and thermal state, checks zero byte mismatches across every run, and measures hardware GPU timestamps in a separate non-reported profiler frame.
+`mt4-bench` interleaves Metal 4 and Metal 3 iterations, records host load average and thermal state, checks zero byte mismatches across every run, and measures hardware GPU timestamps in a separate non-reported profiler frame.
 
 ## License
 

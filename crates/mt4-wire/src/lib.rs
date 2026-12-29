@@ -9,7 +9,7 @@ use core::marker::PhantomData;
 pub use codegen::generate_c_header;
 
 /// Wire ABI version verified during `Mt4UnixOp::Init`.
-pub const MT4_WIRE_ABI_VERSION: u32 = 1;
+pub const MT4_WIRE_ABI_VERSION: u32 = 2;
 
 /// Raw sentinel value representing a null handle.
 pub const NULL_HANDLE_RAW: u64 = 0;
@@ -699,6 +699,7 @@ pub enum Mt4UnixOp {
     CreatePlacedResource = 31,
     CreateCommandSignature = 32,
     CreateQueryHeap = 33,
+    GetResourceAllocationInfo = 34,
 }
 
 #[repr(C)]
@@ -1166,4 +1167,24 @@ pub struct UnixCreateQueryHeapArgs {
     pub node_mask: u32,
     pub _pad: u32,
     pub out_query_heap: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct UnixGetResourceAllocationInfoArgs {
+    pub device: u64,
+    pub dimension: u32,
+    pub resource_flags: u32,
+    pub alignment: u64,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    pub format: u32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub layout: u32,
+    pub _pad: u32,
+    pub out_size_in_bytes: u64,
+    pub out_alignment: u64,
 }

@@ -128,7 +128,7 @@ impl DeviceState {
         layer_provider: Option<Arc<dyn MetalLayerProvider>>,
     ) -> Mt4Result<Self> {
         let cache_dir = std::env::var_os("MT4_PSO_CACHE_DIR")
-            .filter(|v| !v.is_empty())
+            .filter(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))
             .map(PathBuf::from);
         Self::with_pso_cache_dir(hal, tables, layer_provider, cache_dir.as_deref())
     }

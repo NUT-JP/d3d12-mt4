@@ -8,7 +8,10 @@ use mt4_hal::{
     Mt4Texture, Mt4TextureType, Mt4TextureUsage, TextureDescriptor,
 };
 use mt4_ir::{ResourceKind, ResourceLayoutInfo};
-use mt4_wire::{UnixCreateCommittedResourceArgs, UnixCreatePlacedResourceArgs};
+use mt4_wire::{
+    UnixCreateCommittedResourceArgs, UnixCreatePlacedResourceArgs,
+    UnixGetResourceAllocationInfoArgs,
+};
 
 use crate::dxgi_format::{
     dxgi_block_info, dxgi_to_mt4_color_format, dxgi_to_mt4_depth_format,
@@ -757,6 +760,168 @@ impl ResourceState {
             other => Err(Mt4Error::InvalidArg(format!(
                 "invalid resource dimension {other}"
             ))),
+        }
+    }
+
+    pub fn query_allocation_info(
+        device: &Mt4Device,
+        args: &UnixGetResourceAllocationInfoArgs,
+    ) -> (u64, u64) {
+        const INVALID: (u64, u64) = (u64::MAX, 65536);
+        match args.dimension {
+            D3D12_RESOURCE_DIMENSION_BUFFER => {
+                if args.alignment != 0 && args.alignment != 65536 {
+                    return INVALID;
+                }
+                let len = args.width.max(1);
+                let sa_priv = device
+                    .heap_buffer_size_and_align(len, Mt4ResourceOptions::STORAGE_MODE_PRIVATE);
+                let sa_shared = device
+                    .heap_buffer_size_and_align(len, Mt4ResourceOptions::STORAGE_MODE_SHARED);
+                let align = 65536u64.max(sa_priv.align).max(sa_shared.align);
+                let size = len
+                    .max(sa_priv.size)
+                    .max(sa_shared.size)
+                    .checked_next_multiple_of(align)
+                    .unwrap_or(u64::MAX);
+                if size == u64::MAX {
+                    return INVALID;
+                }
+                (size, align)
+            }
+            D3D12_RESOURCE_DIMENSION_TEXTURE1D
+            | D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            | D3D12_RESOURCE_DIMENSION_TEXTURE3D => {
+                let Ok((
+                    w,
+                    h,
+                    depth_or_array,
+                    mip_levels,
+                    sample_count,
+                    texture_type,
+                    depth,
+                    array_length,
+                )) = validate_texture_params(
+                    args.dimension,
+                    args.width,
+                    args.height,
+                    args.depth_or_array_size,
+                    args.mip_levels,
+                    args.sample_count,
+                )
+                else {
+                    return INVALID;
+                };
+                if args.alignment != 0
+                    && args.alignment != 4096
+                    && args.alignment != 65536
+                    && args.alignment != 4_194_304
+                {
+                    return INVALID;
+                }
+                let (bw, bh, bpp) = dxgi_block_info(args.format);
+                if args.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D && bw > 1 {
+                    return INVALID;
+                }
+                if args.alignment == 4096 {
+                    let est_blocks = w.div_ceil(bw) as u64
+                        * h.div_ceil(bh) as u64
+                        * (depth_or_array as u64);
+                    let est_bytes = est_blocks.saturating_mul(bpp as u64);
+                    if sample_count > 1 || est_bytes > 65536 {
+                        return INVALID;
+                    }
+                }
+                let effective_alignment = if args.alignment != 0 {
+                    args.alignment
+                } else if sample_count > 1 {
+                    4_194_304
+                } else {
+                    65536
+                };
+
+                let mt4_format =
+                    if (args.resource_flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 {
+                        dxgi_to_mt4_depth_format(args.format)
+                    } else {
+                        dxgi_to_mt4_color_format(args.format)
+                    };
+                let Some(mt4_format) = mt4_format.filter(|&f| f != Mt4PixelFormat::INVALID) else {
+                    return INVALID;
+                };
+
+                let mut usage = Mt4TextureUsage::PIXEL_FORMAT_VIEW;
+                if (args.resource_flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0 {
+                    usage = usage | Mt4TextureUsage::SHADER_READ;
+                }
+                if (args.resource_flags
+                    & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+                        | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+                    != 0
+                {
+                    usage = usage | Mt4TextureUsage::RENDER_TARGET;
+                }
+                if (args.resource_flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 {
+                    usage = usage | Mt4TextureUsage::SHADER_WRITE;
+                    if format_supports_texture_atomics(mt4_format) {
+                        usage = usage | Mt4TextureUsage::SHADER_ATOMIC;
+                    }
+                }
+
+                let desc = TextureDescriptor {
+                    texture_type,
+                    pixel_format: mt4_format,
+                    width: w,
+                    height: h,
+                    depth,
+                    mipmap_level_count: mip_levels as u32,
+                    sample_count,
+                    array_length,
+                    storage_mode: Mt4StorageMode::Private,
+                    usage,
+                };
+                let sa = device.heap_texture_size_and_align(&desc);
+                let align = effective_alignment.max(sa.align).max(1);
+
+                let logical_min = {
+                    let mut total = 0u64;
+                    let slices = if args.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                        1u64
+                    } else {
+                        depth_or_array as u64
+                    };
+                    for m in 0..(mip_levels as u32) {
+                        let mw = (w >> m).max(1) as u64;
+                        let mh = (h >> m).max(1) as u64;
+                        let md = if args.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                            (depth >> m).max(1) as u64
+                        } else {
+                            1u64
+                        };
+                        let blocks_x = mw.div_ceil(bw as u64);
+                        let blocks_y = mh.div_ceil(bh as u64);
+                        total = total.saturating_add(
+                            blocks_x
+                                .saturating_mul(blocks_y)
+                                .saturating_mul(md)
+                                .saturating_mul(bpp as u64),
+                        );
+                    }
+                    total
+                        .saturating_mul(slices)
+                        .saturating_mul(sample_count as u64)
+                };
+                let size = logical_min
+                    .max(sa.size)
+                    .max(1)
+                    .checked_next_multiple_of(align)
+                    .unwrap_or(u64::MAX);
+                if size == u64::MAX {
+                    return INVALID;
+                }
+                (size, align)
+            }
+            _ => INVALID,
         }
     }
 

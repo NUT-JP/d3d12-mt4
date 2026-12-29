@@ -248,6 +248,12 @@ impl SwapChainState {
         }
 
         guard.current_index = (guard.current_index + 1) % buffer_count;
+        drop(guard);
+        if (frame_no == 2 || frame_no.is_multiple_of(32))
+            && self.queue.device.pso_cache.pending_in_shard() > 0
+        {
+            let _ = self.queue.device.pso_cache.flush_shard();
+        }
         Ok(())
     }
 

@@ -36,7 +36,8 @@ use mt4_wire::{
     UnixCreatePlacedResourceArgs, UnixCreateQueryHeapArgs, UnixCreateRootSignatureArgs,
     UnixCreateSwapChainForHwndArgs, UnixCreateViewArgs, UnixDestroyObjectArgs,
     UnixExecuteCommandListsArgs, UnixFenceGetCompletedValueArgs, UnixFenceSignalCpuArgs,
-    UnixInitArgs, UnixMapResourceArgs, UnixQueryAdapterInfoArgs, UnixQueueSignalWaitArgs,
+    UnixGetResourceAllocationInfoArgs, UnixInitArgs, UnixMapResourceArgs,
+    UnixQueryAdapterInfoArgs, UnixQueueSignalWaitArgs,
     UnixResetCommandAllocatorArgs, UnixResetCommandListArgs,
     UnixSwapChainGetCurrentBackBufferIndexArgs, UnixSwapChainPresentArgs,
     UnixSwapChainResizeBuffersArgs, UnixUnmapResourceArgs, UnixWaitForFenceArgs,
@@ -92,6 +93,7 @@ pub use swapchain::{MetalLayerProvider, MetalViewSurface, SwapChainState};
 pub struct Mt4Engine {
     tables: Arc<ObjectTables>,
     layer_provider: Option<Arc<dyn MetalLayerProvider>>,
+    default_pso_cache_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for Mt4Engine {
@@ -105,6 +107,7 @@ impl Mt4Engine {
         Self {
             tables: Arc::new(ObjectTables::new()),
             layer_provider: None,
+            default_pso_cache_dir: None,
         }
     }
 
@@ -112,6 +115,18 @@ impl Mt4Engine {
         Self {
             tables: Arc::new(ObjectTables::new()),
             layer_provider: Some(layer_provider),
+            default_pso_cache_dir: None,
+        }
+    }
+
+    pub fn with_layer_provider_and_cache_dir(
+        layer_provider: Arc<dyn MetalLayerProvider>,
+        cache_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            tables: Arc::new(ObjectTables::new()),
+            layer_provider: Some(layer_provider),
+            default_pso_cache_dir: cache_dir,
         }
     }
 
@@ -131,11 +146,30 @@ impl Mt4Engine {
 
     pub fn create_device(&self) -> Mt4Result<Handle<DeviceTag>> {
         let hal = Mt4Device::create_system_default()?;
-        let state = Arc::new(DeviceState::new(
-            hal,
-            self.tables.clone(),
-            self.layer_provider.clone(),
-        )?);
+        let env_dir = std::env::var_os("MT4_PSO_CACHE_DIR").filter(|v| !v.is_empty());
+        let state = if let Some(val) = env_dir {
+            let off = val == "0" || val.eq_ignore_ascii_case("off");
+            let dir = (!off).then(|| std::path::PathBuf::from(val));
+            Arc::new(DeviceState::with_pso_cache_dir(
+                hal,
+                self.tables.clone(),
+                self.layer_provider.clone(),
+                dir.as_deref(),
+            )?)
+        } else if let Some(dir) = &self.default_pso_cache_dir {
+            Arc::new(DeviceState::with_pso_cache_dir(
+                hal,
+                self.tables.clone(),
+                self.layer_provider.clone(),
+                Some(dir.as_path()),
+            )?)
+        } else {
+            Arc::new(DeviceState::new(
+                hal,
+                self.tables.clone(),
+                self.layer_provider.clone(),
+            )?)
+        };
         Ok(self.tables.devices.insert(state))
     }
 
@@ -1157,6 +1191,14 @@ impl Mt4Engine {
                 let a = &mut *(args as *mut UnixCreateQueryHeapArgs);
                 self.create_query_heap(Handle::from_raw(a.device), a.query_type, a.count)
                     .map(|h| a.out_query_heap = h.raw())
+            }
+            x if x == Mt4UnixOp::GetResourceAllocationInfo as u32 => {
+                let a = &mut *(args as *mut UnixGetResourceAllocationInfoArgs);
+                self.get_device(Handle::from_raw(a.device)).map(|dev| {
+                    let (sz, align) = ResourceState::query_allocation_info(&dev.hal, a);
+                    a.out_size_in_bytes = sz;
+                    a.out_alignment = align;
+                })
             }
             _ => Err(Mt4Error::NotImpl("unknown Mt4UnixOp")),
         };

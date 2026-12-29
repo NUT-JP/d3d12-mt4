@@ -2,7 +2,8 @@
 //! and 256-PSO sharded `MTL4Archive` persistence cache.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
@@ -183,14 +184,17 @@ struct ActiveShard {
     compiler: Mt4Compiler,
     serializer: Option<Mt4PipelineDataSetSerializer>,
     pending: AtomicUsize,
+    staged_keys: Mutex<Vec<[u8; 32]>>,
 }
 
 pub struct PsoCache {
     device: Mt4Device,
     translator: Arc<dyn ShaderTranslator>,
     cache_dir: Option<PathBuf>,
+    lookup_compiler: Mt4Compiler,
     active: RwLock<Arc<ActiveShard>>,
     lookup_archives: RwLock<Vec<Mt4Archive>>,
+    persisted_keys: RwLock<HashSet<[u8; 32]>>,
     next_shard_id: AtomicU64,
     flush_lock: Mutex<()>,
     libs: SingleFlightMap<Mt4Library>,
@@ -228,6 +232,7 @@ impl PsoCache {
         translator: Arc<dyn ShaderTranslator>,
     ) -> Mt4Result<Self> {
         let mut lookup_archives = Vec::new();
+        let mut persisted_keys = HashSet::new();
         let mut next_shard_id = 0u64;
         let cache_dir_owned = cache_dir.map(|p| p.to_path_buf());
 
@@ -253,6 +258,19 @@ impl PsoCache {
                     lookup_archives.push(arch);
                 }
             }
+
+            let keys_path = dir.join("shard_keys.bin");
+            if !lookup_archives.is_empty() {
+                if let Ok(bytes) = std::fs::read(&keys_path) {
+                    for chunk in bytes.chunks_exact(32) {
+                        let mut k = [0u8; 32];
+                        k.copy_from_slice(chunk);
+                        persisted_keys.insert(k);
+                    }
+                }
+            } else if keys_path.exists() {
+                let _ = std::fs::remove_file(&keys_path);
+            }
         }
 
         let serializer = if cache_dir_owned.is_some() {
@@ -260,18 +278,22 @@ impl PsoCache {
         } else {
             None
         };
+        let lookup_compiler = device.new_compiler(None, Some("mt4_core_lookup_compiler"))?;
         let compiler = device.new_compiler(serializer.as_ref(), Some("mt4_core_compiler"))?;
 
         Ok(Self {
             device: device.clone(),
             translator,
             cache_dir: cache_dir_owned,
+            lookup_compiler,
             active: RwLock::new(Arc::new(ActiveShard {
                 compiler,
                 serializer,
                 pending: AtomicUsize::new(0),
+                staged_keys: Mutex::new(Vec::new()),
             })),
             lookup_archives: RwLock::new(lookup_archives),
+            persisted_keys: RwLock::new(persisted_keys),
             next_shard_id: AtomicU64::new(next_shard_id),
             flush_lock: Mutex::new(()),
             libs: SingleFlightMap::new(),
@@ -335,6 +357,7 @@ impl PsoCache {
                     compiler: new_compiler,
                     serializer: Some(new_serializer),
                     pending: AtomicUsize::new(0),
+                    staged_keys: Mutex::new(Vec::new()),
                 }),
             );
             let id = self.next_shard_id.fetch_add(1, Ordering::AcqRel);
@@ -345,6 +368,7 @@ impl PsoCache {
             return Ok(());
         };
 
+        let flushed_keys = core::mem::take(&mut *old_shard.staged_keys.lock().unwrap());
         let final_path = dir.join(format!("shard_{shard_id:06}.mt4archive"));
         let tmp_path = dir.join(format!("shard_{shard_id:06}.mt4archive.tmp"));
         if tmp_path.exists() {
@@ -363,11 +387,26 @@ impl PsoCache {
 
         let new_archive = self.device.new_archive_with_file(&final_path)?;
         self.lookup_archives.write().unwrap().push(new_archive);
+        if !flushed_keys.is_empty() {
+            let mut key_bytes = Vec::with_capacity(flushed_keys.len() * 32);
+            {
+                let mut pk = self.persisted_keys.write().unwrap();
+                for k in &flushed_keys {
+                    pk.insert(*k);
+                    key_bytes.extend_from_slice(k);
+                }
+            }
+            let keys_path = dir.join("shard_keys.bin");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&keys_path)
+            {
+                let _ = f.write_all(&key_bytes);
+                let _ = f.flush();
+            }
+        }
         Ok(())
-    }
-
-    fn current_shard(&self) -> Arc<ActiveShard> {
-        self.active.read().unwrap().clone()
     }
 
     fn snapshot_archives(&self) -> Vec<Mt4Archive> {
@@ -381,9 +420,8 @@ impl PsoCache {
     ) -> Mt4Result<Mt4Library> {
         let (lib, _) = self.libs.get_or_compile(shader.content_hash, || {
             if let Some(src) = &shader.msl_source {
-                let shard = self.current_shard();
-                Ok(shard
-                    .compiler
+                Ok(self
+                    .lookup_compiler
                     .new_library_with_source(src, Some(&shader.entry_point))?)
             } else {
                 Ok(device.new_library_with_data(&shader.metallib)?)
@@ -419,20 +457,32 @@ impl PsoCache {
         let needs_flush = AtomicBool::new(false);
         let (state, compiled_new) = self.compute_psos.get_or_compile(key, || {
             let lib = self.get_or_compile_lib(device, &translated)?;
-            let shard_guard = self.active.read().unwrap();
+            let is_persisted =
+                self.cache_dir.is_some() && self.persisted_keys.read().unwrap().contains(&key);
             let archives = self.snapshot_archives();
             let archive_refs: Vec<&Mt4Archive> = archives.iter().collect();
-            let pso = shard_guard.compiler.new_compute_pipeline(
-                &lib,
-                &translated.entry_point,
-                &archive_refs,
-            )?;
-            if self.cache_dir.is_some() {
-                let count = shard_guard.pending.fetch_add(1, Ordering::AcqRel) + 1;
-                if count >= SHARD_MAX_PSOS {
-                    needs_flush.store(true, Ordering::Release);
+            let pso = if is_persisted {
+                self.lookup_compiler
+                    .new_compute_pipeline(&lib, &translated.entry_point, &archive_refs)?
+            } else {
+                // Hold `active.read()` across Metal compilation into `shard.serializer` so
+                // `flush_shard_inner()` (`active.write()`) never calls `flush_to_file()`
+                // concurrently with active writes to the serializer.
+                let shard_guard = self.active.read().unwrap();
+                let p = shard_guard.compiler.new_compute_pipeline(
+                    &lib,
+                    &translated.entry_point,
+                    &archive_refs,
+                )?;
+                if self.cache_dir.is_some() {
+                    shard_guard.staged_keys.lock().unwrap().push(key);
+                    let count = shard_guard.pending.fetch_add(1, Ordering::AcqRel) + 1;
+                    if count >= SHARD_MAX_PSOS {
+                        needs_flush.store(true, Ordering::Release);
+                    }
                 }
-            }
+                p
+            };
             let threads_per_threadgroup = [
                 translated.threads_per_threadgroup[0].max(1),
                 translated.threads_per_threadgroup[1].max(1),
@@ -983,53 +1033,61 @@ impl PsoCache {
                 label: None,
             };
 
-            let shard_guard = self.active.read().unwrap();
+            let is_persisted =
+                self.cache_dir.is_some() && self.persisted_keys.read().unwrap().contains(&key);
             let archives = self.snapshot_archives();
             let archive_refs: Vec<&Mt4Archive> = archives.iter().collect();
-            let so_compute_pso = if let Some(ref so_ep) = vs_tr.so_entry_point {
-                Some(
-                    shard_guard
-                        .compiler
-                        .new_compute_pipeline(&vs_lib, so_ep, &archive_refs)?,
-                )
-            } else {
-                None
-            };
-            let pso = match shard_guard
-                .compiler
-                .new_render_pipeline(&rp_desc, &archive_refs)
-            {
-                Ok(p) => p,
-                Err(err) => {
-                    let msg = err.to_string();
-                    let has_masked_int = rp_desc
-                        .color_attachments
-                        .iter()
-                        .any(|ca| ca.write_mask == 0 && mt4_format_is_integer(ca.pixel_format));
-                    if has_masked_int && msg.contains("not compatible with a MTLPixelFormat") {
-                        let mut compat_desc = rp_desc;
-                        for ca in &mut compat_desc.color_attachments {
-                            if ca.write_mask == 0 {
-                                if let Some(fl) = mt4_integer_to_same_width_float(ca.pixel_format) {
-                                    ca.pixel_format = fl;
+            let compile_gfx = |compiler: &Mt4Compiler,
+                               mut rp_desc: RenderPipelineDescriptor<'_>|
+             -> Mt4Result<(Option<Mt4ComputePipeline>, Mt4RenderPipeline)> {
+                let so_compute_pso = if let Some(ref so_ep) = vs_tr.so_entry_point {
+                    Some(compiler.new_compute_pipeline(&vs_lib, so_ep, &archive_refs)?)
+                } else {
+                    None
+                };
+                let pso = match compiler.new_render_pipeline(&rp_desc, &archive_refs) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let has_masked_int = rp_desc
+                            .color_attachments
+                            .iter()
+                            .any(|ca| ca.write_mask == 0 && mt4_format_is_integer(ca.pixel_format));
+                        if has_masked_int && msg.contains("not compatible with a MTLPixelFormat") {
+                            for ca in &mut rp_desc.color_attachments {
+                                if ca.write_mask == 0 {
+                                    if let Some(fl) =
+                                        mt4_integer_to_same_width_float(ca.pixel_format)
+                                    {
+                                        ca.pixel_format = fl;
+                                    }
                                 }
                             }
+                            compiler.new_render_pipeline(&rp_desc, &archive_refs)?
+                        } else {
+                            return Err(err.into());
                         }
-                        shard_guard
-                            .compiler
-                            .new_render_pipeline(&compat_desc, &archive_refs)?
-                    } else {
-                        return Err(err.into());
+                    }
+                };
+                Ok((so_compute_pso, pso))
+            };
+            let (so_compute_pso, pso) = if is_persisted {
+                compile_gfx(&self.lookup_compiler, rp_desc)?
+            } else {
+                // Hold `active.read()` across Metal compilation into `shard.serializer` so
+                // `flush_shard_inner()` (`active.write()`) never calls `flush_to_file()`
+                // concurrently with active writes to the serializer.
+                let shard_guard = self.active.read().unwrap();
+                let res = compile_gfx(&shard_guard.compiler, rp_desc)?;
+                if self.cache_dir.is_some() {
+                    shard_guard.staged_keys.lock().unwrap().push(key);
+                    let count = shard_guard.pending.fetch_add(1, Ordering::AcqRel) + 1;
+                    if count >= SHARD_MAX_PSOS {
+                        needs_flush.store(true, Ordering::Release);
                     }
                 }
+                res
             };
-            if self.cache_dir.is_some() {
-                let count = shard_guard.pending.fetch_add(1, Ordering::AcqRel) + 1;
-                if count >= SHARD_MAX_PSOS {
-                    needs_flush.store(true, Ordering::Release);
-                }
-            }
-            drop(shard_guard);
 
             let (depth_stencil_state, depth_stencil_variants) =
                 if args.depth_enable != 0 || args.stencil_enable != 0 {
@@ -1123,6 +1181,12 @@ impl PsoCache {
             self.flush_shard_inner(true)?;
         }
         Ok(state)
+    }
+}
+
+impl Drop for PsoCache {
+    fn drop(&mut self) {
+        let _ = self.flush_shard();
     }
 }
 
@@ -1399,6 +1463,9 @@ kernel void sf_kernel(device uint *buf [[buffer(0)]], uint id [[thread_position_
         let pso_state = reloaded
             .create_compute_pso(&dev, rs, &blobs[7], &args)
             .expect("create_compute_pso with loaded MTL4Archives");
+        assert_eq!(reloaded.pending_in_shard(), 0);
+        reloaded.flush_shard().expect("flush after warm hit");
+        assert_eq!(reloaded.shard_count(), 2);
         let compute_pso = match &*pso_state {
             PipelineState::Compute(c) => &c.pso,
             PipelineState::Graphics(_) => panic!("expected compute PSO"),

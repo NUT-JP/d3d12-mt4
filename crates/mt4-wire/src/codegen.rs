@@ -189,6 +189,10 @@ pub fn generate_c_header() -> String {
         ("MT4_UNIX_CREATE_PLACED_RESOURCE", Mt4UnixOp::CreatePlacedResource as u32),
         ("MT4_UNIX_CREATE_COMMAND_SIGNATURE", Mt4UnixOp::CreateCommandSignature as u32),
         ("MT4_UNIX_CREATE_QUERY_HEAP", Mt4UnixOp::CreateQueryHeap as u32),
+        (
+            "MT4_UNIX_GET_RESOURCE_ALLOCATION_INFO",
+            Mt4UnixOp::GetResourceAllocationInfo as u32,
+        ),
     ] {
         writeln!(s, "    {} = {}u,", name, val).unwrap();
     }
@@ -823,7 +827,24 @@ pub fn generate_c_header() -> String {
              uint32_t node_mask;\n\
              uint32_t _pad;\n\
              uint64_t out_query_heap;\n\
-         } Mt4UnixCreateQueryHeapArgs;\n\n",
+         } Mt4UnixCreateQueryHeapArgs;\n\n\
+         typedef struct Mt4UnixGetResourceAllocationInfoArgs {\n\
+             uint64_t device;\n\
+             uint32_t dimension;\n\
+             uint32_t resource_flags;\n\
+             uint64_t alignment;\n\
+             uint64_t width;\n\
+             uint32_t height;\n\
+             uint16_t depth_or_array_size;\n\
+             uint16_t mip_levels;\n\
+             uint32_t format;\n\
+             uint32_t sample_count;\n\
+             uint32_t sample_quality;\n\
+             uint32_t layout;\n\
+             uint32_t _pad;\n\
+             uint64_t out_size_in_bytes;\n\
+             uint64_t out_alignment;\n\
+         } Mt4UnixGetResourceAllocationInfoArgs;\n\n",
     );
 
     s.push_str("/* Compile-time size and field offset parity assertions */\n");
@@ -1319,6 +1340,16 @@ pub fn generate_c_header() -> String {
         "Mt4UnixCreateQueryHeapArgs",
         UnixCreateQueryHeapArgs,
         [device, query_type, count, node_mask, _pad, out_query_heap]
+    );
+    check_struct!(
+        &mut s,
+        "Mt4UnixGetResourceAllocationInfoArgs",
+        UnixGetResourceAllocationInfoArgs,
+        [
+            device, dimension, resource_flags, alignment, width, height,
+            depth_or_array_size, mip_levels, format, sample_count, sample_quality, layout,
+            _pad, out_size_in_bytes, out_alignment
+        ]
     );
 
     s.push_str(

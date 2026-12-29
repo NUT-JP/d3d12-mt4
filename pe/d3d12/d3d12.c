@@ -4845,7 +4845,30 @@ static D3D12_RESOURCE_STATES barrier_layout_to_state(D3D12_BARRIER_LAYOUT layout
     }
 }
 
-static D3D12_RESOURCE_ALLOCATION_INFO calc_single_res_alloc_info(const D3D12_RESOURCE_DESC *d) {
+static D3D12_RESOURCE_ALLOCATION_INFO calc_single_res_alloc_info(
+    Mt4D3D12Device *self, const D3D12_RESOURCE_DESC *d) {
+    if (self && self->handle && d) {
+        Mt4UnixGetResourceAllocationInfoArgs uargs;
+        memset(&uargs, 0, sizeof(uargs));
+        uargs.device = self->handle;
+        uargs.dimension = (uint32_t)d->Dimension;
+        uargs.resource_flags = (uint32_t)d->Flags;
+        uargs.alignment = d->Alignment;
+        uargs.width = d->Width;
+        uargs.height = d->Height;
+        uargs.depth_or_array_size = d->DepthOrArraySize;
+        uargs.mip_levels = d->MipLevels;
+        uargs.format = (uint32_t)d->Format;
+        uargs.sample_count = d->SampleDesc.Count;
+        uargs.sample_quality = d->SampleDesc.Quality;
+        uargs.layout = (uint32_t)d->Layout;
+        if (SUCCEEDED(mt4_call_unix(MT4_UNIX_GET_RESOURCE_ALLOCATION_INFO, &uargs))) {
+            D3D12_RESOURCE_ALLOCATION_INFO info;
+            info.SizeInBytes = uargs.out_size_in_bytes;
+            info.Alignment = uargs.out_alignment;
+            return info;
+        }
+    }
     D3D12_RESOURCE_ALLOCATION_INFO info;
     if (d->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
         d->Alignment != 0 && d->Alignment != 65536ull) {
@@ -4913,10 +4936,11 @@ static D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE dev_get_res_alloc_info(
         __ret->Alignment = 0;
         return __ret;
     }
+    Mt4D3D12Device *self = (Mt4D3D12Device *)iface;
     UINT64 total = 0;
     UINT64 max_align = 1ull;
     for (UINT i = 0; i < count; ++i) {
-        D3D12_RESOURCE_ALLOCATION_INFO one = calc_single_res_alloc_info(&descs[i]);
+        D3D12_RESOURCE_ALLOCATION_INFO one = calc_single_res_alloc_info(self, &descs[i]);
         if (one.SizeInBytes == UINT64_MAX) {
             __ret->SizeInBytes = UINT64_MAX;
             __ret->Alignment = 65536ull;
@@ -5794,10 +5818,11 @@ static D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE dev_get_res_alloc_info1
         __ret->Alignment = 0;
         return __ret;
     }
+    Mt4D3D12Device *self = (Mt4D3D12Device *)iface;
     UINT64 total = 0;
     UINT64 max_align = 1ull;
     for (UINT i = 0; i < count; ++i) {
-        D3D12_RESOURCE_ALLOCATION_INFO one = calc_single_res_alloc_info(&descs[i]);
+        D3D12_RESOURCE_ALLOCATION_INFO one = calc_single_res_alloc_info(self, &descs[i]);
         if (one.SizeInBytes == UINT64_MAX) {
             __ret->SizeInBytes = UINT64_MAX;
             __ret->Alignment = 65536ull;
@@ -5900,12 +5925,18 @@ static D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE dev_get_res_alloc_info2
         __ret->Alignment = 0;
         return __ret;
     }
+    Mt4D3D12Device *self = (Mt4D3D12Device *)iface;
     UINT64 total = 0;
     UINT64 max_align = 65536ull;
     for (UINT i = 0; i < count; ++i) {
         D3D12_RESOURCE_DESC d0;
         desc1_to_desc0(&descs1[i], &d0);
-        D3D12_RESOURCE_ALLOCATION_INFO one = calc_single_res_alloc_info(&d0);
+        D3D12_RESOURCE_ALLOCATION_INFO one = calc_single_res_alloc_info(self, &d0);
+        if (one.SizeInBytes == UINT64_MAX) {
+            __ret->SizeInBytes = UINT64_MAX;
+            __ret->Alignment = 65536ull;
+            return __ret;
+        }
         if (one.Alignment > max_align) max_align = one.Alignment;
         total = (total + one.Alignment - 1ull) & ~(one.Alignment - 1ull);
         if (info1) {

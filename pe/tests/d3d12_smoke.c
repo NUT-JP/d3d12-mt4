@@ -991,6 +991,143 @@ int main(void) {
         }
         printf("[smoke] F1.1..F1.5, F2.2, FenceWaiter regression checks PASSED\n");
 
+        /* Back-to-back placed 1280x720 ALLOW_RENDER_TARGET textures must not corrupt trailing compression metadata */
+        {
+            D3D12_RESOURCE_DESC rt_desc;
+            memset(&rt_desc, 0, sizeof(rt_desc));
+            rt_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            rt_desc.Alignment = 0;
+            rt_desc.Width = 1280;
+            rt_desc.Height = 720;
+            rt_desc.DepthOrArraySize = 1;
+            rt_desc.MipLevels = 1;
+            rt_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            rt_desc.SampleDesc.Count = 1;
+            rt_desc.SampleDesc.Quality = 0;
+            rt_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            rt_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+            D3D12_RESOURCE_ALLOCATION_INFO ainfo =
+                ID3D12Device_GetResourceAllocationInfo(device, 0, 1, &rt_desc);
+            UINT64 naive = 1280ull * 720ull * 4ull;
+            if (ainfo.SizeInBytes == UINT64_MAX || ainfo.SizeInBytes < naive || ainfo.Alignment < 65536ull) {
+                fprintf(stderr, "FAIL GetResourceAllocationInfo rt1280x720 size=%llu align=%llu\n",
+                        (unsigned long long)ainfo.SizeInBytes, (unsigned long long)ainfo.Alignment);
+                return 1;
+            }
+            printf("[smoke] GetResourceAllocationInfo(1280x720 RT): size=%llu (naive=%llu, delta=%+lld), align=%llu\n",
+                   (unsigned long long)ainfo.SizeInBytes, (unsigned long long)naive,
+                   (long long)(ainfo.SizeInBytes - naive), (unsigned long long)ainfo.Alignment);
+
+            D3D12_HEAP_DESC hdesc;
+            memset(&hdesc, 0, sizeof(hdesc));
+            hdesc.SizeInBytes = ainfo.SizeInBytes * 2ull;
+            hdesc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+            hdesc.Alignment = ainfo.Alignment;
+            hdesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+            ID3D12Heap *rt_heap = NULL;
+            CHECK_HR(ID3D12Device_CreateHeap(device, &hdesc, &IID_ID3D12Heap, (void **)&rt_heap));
+
+            ID3D12Resource *rt0 = NULL, *rt1 = NULL;
+            CHECK_HR(ID3D12Device_CreatePlacedResource(
+                device, rt_heap, 0, &rt_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, NULL,
+                &IID_ID3D12Resource, (void **)&rt0));
+            CHECK_HR(ID3D12Device_CreatePlacedResource(
+                device, rt_heap, ainfo.SizeInBytes, &rt_desc, D3D12_RESOURCE_STATE_RENDER_TARGET, NULL,
+                &IID_ID3D12Resource, (void **)&rt1));
+
+            D3D12_DESCRIPTOR_HEAP_DESC rh_desc;
+            memset(&rh_desc, 0, sizeof(rh_desc));
+            rh_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+            rh_desc.NumDescriptors = 2;
+            ID3D12DescriptorHeap *rt2_heap = NULL;
+            CHECK_HR(ID3D12Device_CreateDescriptorHeap(device, &rh_desc, &IID_ID3D12DescriptorHeap, (void **)&rt2_heap));
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv0 =
+                ID3D12DescriptorHeap_GetCPUDescriptorHandleForHeapStart(rt2_heap);
+            D3D12_CPU_DESCRIPTOR_HANDLE rtv1 = rtv0;
+            rtv1.ptr = rtv0.ptr + rtv_inc;
+            ID3D12Device_CreateRenderTargetView(device, rt0, NULL, rtv0);
+            ID3D12Device_CreateRenderTargetView(device, rt1, NULL, rtv1);
+
+            UINT64 bpr = 1280ull * 4ull;
+            UINT64 rb_sz = bpr * 720ull;
+            D3D12_HEAP_PROPERTIES rb_hp;
+            memset(&rb_hp, 0, sizeof(rb_hp));
+            rb_hp.Type = D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC rb_d;
+            memset(&rb_d, 0, sizeof(rb_d));
+            rb_d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rb_d.Width = rb_sz;
+            rb_d.Height = 1;
+            rb_d.DepthOrArraySize = 1;
+            rb_d.MipLevels = 1;
+            rb_d.Format = DXGI_FORMAT_UNKNOWN;
+            rb_d.SampleDesc.Count = 1;
+            rb_d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            ID3D12Resource *rt_rb = NULL;
+            CHECK_HR(ID3D12Device_CreateCommittedResource(
+                device, &rb_hp, D3D12_HEAP_FLAG_NONE, &rb_d, D3D12_RESOURCE_STATE_COPY_DEST,
+                NULL, &IID_ID3D12Resource, (void **)&rt_rb));
+
+            CHECK_HR(ID3D12CommandAllocator_Reset(alloc));
+            CHECK_HR(ID3D12GraphicsCommandList_Reset(cmd, alloc, NULL));
+            const float c0[4] = { 0.25f, 0.50f, 0.75f, 1.0f };
+            const float c1[4] = { 1.0f, 0.0f, 0.0f, 1.0f };
+            ID3D12GraphicsCommandList_ClearRenderTargetView(cmd, rtv0, c0, 0, NULL);
+            ID3D12GraphicsCommandList_ClearRenderTargetView(cmd, rtv1, c1, 0, NULL);
+            D3D12_RESOURCE_BARRIER bar;
+            memset(&bar, 0, sizeof(bar));
+            bar.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            bar.Transition.pResource = rt0;
+            bar.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            bar.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            bar.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            ID3D12GraphicsCommandList_ResourceBarrier(cmd, 1, &bar);
+
+            D3D12_TEXTURE_COPY_LOCATION src_loc, dst_loc;
+            memset(&src_loc, 0, sizeof(src_loc));
+            memset(&dst_loc, 0, sizeof(dst_loc));
+            src_loc.pResource = rt0;
+            src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst_loc.pResource = rt_rb;
+            dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dst_loc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            dst_loc.PlacedFootprint.Footprint.Width = 1280;
+            dst_loc.PlacedFootprint.Footprint.Height = 720;
+            dst_loc.PlacedFootprint.Footprint.Depth = 1;
+            dst_loc.PlacedFootprint.Footprint.RowPitch = (UINT)bpr;
+            ID3D12GraphicsCommandList_CopyTextureRegion(cmd, &dst_loc, 0, 0, 0, &src_loc, NULL);
+            CHECK_HR(ID3D12GraphicsCommandList_Close(cmd));
+            ID3D12CommandList *cl_arr[1] = { (ID3D12CommandList *)cmd };
+            ID3D12CommandQueue_ExecuteCommandLists(queue, 1, cl_arr);
+            CHECK_HR(ID3D12CommandQueue_Signal(queue, fence, 20));
+            CHECK_HR(ID3D12Fence_SetEventOnCompletion(fence, 20, NULL));
+
+            uint8_t *px = NULL;
+            CHECK_HR(ID3D12Resource_Map(rt_rb, 0, NULL, (void **)&px));
+            UINT bad = 0;
+            for (UINT y = 0; y < 720 && bad == 0; ++y) {
+                for (UINT x = 0; x < 1280; ++x) {
+                    const uint8_t *p = px + (size_t)y * bpr + (size_t)x * 4;
+                    if (p[0] < 55 || p[0] > 75 || p[1] < 118 || p[1] > 138 || p[2] < 180 || p[2] > 202 || p[3] != 255) {
+                        fprintf(stderr, "FAIL placed RT0 corruption at (%u,%u): RGBA=(%u,%u,%u,%u)\n",
+                                x, y, p[0], p[1], p[2], p[3]);
+                        bad++;
+                        break;
+                    }
+                }
+            }
+            ID3D12Resource_Unmap(rt_rb, 0, NULL);
+            if (bad != 0) return 1;
+            printf("[smoke] Back-to-back placed 1280x720 RT integrity check PASSED (0 corrupted pixels)\n");
+
+            ID3D12Resource_Release(rt_rb);
+            ID3D12DescriptorHeap_Release(rt2_heap);
+            ID3D12Resource_Release(rt1);
+            ID3D12Resource_Release(rt0);
+            ID3D12Heap_Release(rt_heap);
+        }
+
         IDXGIAdapter4_Release(adapter4);
         IDXGIFactory6_Release(factory6);
         ID3D12QueryHeap_Release(occ_qheap);

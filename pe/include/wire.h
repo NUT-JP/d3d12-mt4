@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define MT4_WIRE_ABI_VERSION 1u
+#define MT4_WIRE_ABI_VERSION 2u
 #define MT4_NULL_HANDLE 0ULL
 #define MT4_TEXTURE_COPY_SUBRESOURCE_INDEX 0u
 #define MT4_TEXTURE_COPY_PLACED_FOOTPRINT 1u
@@ -110,6 +110,7 @@ typedef enum Mt4UnixOp {
     MT4_UNIX_CREATE_PLACED_RESOURCE = 31u,
     MT4_UNIX_CREATE_COMMAND_SIGNATURE = 32u,
     MT4_UNIX_CREATE_QUERY_HEAP = 33u,
+    MT4_UNIX_GET_RESOURCE_ALLOCATION_INFO = 34u,
 } Mt4UnixOp;
 
 typedef struct Mt4CmdHeader {
@@ -819,6 +820,24 @@ uint32_t _pad;
 uint64_t out_query_heap;
 } Mt4UnixCreateQueryHeapArgs;
 
+typedef struct Mt4UnixGetResourceAllocationInfoArgs {
+uint64_t device;
+uint32_t dimension;
+uint32_t resource_flags;
+uint64_t alignment;
+uint64_t width;
+uint32_t height;
+uint16_t depth_or_array_size;
+uint16_t mip_levels;
+uint32_t format;
+uint32_t sample_count;
+uint32_t sample_quality;
+uint32_t layout;
+uint32_t _pad;
+uint64_t out_size_in_bytes;
+uint64_t out_alignment;
+} Mt4UnixGetResourceAllocationInfoArgs;
+
 /* Compile-time size and field offset parity assertions */
 _Static_assert(sizeof(Mt4CmdHeader) == 8, "size mismatch: Mt4CmdHeader");
 _Static_assert(offsetof(Mt4CmdHeader, op) == 0, "offset mismatch: Mt4CmdHeader.op");
@@ -1371,6 +1390,22 @@ _Static_assert(offsetof(Mt4UnixCreateQueryHeapArgs, count) == 12, "offset mismat
 _Static_assert(offsetof(Mt4UnixCreateQueryHeapArgs, node_mask) == 16, "offset mismatch: Mt4UnixCreateQueryHeapArgs.node_mask");
 _Static_assert(offsetof(Mt4UnixCreateQueryHeapArgs, _pad) == 20, "offset mismatch: Mt4UnixCreateQueryHeapArgs._pad");
 _Static_assert(offsetof(Mt4UnixCreateQueryHeapArgs, out_query_heap) == 24, "offset mismatch: Mt4UnixCreateQueryHeapArgs.out_query_heap");
+_Static_assert(sizeof(Mt4UnixGetResourceAllocationInfoArgs) == 80, "size mismatch: Mt4UnixGetResourceAllocationInfoArgs");
+_Static_assert(offsetof(Mt4UnixGetResourceAllocationInfoArgs, device) == 0, "offset mismatch: Mt4UnixGetResourceAllocationInfoArgs.device");
+_Static_assert(offsetof(Mt4UnixGetResourceAllocationInfoArgs, dimension) == 8, "offset mismatch: Mt4UnixGetResourceAllocationInfoArgs.dimension");
+_Static_assert(offsetof(Mt4UnixGetResourceAllocationInfoArgs, resource_flags) == 12, "offset mismatch: Mt4UnixGetResourceAllocationInfoArgs.resource_flags");
+_Static_assert(offsetof(Mt4UnixGetResourceAllocationInfoArgs, alignment) == 16, "offset mismatch: Mt4UnixGetResourceAllocationInfoArgs.alignment");
+_Static_assert(offsetof(Mt4UnixGetResourceAllocationInfoArgs, width) == 24, "offset mismatch: Mt4UnixGetResourceAllocationInfoArgs.width");
+_Static_assert(offsetof(Mt4UnixGetResourceAllocationInfoArgs, height) == 32, "offset mismatch: Mt4UnixGetResourceAllocationInfoArgs.height");
+_Static_assert(offsetof(Mt4UnixGetResourceAllocationInfoArgs, depth_or_array_size) == 36, "offset mismatch: Mt4UnixGetResourceAllocationInfoArgs.depth_or_array_size");
+_Static_assert(offsetof(Mt4UnixGetResourceAllocationInfoArgs, mip_levels) == 38, "offset mismatch: Mt4UnixGetResourceAllocationInfoArgs.mip_levels");
+_Static_assert(offsetof(Mt4UnixGetResourceAllocationInfoArgs, format) == 40, "offset mismatch: Mt4UnixGetResourceAllocationInfoArgs.format");
+_Static_assert(offsetof(Mt4UnixGetResourceAllocationInfoArgs, sample_count) == 44, "offset mismatch: Mt4UnixGetResourceAllocationInfoArgs.sample_count");
+_Static_assert(offsetof(Mt4UnixGetResourceAllocationInfoArgs, sample_quality) == 48, "offset mismatch: Mt4UnixGetResourceAllocationInfoArgs.sample_quality");
+_Static_assert(offsetof(Mt4UnixGetResourceAllocationInfoArgs, layout) == 52, "offset mismatch: Mt4UnixGetResourceAllocationInfoArgs.layout");
+_Static_assert(offsetof(Mt4UnixGetResourceAllocationInfoArgs, _pad) == 56, "offset mismatch: Mt4UnixGetResourceAllocationInfoArgs._pad");
+_Static_assert(offsetof(Mt4UnixGetResourceAllocationInfoArgs, out_size_in_bytes) == 64, "offset mismatch: Mt4UnixGetResourceAllocationInfoArgs.out_size_in_bytes");
+_Static_assert(offsetof(Mt4UnixGetResourceAllocationInfoArgs, out_alignment) == 72, "offset mismatch: Mt4UnixGetResourceAllocationInfoArgs.out_alignment");
 
 #ifdef __cplusplus
 }

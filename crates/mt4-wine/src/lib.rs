@@ -208,7 +208,15 @@ static ENGINE: OnceLock<Mt4Engine> = OnceLock::new();
 
 #[inline]
 fn engine() -> &'static Mt4Engine {
-    ENGINE.get_or_init(|| Mt4Engine::with_layer_provider(Arc::new(WinemacLayerProvider::new())))
+    ENGINE.get_or_init(|| {
+        let cache_dir = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|h| std::path::PathBuf::from(h).join("Library/Caches/d3d12-mt4/pso-v2"));
+        Mt4Engine::with_layer_provider_and_cache_dir(
+            Arc::new(WinemacLayerProvider::new()),
+            cache_dir,
+        )
+    })
 }
 
 /// Wine `unixlib_entry_t`: `typedef NTSTATUS (*unixlib_entry_t)(void *args);`
@@ -259,8 +267,9 @@ define_unix_op!(op_create_heap, Mt4UnixOp::CreateHeap);
 define_unix_op!(op_create_placed_resource, Mt4UnixOp::CreatePlacedResource);
 define_unix_op!(op_create_command_signature, Mt4UnixOp::CreateCommandSignature);
 define_unix_op!(op_create_query_heap, Mt4UnixOp::CreateQueryHeap);
+define_unix_op!(op_get_res_alloc_info, Mt4UnixOp::GetResourceAllocationInfo);
 
-const UNIX_CALL_TABLE: [UnixlibEntry; 34] = [
+const UNIX_CALL_TABLE: [UnixlibEntry; 35] = [
     op_init,                                       // 0
     op_create_device,                              // 1
     op_destroy_object,                             // 2
@@ -295,10 +304,11 @@ const UNIX_CALL_TABLE: [UnixlibEntry; 34] = [
     op_create_placed_resource,                     // 31
     op_create_command_signature,                   // 32
     op_create_query_heap,                          // 33
+    op_get_res_alloc_info,                         // 34
 ];
 
 #[no_mangle]
-pub static __wine_unix_call_funcs: [UnixlibEntry; 34] = UNIX_CALL_TABLE;
+pub static __wine_unix_call_funcs: [UnixlibEntry; 35] = UNIX_CALL_TABLE;
 
 #[no_mangle]
-pub static __wine_unix_call_wow64_funcs: [UnixlibEntry; 34] = UNIX_CALL_TABLE;
+pub static __wine_unix_call_wow64_funcs: [UnixlibEntry; 35] = UNIX_CALL_TABLE;

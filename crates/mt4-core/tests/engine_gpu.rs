@@ -2443,3 +2443,256 @@ fn phase2_dxil_via_engine_uses_ir_top_level_arg_buffer_at_buffer2() {
     }
     let _ = rb;
 }
+
+#[test]
+fn query_allocation_info_protects_back_to_back_placed_1280x720_render_targets() {
+    use mt4_core::{
+        ResourceState, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+        D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    };
+    use mt4_wire::{
+        CmdClearRenderTargetView, CmdCopyTextureRegion, CmdResourceBarrier,
+        LegacyBarrierWire, UnixCreateHeapArgs, UnixCreatePlacedResourceArgs,
+        UnixGetResourceAllocationInfoArgs,
+    };
+
+    let engine = Mt4Engine::new();
+    let dev = engine.create_device().unwrap();
+    let q = engine.create_command_queue(dev, 0, 0, 0).unwrap();
+    let alloc = engine.create_command_allocator(dev, 0).unwrap();
+    let list = engine
+        .create_command_list(dev, 0, alloc, Handle::null())
+        .unwrap();
+    let fence = engine.create_fence(dev, 0, 0).unwrap();
+    let dev_state = engine.get_device(dev).unwrap();
+
+    let qargs = UnixGetResourceAllocationInfoArgs {
+        device: dev.raw(),
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        resource_flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        alignment: 0,
+        width: 1280,
+        height: 720,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        _pad: 0,
+        out_size_in_bytes: 0,
+        out_alignment: 0,
+    };
+    let (size, align) = ResourceState::query_allocation_info(&dev_state.hal, &qargs);
+    let naive = 1280u64 * 720u64 * 4u64;
+    assert!(size >= naive && size < u64::MAX, "size={size}, naive={naive}");
+    assert!(align >= 65536, "align={align}");
+    eprintln!(
+        "GetResourceAllocationInfo(1280x720 RGBA8 RT): size={size} (naive={naive}, delta={:+}), align={align}",
+        size as i64 - naive as i64
+    );
+
+    let heap = engine
+        .create_heap(&UnixCreateHeapArgs {
+            device: dev.raw(),
+            size_in_bytes: size * 2,
+            alignment: align,
+            heap_type: D3D12_HEAP_TYPE_DEFAULT,
+            heap_flags: 0x84, // ALLOW_ONLY_RT_DS_TEXTURES (DENY_BUFFERS | DENY_NON_RT_DS)
+            cpu_page_property: 0,
+            memory_pool: 0,
+            out_heap: 0,
+        })
+        .unwrap();
+
+    let mk_rt = |off: u64| {
+        engine
+            .create_placed_resource(&UnixCreatePlacedResourceArgs {
+                device: dev.raw(),
+                heap: heap.raw(),
+                heap_offset: off,
+                dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                resource_flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                alignment: 0,
+                width: 1280,
+                height: 720,
+                depth_or_array_size: 1,
+                mip_levels: 1,
+                format: 28,
+                sample_count: 1,
+                sample_quality: 0,
+                layout: 0,
+                initial_state: 0x4, // RENDER_TARGET
+                has_clear_value: 0,
+                clear_format: 0,
+                clear_depth: 0.0,
+                clear_color: [0.0; 4],
+                clear_stencil: 0,
+                _pad: [0; 7],
+                out_resource: 0,
+                out_gpu_va: 0,
+                out_cpu_ptr: 0,
+            })
+            .unwrap()
+            .0
+    };
+    let rt0 = mk_rt(0);
+    let rt1 = mk_rt(size);
+
+    let (rtv_heap, rtv_cpu, _, rtv_inc) = engine
+        .create_descriptor_heap(dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2, 0)
+        .unwrap();
+    let rtv0 = rtv_cpu;
+    let rtv1 = rtv_cpu + rtv_inc as u64;
+    let mk_rtv = |res: u64, dst: u64| UnixCreateViewArgs {
+        device: dev.raw(),
+        kind: VIEW_KIND_RTV,
+        format: 28,
+        resource: res,
+        dest_cpu_ptr: dst,
+        counter_resource: 0,
+        counter_offset: 0,
+        buffer_first_elem: 0,
+        buffer_num_elems: 0,
+        buffer_stride: 0,
+        buffer_flags: 0,
+        cbv_size_bytes: 0,
+        view_dimension: 4,
+        shader_4_comp_mapping: 0,
+        tex_most_detailed_mip: 0,
+        tex_mip_levels: 1,
+        tex_first_array_slice: 0,
+        tex_array_size: 1,
+        tex_plane_slice: 0,
+        resource_min_lod_clamp: 0.0,
+        sampler_filter: 0,
+        sampler_addr: [0; 3],
+        sampler_mip_lod_bias: 0.0,
+        sampler_max_aniso: 1,
+        sampler_cmp_func: 0,
+        sampler_min_lod: 0.0,
+        sampler_max_lod: 0.0,
+        sampler_border_color: [0.0; 4],
+        dsv_flags: 0,
+    };
+    engine.create_view(&mk_rtv(rt0.raw(), rtv0)).unwrap();
+    engine.create_view(&mk_rtv(rt1.raw(), rtv1)).unwrap();
+
+    let bpr = 1280u32 * 4u32;
+    let (rb, _, rb_cpu) = engine
+        .create_committed_resource(&UnixCreateCommittedResourceArgs {
+            device: dev.raw(),
+            heap_type: D3D12_HEAP_TYPE_READBACK,
+            heap_flags: 0,
+            dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            resource_flags: 0,
+            alignment: 0,
+            width: (bpr as u64) * 720,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            initial_state: 0x400, // COPY_DEST
+            has_clear_value: 0,
+            clear_format: 0,
+            clear_depth: 0.0,
+            clear_color: [0.0; 4],
+            clear_stencil: 0,
+            _pad: [0; 7],
+            out_resource: 0,
+            out_gpu_va: 0,
+            out_cpu_ptr: 0,
+        })
+        .unwrap();
+
+    let mut pod = Vec::new();
+    push_cmd(
+        &mut pod,
+        CmdOp::ClearRenderTargetView,
+        &CmdClearRenderTargetView {
+            rtv_handle: rtv0,
+            color: [0.25, 0.50, 0.75, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
+        },
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::ClearRenderTargetView,
+        &CmdClearRenderTargetView {
+            rtv_handle: rtv1,
+            color: [1.0, 0.0, 0.0, 1.0],
+            rect_count: 0,
+            _pad_rect: 0,
+        },
+    );
+    push_cmd_tail(
+        &mut pod,
+        CmdOp::ResourceBarrier,
+        &CmdResourceBarrier { count: 1, _pad: 0 },
+        &[LegacyBarrierWire {
+            kind: 0,
+            flags: 0,
+            resource: rt0.raw(),
+            resource_after: 0,
+            subresource: u32::MAX,
+            state_before: 0x4,
+            state_after: 0x800,
+            _pad: 0,
+        }],
+    );
+    push_cmd(
+        &mut pod,
+        CmdOp::CopyTextureRegion,
+        &CmdCopyTextureRegion {
+            dst: rb.raw(),
+            src: rt0.raw(),
+            dst_subresource: 0,
+            src_subresource: 0,
+            dst_x: 0,
+            dst_y: 0,
+            dst_z: 0,
+            src_x: 0,
+            src_y: 0,
+            src_z: 0,
+            width: 1280,
+            height: 720,
+            depth: 1,
+            has_src_box: 0,
+            dst_kind: TEXTURE_COPY_PLACED_FOOTPRINT,
+            src_kind: TEXTURE_COPY_SUBRESOURCE_INDEX,
+            footprint_offset: 0,
+            footprint_row_pitch: bpr,
+            footprint_format: 28,
+            footprint_width: 1280,
+            footprint_height: 720,
+            footprint_depth: 1,
+            _pad_end: 0,
+        },
+    );
+
+    engine.close_command_list(list, &[&pod]).unwrap();
+    engine.execute_command_lists(q, &[list]).unwrap();
+    engine.queue_signal(q, fence, 1).unwrap();
+    assert!(engine.wait_for_fence(fence, 1, 5_000).unwrap());
+
+    let px = unsafe { core::slice::from_raw_parts(rb_cpu as *const u8, (bpr as usize) * 720) };
+    for y in 0..720usize {
+        for x in 0..1280usize {
+            let off = y * bpr as usize + x * 4;
+            let (r, g, b, a) = (px[off], px[off + 1], px[off + 2], px[off + 3]);
+            assert!(
+                (55..=75).contains(&r)
+                    && (118..=138).contains(&g)
+                    && (180..=202).contains(&b)
+                    && a == 255,
+                "placed RT0 corruption at ({x},{y}): RGBA=({r},{g},{b},{a})"
+            );
+        }
+    }
+    let _ = rtv_heap;
+}

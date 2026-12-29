@@ -1,8 +1,9 @@
 //! Unit and live Metal 4 GPU tests for `mt4-dxil` (pure-Rust, zero-LLVM DXIL -> MSL 4).
 
 use mt4_dxil::{
-    translate_dxil_to_msl, DescRangeBinding, DescType, DxilError, RootBindingPlan,
-    RootParamBinding, ShaderStage,
+    format_dxil_ir, reflect_dxil, translate_dxil_standalone, translate_dxil_to_msl,
+    DescRangeBinding, DescType, DxilError, MslArgumentSpace, RootBindingPlan, RootParamBinding,
+    ShaderStage,
 };
 
 #[test]
@@ -191,4 +192,72 @@ fn preamble_bitfield_and_f32tof16_helpers_handle_width32_and_inf() {
     assert!(tr.msl_source.contains("uint mask = (w >= 32u) ? (0xFFFFFFFFu << o)"));
     assert!(tr.msl_source.contains("if (exp == 0xFFu) return sign | ((mant != 0u) ? 0x7E00u : 0x7C00u);"));
     assert!(tr.msl_source.contains("if (exp > 142u) return sign | 0x7BFFu;"));
+}
+
+#[cfg(target_os = "macos")]
+fn assert_metal31_compiles(name: &str, msl: &str) {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join("mt4_dxil_standalone_test");
+    let _ = std::fs::create_dir_all(&dir);
+    let src = dir.join(format!("{name}.metal"));
+    let air = dir.join(format!("{name}.air"));
+    std::fs::write(&src, msl).expect("write temp metal");
+    let out = Command::new("xcrun")
+        .args([
+            "-sdk",
+            "macosx",
+            "metal",
+            "-std=metal3.1",
+            "-Wall",
+            "-Wextra",
+            "-Wno-unused-function",
+            "-Werror",
+            "-c",
+        ])
+        .arg(&src)
+        .arg("-o")
+        .arg(&air)
+        .output()
+        .expect("run xcrun metal");
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&air);
+    assert!(
+        out.status.success(),
+        "xcrun metal failed for {name}:\nstdout: {}\nstderr: {}\n--- MSL ---\n{msl}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn reflect_ir_and_standalone_cs_u0_dxil_compile() {
+    let dxil = include_bytes!("../../mt4-shader/tests/fixtures/cs_u0.dxil");
+
+    let refl = reflect_dxil(dxil).expect("reflect cs_u0.dxil");
+    assert_eq!(refl.stage, ShaderStage::Compute);
+    assert_eq!(refl.shader_model, (6, 0));
+    assert_eq!(refl.threads_per_threadgroup, [4, 1, 1]);
+    assert_eq!(refl.uavs.len(), 1);
+    assert_eq!(refl.uavs[0].lower_bound, 0);
+    assert_eq!(refl.uavs[0].space, 0);
+    assert!(refl.instruction_count > 0);
+    assert!(refl.basic_block_count >= 1);
+
+    let ir = format_dxil_ir(dxil).expect("format_dxil_ir cs_u0.dxil");
+    assert!(ir.contains("; Shader Model: Compute 6.0"));
+    assert!(ir.contains("define void @"));
+    assert!(ir.contains("bb0:"));
+    assert!(ir.contains("dx.op.createHandle"));
+    assert!(ir.contains("dx.op.threadId"));
+
+    let st = translate_dxil_standalone(dxil).expect("standalone cs_u0.dxil");
+    assert_eq!(st.bindings.len(), 1);
+    assert_eq!(st.bindings[0].kind, DescType::Uav);
+    assert_eq!(st.bindings[0].msl_space, MslArgumentSpace::Buffer);
+    assert_eq!(st.bindings[0].msl_index, 0);
+    assert!(!st.translation.msl_source.contains("Mt4RootArgs"));
+    assert!(!st.translation.msl_source.contains("Mt4BufDescEntry"));
+    assert!(st.translation.msl_source.contains("device uchar* uav_s0_u0 [[buffer(0)]]"));
+    #[cfg(target_os = "macos")]
+    assert_metal31_compiles("dxil_cs_u0_standalone", &st.translation.msl_source);
 }

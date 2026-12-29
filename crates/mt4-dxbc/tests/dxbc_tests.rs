@@ -1,8 +1,9 @@
 //! Clean-room unit and malformed-input resilience tests for `mt4-dxbc`.
 
 use mt4_dxbc::{
-    translate_dxbc_to_msl, DescRangeBinding, DescType, DxbcError, RootBindingPlan,
-    RootParamBinding, ShaderStage, StaticSamplerBinding, STAGE_IN_ATTRIBUTE_START_INDEX,
+    disassemble_dxbc, reflect_dxbc, translate_dxbc_standalone, translate_dxbc_to_msl,
+    DescRangeBinding, DescType, DxbcError, MslArgumentSpace, RootBindingPlan, RootParamBinding,
+    ShaderStage, StaticSamplerBinding, STAGE_IN_ATTRIBUTE_START_INDEX,
 };
 
 fn wrap_dxbc(chunks: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
@@ -392,4 +393,259 @@ fn malformed_tgsm_and_undeclared_registers_and_stage_violations_return_err() {
     let tr_z = translate_dxbc_to_msl(&blob_z, &plan_z).expect("translate zero-const plan");
     assert!(!tr_z.msl_source.contains("uint p0["));
     assert!(tr_z.msl_source.contains("uint64_t p1;"));
+}
+
+#[cfg(target_os = "macos")]
+fn assert_metal31_compiles(name: &str, msl: &str) {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join("mt4_dxbc_standalone_test");
+    let _ = std::fs::create_dir_all(&dir);
+    let src = dir.join(format!("{name}.metal"));
+    let air = dir.join(format!("{name}.air"));
+    std::fs::write(&src, msl).expect("write temp metal");
+    let out = Command::new("xcrun")
+        .args([
+            "-sdk",
+            "macosx",
+            "metal",
+            "-std=metal3.1",
+            "-Wall",
+            "-Wextra",
+            "-Wno-unused-function",
+            "-Werror",
+            "-c",
+        ])
+        .arg(&src)
+        .arg("-o")
+        .arg(&air)
+        .output()
+        .expect("run xcrun metal");
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&air);
+    assert!(
+        out.status.success(),
+        "xcrun metal failed for {name}:\nstdout: {}\nstderr: {}\n--- MSL ---\n{msl}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn reflect_disasm_and_standalone_cs_vs_ps_compile() {
+    // 1. Compute shader: cb0 + raw UAV u0 + atomic_iadd + store_raw
+    let mut cs: Vec<u32> = vec![
+        0x0005_0050,
+        0,
+        op(155, 4),
+        8,
+        1,
+        1,
+        op(104, 2),
+        1,
+    ];
+    // dcl_constantbuffer cb0[2]
+    cs.push(op(89, 4));
+    cs.extend_from_slice(&op2d(8, 0, 2, 0, 0));
+    // dcl_uav_raw u0 (globally coherent bit 16)
+    cs.push(op(157 | (1 << 16), 3));
+    cs.extend_from_slice(&op1d(30, 0, 0, 0));
+    // mov r0.x, vThreadID.x
+    cs.push(op(54, 4));
+    cs.extend_from_slice(&op1d(0, 0, 0, 1));
+    cs.push(op0d(32, 2, 2, 0));
+    // add r0.y, r0.x, cb0[0].x
+    cs.push(op(0, 8));
+    cs.extend_from_slice(&op1d(0, 0, 0, 2));
+    cs.extend_from_slice(&op1d(0, 0, 2, 0));
+    cs.extend_from_slice(&op2d(8, 0, 0, 2, 0));
+    // atomic_iadd u0, l(0), r0.y
+    cs.push(op(173, 7));
+    cs.extend_from_slice(&op1d(30, 0, 0, 0));
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(0);
+    cs.extend_from_slice(&op1d(0, 0, 2, 1));
+    // store_raw u0.x, l(4), r0.y
+    cs.push(op(166, 7));
+    cs.extend_from_slice(&op1d(30, 0, 0, 1));
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(4);
+    cs.extend_from_slice(&op1d(0, 0, 2, 1));
+    cs.push(op(62, 1));
+    cs[1] = cs.len() as u32;
+    let cs_blob = wrap_dxbc(&[(
+        b"SHEX",
+        &cs.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+    )]);
+
+    let cs_refl = reflect_dxbc(&cs_blob).expect("reflect CS");
+    assert_eq!(cs_refl.stage, ShaderStage::Compute);
+    assert_eq!(cs_refl.shader_model, (5, 0));
+    assert_eq!(cs_refl.threads_per_threadgroup, [8, 1, 1]);
+    assert_eq!(cs_refl.cbuffers.len(), 1);
+    assert_eq!(cs_refl.cbuffers[0].size_vec4, 2);
+    assert_eq!(cs_refl.uavs.len(), 1);
+    assert!(cs_refl.uavs[0].globally_coherent);
+
+    let cs_asm = disassemble_dxbc(&cs_blob).expect("disasm CS");
+    assert!(cs_asm.contains("// cs_5_0"));
+    assert!(cs_asm.contains("dcl_constantbuffer b0[2]"));
+    assert!(cs_asm.contains("dcl_uav_RawBuffer_glc"));
+    assert!(cs_asm.contains("atomic_iadd"));
+    assert!(cs_asm.contains("store_raw"));
+
+    let cs_st = translate_dxbc_standalone(&cs_blob).expect("standalone CS");
+    assert_eq!(cs_st.bindings.len(), 2);
+    assert_eq!(cs_st.bindings[0].kind, DescType::Cbv);
+    assert_eq!(cs_st.bindings[0].msl_space, MslArgumentSpace::Buffer);
+    assert_eq!(cs_st.bindings[0].msl_index, 0);
+    assert_eq!(cs_st.bindings[1].kind, DescType::Uav);
+    assert_eq!(cs_st.bindings[1].msl_space, MslArgumentSpace::Buffer);
+    assert_eq!(cs_st.bindings[1].msl_index, 1);
+    assert!(!cs_st.translation.msl_source.contains("Mt4RootArgs"));
+    assert!(!cs_st.translation.msl_source.contains("Mt4BufDescEntry"));
+    #[cfg(target_os = "macos")]
+    assert_metal31_compiles("dxbc_cs_standalone", &cs_st.translation.msl_source);
+
+    // 2. Vertex shader: cb0 + POSITION0 + COLOR0 -> SV_Position + COLOR0
+    let isgn_vs = make_sig_chunk(&[
+        ("POSITION", 0, 0, 3, 0, 0xF, 0x0),
+        ("COLOR", 0, 0, 3, 1, 0xF, 0x0),
+    ]);
+    let osgn_vs = make_sig_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF, 0x0),
+        ("COLOR", 0, 0, 3, 1, 0xF, 0x0),
+    ]);
+    let mut vs: Vec<u32> = vec![0x0001_0050, 0];
+    vs.push(op(89, 4));
+    vs.extend_from_slice(&op2d(8, 0, 4, 0, 0));
+    vs.push(op(95, 3));
+    vs.extend_from_slice(&op1d(1, 0, 0, 0xF));
+    vs.push(op(95, 3));
+    vs.extend_from_slice(&op1d(1, 1, 0, 0xF));
+    vs.push(op(103, 4));
+    vs.extend_from_slice(&op1d(2, 0, 0, 0xF));
+    vs.push(1);
+    vs.push(op(101, 3));
+    vs.extend_from_slice(&op1d(2, 1, 0, 0xF));
+    // add o0, v0, cb0[0]
+    vs.push(op(0, 8));
+    vs.extend_from_slice(&op1d(2, 0, 0, 0xF));
+    vs.extend_from_slice(&op1d(1, 0, 1, 0xE4));
+    vs.extend_from_slice(&op2d(8, 0, 0, 1, 0xE4));
+    // mov o1, v1
+    vs.push(op(54, 5));
+    vs.extend_from_slice(&op1d(2, 1, 0, 0xF));
+    vs.extend_from_slice(&op1d(1, 1, 1, 0xE4));
+    vs.push(op(62, 1));
+    vs[1] = vs.len() as u32;
+    let vs_blob = wrap_dxbc(&[
+        (b"ISGN", &isgn_vs),
+        (b"OSGN", &osgn_vs),
+        (
+            b"SHEX",
+            &vs.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+        ),
+    ]);
+    let vs_st = translate_dxbc_standalone(&vs_blob).expect("standalone VS");
+    assert_eq!(vs_st.translation.stage_in_attributes[0].attribute_index, 0);
+    assert_eq!(vs_st.translation.stage_in_attributes[1].attribute_index, 1);
+    assert!(vs_st.translation.msl_source.contains("[[attribute(0)]]"));
+    assert!(vs_st.translation.msl_source.contains("[[attribute(1)]]"));
+    assert!(vs_st.translation.msl_source.contains("[[buffer(0)]]"));
+    #[cfg(target_os = "macos")]
+    assert_metal31_compiles("dxbc_vs_standalone", &vs_st.translation.msl_source);
+
+    // 3. Pixel shader: cb0 + Texture2D t0 (sample) + Texture2D t1 (sample_c depth) + s0 + s1
+    let isgn_ps = make_sig_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF, 0x0),
+        ("TEXCOORD", 0, 0, 3, 1, 0x3, 0x0),
+    ]);
+    let osgn_ps = make_sig_chunk(&[("SV_Target", 0, 64, 3, 0, 0xF, 0x0)]);
+    let mut ps: Vec<u32> = vec![0x0000_0050, 0, op(104, 2), 2];
+    // dcl_constantbuffer cb0[1]
+    ps.push(op(89, 4));
+    ps.extend_from_slice(&op2d(8, 0, 1, 0, 0));
+    // dcl_resource_texture2d (float) t0
+    ps.push(op(88 | (3 << 11), 4));
+    ps.extend_from_slice(&op1d(7, 0, 0, 0));
+    ps.push(0x5555);
+    // dcl_resource_texture2d (float) t1
+    ps.push(op(88 | (3 << 11), 4));
+    ps.extend_from_slice(&op1d(7, 1, 0, 0));
+    ps.push(0x5555);
+    // dcl_sampler s0 (default)
+    ps.push(op(90, 3));
+    ps.extend_from_slice(&op1d(6, 0, 0, 0));
+    // dcl_sampler s1 (comparison = 1)
+    ps.push(op(90 | (1 << 11), 3));
+    ps.extend_from_slice(&op1d(6, 1, 0, 0));
+    // dcl_input_ps linear v1.xy
+    ps.push(op(98 | (2 << 11), 3));
+    ps.extend_from_slice(&op1d(1, 1, 0, 0x3));
+    // dcl_output o0.xyzw
+    ps.push(op(101, 3));
+    ps.extend_from_slice(&op1d(2, 0, 0, 0xF));
+    // sample r0, v1, t0, s0
+    ps.push(op(69, 9));
+    ps.extend_from_slice(&op1d(0, 0, 0, 0xF));
+    ps.extend_from_slice(&op1d(1, 1, 1, 0xE4));
+    ps.extend_from_slice(&op1d(7, 0, 1, 0xE4));
+    ps.extend_from_slice(&op1d(6, 0, 0, 0));
+    // sample_c r1.x, v1, t1, s1, l(0.5)
+    ps.push(op(70, 11));
+    ps.extend_from_slice(&op1d(0, 1, 0, 0x1));
+    ps.extend_from_slice(&op1d(1, 1, 1, 0xE4));
+    ps.extend_from_slice(&op1d(7, 1, 1, 0xE4));
+    ps.extend_from_slice(&op1d(6, 1, 0, 0));
+    ps.push(op0d(4, 1, 0, 0));
+    ps.push(0.5f32.to_bits());
+    // mul r0, r0, cb0[0]
+    ps.push(op(56, 8));
+    ps.extend_from_slice(&op1d(0, 0, 0, 0xF));
+    ps.extend_from_slice(&op1d(0, 0, 1, 0xE4));
+    ps.extend_from_slice(&op2d(8, 0, 0, 1, 0xE4));
+    // mul o0, r0, r1.xxxx
+    ps.push(op(56, 7));
+    ps.extend_from_slice(&op1d(2, 0, 0, 0xF));
+    ps.extend_from_slice(&op1d(0, 0, 1, 0xE4));
+    ps.extend_from_slice(&op1d(0, 1, 2, 0));
+    ps.push(op(62, 1));
+    ps[1] = ps.len() as u32;
+    let ps_blob = wrap_dxbc(&[
+        (b"ISGN", &isgn_ps),
+        (b"OSGN", &osgn_ps),
+        (
+            b"SHEX",
+            &ps.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+        ),
+    ]);
+
+    let ps_refl = reflect_dxbc(&ps_blob).expect("reflect PS");
+    assert_eq!(ps_refl.samplers.len(), 2);
+    assert!(!ps_refl.samplers[0].comparison);
+    assert!(ps_refl.samplers[1].comparison);
+
+    let ps_st = translate_dxbc_standalone(&ps_blob).expect("standalone PS");
+    assert!(ps_st.translation.msl_source.contains("depth2d<float, access::sample> srv_s0_t1 [[texture(1)]]"));
+    assert!(ps_st.translation.msl_source.contains("texture2d<float, access::sample> srv_s0_t0 [[texture(0)]]"));
+    assert!(ps_st.translation.msl_source.contains("sampler samp_s0_s0 [[sampler(0)]]"));
+    assert!(ps_st.translation.msl_source.contains("sampler samp_s0_s1 [[sampler(1)]]"));
+    assert_eq!(ps_st.bindings.len(), 5);
+    #[cfg(target_os = "macos")]
+    assert_metal31_compiles("dxbc_ps_standalone", &ps_st.translation.msl_source);
+
+    // Reject UAV counter in standalone mode
+    let mut cnt_cs: Vec<u32> = vec![0x0005_0050, 0, op(104, 2), 1, op(157, 3)];
+    cnt_cs.extend_from_slice(&op1d(30, 0, 0, 0));
+    cnt_cs.push(op(178, 5));
+    cnt_cs.extend_from_slice(&op1d(0, 0, 0, 1));
+    cnt_cs.extend_from_slice(&op1d(30, 0, 0, 0));
+    cnt_cs.push(op(62, 1));
+    cnt_cs[1] = cnt_cs.len() as u32;
+    let cnt_blob = wrap_dxbc(&[(
+        b"SHEX",
+        &cnt_cs.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+    )]);
+    assert!(translate_dxbc_standalone(&cnt_blob).is_err());
+    assert!(reflect_dxbc(&cnt_blob).expect("reflect counter CS").uavs[0].has_counter);
 }

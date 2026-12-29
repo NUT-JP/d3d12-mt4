@@ -7,7 +7,7 @@
 //! - Vertex stage-in attributes starting at `[[attribute(11)]]`.
 
 use core::fmt::Write as _;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::dxil::{
     DxilCompType, DxilInterpMode, DxilProgram, DxilResource, DxilResourceClass, DxilResourceShape,
@@ -15,8 +15,9 @@ use crate::dxil::{
 };
 use crate::ir::{ConstVal, Inst, InstKind, LlvmType};
 use crate::{
-    DescType, DxilError, DxilStageInAttr, DxilTranslation, PixelShaderOptions, RootBindingPlan,
-    RootParamBinding, RtvFormatClass, ShaderStage, StageOutputVar, StaticSamplerBinding,
+    DescType, DxilError, DxilStageInAttr, DxilTranslation, MslArgumentSpace, MslBindingModel,
+    PixelShaderOptions, RootBindingPlan, RootParamBinding, RtvFormatClass, ShaderStage,
+    StageOutputVar, StandaloneDxilTranslation, StandaloneMslBinding, StaticSamplerBinding,
     StreamOutputPlan, STAGE_IN_ATTRIBUTE_START_INDEX,
 };
 
@@ -79,6 +80,353 @@ enum BindingLoc {
     StaticSampler {
         metal_slot: u32,
     },
+    StandaloneBuffer {
+        param_name: String,
+        byte_len: u32,
+        bounded: bool,
+    },
+    StandaloneTexture {
+        param_name: String,
+    },
+    StandaloneSampler {
+        param_name: String,
+    },
+}
+
+#[derive(Copy, Clone, Debug, Ord, PartialOrd, Eq, PartialEq)]
+struct RegKey(u32, u32);
+
+struct StandaloneDxilBindings {
+    params: Vec<String>,
+    bindings: Vec<StandaloneMslBinding>,
+    map: BTreeMap<(DescType, u32, u32), BindingLoc>,
+}
+
+fn build_standalone_dxil_bindings(
+    prog: &DxilProgram<'_>,
+) -> Result<StandaloneDxilBindings, DxilError> {
+    let all_res = prog
+        .cbvs
+        .iter()
+        .chain(prog.srvs.iter())
+        .chain(prog.uavs.iter())
+        .chain(prog.samplers.iter());
+    for r in all_res {
+        if r.range_size == 0 || r.range_size == u32::MAX || r.range_size > 64 {
+            return Err(DxilError::EmitError(format!(
+                "unbounded or overly large resource range '{}' (space {}) not supported in standalone MSL mode",
+                r.name, r.space
+            )));
+        }
+    }
+
+    // Track createHandle calls for dynamic index checks & depth-compare usage.
+    let body = prog.entry_body();
+    let mut handle_class_id_reg: HashMap<usize, (DxilResourceClass, u32, u32)> = HashMap::new();
+    let const_u64 = |vid: usize| -> Option<u64> {
+        match body
+            .local_consts
+            .get(&vid)
+            .or_else(|| prog.module.global_consts.get(&vid))?
+        {
+            ConstVal::Int(_, v) => Some(*v),
+            ConstVal::Null(_) | ConstVal::Undef(_) => Some(0),
+            _ => None,
+        }
+    };
+    let find_res = |class: DxilResourceClass, id: u32| -> Option<&DxilResource> {
+        match class {
+            DxilResourceClass::Cbv => prog.cbvs.iter().find(|r| r.record_id == id),
+            DxilResourceClass::Srv => prog.srvs.iter().find(|r| r.record_id == id),
+            DxilResourceClass::Uav => prog.uavs.iter().find(|r| r.record_id == id),
+            DxilResourceClass::Sampler => prog.samplers.iter().find(|r| r.record_id == id),
+        }
+    };
+
+    let mut srv_uses_cmp: BTreeSet<RegKey> = BTreeSet::new();
+    let mut srv_uses_non_cmp: BTreeSet<RegKey> = BTreeSet::new();
+    let mut srv_uses_sample: BTreeSet<RegKey> = BTreeSet::new();
+
+    for bb in &body.blocks {
+        for inst in &bb.instructions {
+            if let InstKind::Call { callee, args } = &inst.kind {
+                let fname = prog
+                    .module
+                    .functions
+                    .iter()
+                    .find(|f| f.value_id == *callee)
+                    .map(|f| f.name.as_str())
+                    .unwrap_or("");
+                if !fname.starts_with("dx.op.") {
+                    continue;
+                }
+                let Some(op) = args.first().and_then(|&a| const_u64(a)).map(|v| v as u32) else {
+                    continue;
+                };
+                match op {
+                    57 => {
+                        let class_raw = args.get(1).and_then(|&a| const_u64(a)).unwrap_or(99) as u32;
+                        let range_id = args.get(2).and_then(|&a| const_u64(a)).unwrap_or(0) as u32;
+                        let idx_vid = args.get(3).copied();
+                        let Some(class) = DxilResourceClass::from_u32(class_raw) else {
+                            continue;
+                        };
+                        let Some(res) = find_res(class, range_id) else {
+                            continue;
+                        };
+                        let reg = if let Some(iv) = idx_vid {
+                            match const_u64(iv) {
+                                Some(c) => c as u32,
+                                None => {
+                                    return Err(DxilError::EmitError(format!(
+                                        "dynamic resource indexing on '{}' is not supported in standalone MSL mode",
+                                        res.name
+                                    )));
+                                }
+                            }
+                        } else {
+                            res.lower_bound
+                        };
+                        if let Some(vid) = inst.value_id {
+                            handle_class_id_reg.insert(vid, (class, range_id, reg));
+                        }
+                    }
+                    70 => {
+                        return Err(DxilError::EmitError(
+                            "UAV bufferUpdateCounter is not supported in standalone MSL mode"
+                                .into(),
+                        ));
+                    }
+                    60..=67 | 72..=74 => {
+                        let is_cmp = matches!(op, 64 | 65 | 74);
+                        let is_sample = matches!(op, 60..=65 | 73 | 74);
+                        if let Some(&hvid) = args.get(1) {
+                            if let Some(&(DxilResourceClass::Srv, range_id, reg)) =
+                                handle_class_id_reg.get(&hvid)
+                            {
+                                if let Some(res) = find_res(DxilResourceClass::Srv, range_id) {
+                                    let key = RegKey(res.space, reg);
+                                    if is_cmp {
+                                        srv_uses_cmp.insert(key);
+                                    } else {
+                                        srv_uses_non_cmp.insert(key);
+                                    }
+                                    if is_sample {
+                                        srv_uses_sample.insert(key);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if let Some(key) = srv_uses_cmp.intersection(&srv_uses_non_cmp).next() {
+        return Err(DxilError::EmitError(format!(
+            "SRV t{} (space {}) used for both depth-compare and non-compare ops in standalone MSL mode",
+            key.1, key.0
+        )));
+    }
+
+    let mut params = Vec::new();
+    let mut bindings = Vec::new();
+    let mut map = BTreeMap::new();
+    let mut buf_slot = 0u32;
+    let mut tex_slot = 0u32;
+    let mut samp_slot = 0u32;
+
+    let mut cbs: Vec<(RegKey, u32)> = Vec::new();
+    for r in &prog.cbvs {
+        for reg in r.lower_bound..r.lower_bound.saturating_add(r.range_size) {
+            cbs.push((RegKey(r.space, reg), r.cb_size_bytes));
+        }
+    }
+    cbs.sort_by_key(|(k, _)| *k);
+    cbs.dedup_by_key(|(k, _)| *k);
+    for (RegKey(space, reg), cb_size) in cbs {
+        let name = format!("cb_s{space}_b{reg}");
+        let idx = buf_slot;
+        buf_slot += 1;
+        params.push(format!("const device uchar* {name} [[buffer({idx})]]"));
+        bindings.push(StandaloneMslBinding {
+            kind: DescType::Cbv,
+            shader_register: reg,
+            register_space: space,
+            msl_space: MslArgumentSpace::Buffer,
+            msl_index: idx,
+            msl_name: name.clone(),
+        });
+        map.insert(
+            (DescType::Cbv, space, reg),
+            BindingLoc::StandaloneBuffer {
+                param_name: name,
+                byte_len: cb_size,
+                bounded: cb_size > 0,
+            },
+        );
+    }
+
+    let mut srv_bufs: Vec<RegKey> = Vec::new();
+    let mut srv_texs: Vec<(RegKey, &DxilResource)> = Vec::new();
+    for r in &prog.srvs {
+        for reg in r.lower_bound..r.lower_bound.saturating_add(r.range_size) {
+            let key = RegKey(r.space, reg);
+            if matches!(
+                r.shape,
+                DxilResourceShape::RawBuffer | DxilResourceShape::StructuredBuffer
+            ) {
+                srv_bufs.push(key);
+            } else {
+                srv_texs.push((key, r));
+            }
+        }
+    }
+    srv_bufs.sort();
+    srv_bufs.dedup();
+    for RegKey(space, reg) in srv_bufs {
+        let name = format!("srv_s{space}_t{reg}");
+        let idx = buf_slot;
+        buf_slot += 1;
+        params.push(format!("const device uchar* {name} [[buffer({idx})]]"));
+        bindings.push(StandaloneMslBinding {
+            kind: DescType::Srv,
+            shader_register: reg,
+            register_space: space,
+            msl_space: MslArgumentSpace::Buffer,
+            msl_index: idx,
+            msl_name: name.clone(),
+        });
+        map.insert(
+            (DescType::Srv, space, reg),
+            BindingLoc::StandaloneBuffer {
+                param_name: name,
+                byte_len: 0,
+                bounded: false,
+            },
+        );
+    }
+
+    let mut uav_bufs: Vec<RegKey> = Vec::new();
+    let mut uav_texs: Vec<(RegKey, &DxilResource)> = Vec::new();
+    for r in &prog.uavs {
+        for reg in r.lower_bound..r.lower_bound.saturating_add(r.range_size) {
+            let key = RegKey(r.space, reg);
+            if matches!(
+                r.shape,
+                DxilResourceShape::RawBuffer | DxilResourceShape::StructuredBuffer
+            ) {
+                uav_bufs.push(key);
+            } else {
+                uav_texs.push((key, r));
+            }
+        }
+    }
+    uav_bufs.sort();
+    uav_bufs.dedup();
+    for RegKey(space, reg) in uav_bufs {
+        let name = format!("uav_s{space}_u{reg}");
+        let idx = buf_slot;
+        buf_slot += 1;
+        params.push(format!("device uchar* {name} [[buffer({idx})]]"));
+        bindings.push(StandaloneMslBinding {
+            kind: DescType::Uav,
+            shader_register: reg,
+            register_space: space,
+            msl_space: MslArgumentSpace::Buffer,
+            msl_index: idx,
+            msl_name: name.clone(),
+        });
+        map.insert(
+            (DescType::Uav, space, reg),
+            BindingLoc::StandaloneBuffer {
+                param_name: name,
+                byte_len: 0,
+                bounded: false,
+            },
+        );
+    }
+
+    srv_texs.sort_by_key(|(k, _)| *k);
+    srv_texs.dedup_by_key(|(k, _)| *k);
+    for (key @ RegKey(space, reg), res) in srv_texs {
+        let is_cmp = srv_uses_cmp.contains(&key);
+        let for_sample = srv_uses_sample.contains(&key);
+        let tex_ty = msl_texture_type(res.shape, res.comp_type, false, is_cmp, for_sample)?;
+        let name = format!("srv_s{space}_t{reg}");
+        let idx = tex_slot;
+        tex_slot += 1;
+        params.push(format!("{tex_ty} {name} [[texture({idx})]]"));
+        bindings.push(StandaloneMslBinding {
+            kind: DescType::Srv,
+            shader_register: reg,
+            register_space: space,
+            msl_space: MslArgumentSpace::Texture,
+            msl_index: idx,
+            msl_name: name.clone(),
+        });
+        map.insert(
+            (DescType::Srv, space, reg),
+            BindingLoc::StandaloneTexture { param_name: name },
+        );
+    }
+
+    uav_texs.sort_by_key(|(k, _)| *k);
+    uav_texs.dedup_by_key(|(k, _)| *k);
+    for (RegKey(space, reg), res) in uav_texs {
+        let tex_ty = msl_texture_type(res.shape, res.comp_type, true, false, false)?;
+        let name = format!("uav_s{space}_u{reg}");
+        let idx = tex_slot;
+        tex_slot += 1;
+        params.push(format!("{tex_ty} {name} [[texture({idx})]]"));
+        bindings.push(StandaloneMslBinding {
+            kind: DescType::Uav,
+            shader_register: reg,
+            register_space: space,
+            msl_space: MslArgumentSpace::Texture,
+            msl_index: idx,
+            msl_name: name.clone(),
+        });
+        map.insert(
+            (DescType::Uav, space, reg),
+            BindingLoc::StandaloneTexture { param_name: name },
+        );
+    }
+
+    let mut samps: Vec<RegKey> = Vec::new();
+    for r in &prog.samplers {
+        for reg in r.lower_bound..r.lower_bound.saturating_add(r.range_size) {
+            samps.push(RegKey(r.space, reg));
+        }
+    }
+    samps.sort();
+    samps.dedup();
+    for RegKey(space, reg) in samps {
+        let name = format!("samp_s{space}_s{reg}");
+        let idx = samp_slot;
+        samp_slot += 1;
+        params.push(format!("sampler {name} [[sampler({idx})]]"));
+        bindings.push(StandaloneMslBinding {
+            kind: DescType::Sampler,
+            shader_register: reg,
+            register_space: space,
+            msl_space: MslArgumentSpace::Sampler,
+            msl_index: idx,
+            msl_name: name.clone(),
+        });
+        map.insert(
+            (DescType::Sampler, space, reg),
+            BindingLoc::StandaloneSampler { param_name: name },
+        );
+    }
+
+    Ok(StandaloneDxilBindings {
+        params,
+        bindings,
+        map,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,6 +566,10 @@ pub fn emit_msl(
         static_samplers: &root_plan.static_samplers,
         so_plan,
         ps_opts,
+        binding_model: MslBindingModel::Mt4Bindless,
+        standalone_params: Vec::new(),
+        standalone_bindings: Vec::new(),
+        standalone_map: BTreeMap::new(),
         stage_out_vars: Vec::new(),
         out: String::with_capacity(8192),
         indent: 0,
@@ -251,12 +603,72 @@ pub fn emit_msl(
     })
 }
 
+pub fn emit_msl_standalone(
+    prog: &DxilProgram<'_>,
+    ps_opts: Option<&PixelShaderOptions>,
+) -> Result<StandaloneDxilTranslation, DxilError> {
+    let StandaloneDxilBindings {
+        params: standalone_params,
+        bindings: standalone_bindings,
+        map: standalone_map,
+    } = build_standalone_dxil_bindings(prog)?;
+
+    let mut em = Emitter {
+        prog,
+        params: Vec::new(),
+        static_samplers: &[],
+        so_plan: None,
+        ps_opts,
+        binding_model: MslBindingModel::Standalone,
+        standalone_params,
+        standalone_bindings,
+        standalone_map,
+        stage_out_vars: Vec::new(),
+        out: String::with_capacity(8192),
+        indent: 0,
+        has_root_args: false,
+        ret_stmt: "return;".to_string(),
+        handles: HashMap::new(),
+        ptrs: HashMap::new(),
+        atomic_globals: HashSet::new(),
+        emitted_structs: HashSet::new(),
+        uses_tid: false,
+        uses_tgid: false,
+        uses_gtid: false,
+        uses_gidx: false,
+        uses_lane_id: false,
+        uses_simd_size: false,
+        uses_prim_id: false,
+        uses_sample_id: false,
+        uses_cov: false,
+        uses_precise_math: false,
+    };
+
+    let (entry_point, so_entry_point, stage_in_attributes) = em.emit_module()?;
+    Ok(StandaloneDxilTranslation {
+        translation: DxilTranslation {
+            msl_source: em.out,
+            entry_point,
+            so_entry_point,
+            stage: prog.stage,
+            stage_in_attributes,
+            stage_out_vars: em.stage_out_vars,
+            threads_per_threadgroup: prog.threads_per_threadgroup,
+        },
+        bindings: em.standalone_bindings,
+    })
+}
+
 struct Emitter<'a> {
     prog: &'a DxilProgram<'a>,
     params: Vec<ResolvedParam>,
     static_samplers: &'a [StaticSamplerBinding],
     so_plan: Option<&'a StreamOutputPlan>,
     ps_opts: Option<&'a PixelShaderOptions>,
+    binding_model: MslBindingModel,
+    standalone_params: Vec<String>,
+    standalone_bindings: Vec<StandaloneMslBinding>,
+    standalone_map: BTreeMap<(DescType, u32, u32), BindingLoc>,
     stage_out_vars: Vec<StageOutputVar>,
     out: String,
     indent: usize,
@@ -501,6 +913,9 @@ impl<'a> Emitter<'a> {
     }
 
     fn find_binding(&self, kind: DescType, reg: u32, space: u32) -> Option<BindingLoc> {
+        if self.binding_model == MslBindingModel::Standalone {
+            return self.standalone_map.get(&(kind, space, reg)).cloned();
+        }
         let stage = self.prog.stage;
         for p in &self.params {
             match p {
@@ -637,7 +1052,11 @@ impl<'a> Emitter<'a> {
         self.out.push_str(
             r#"#include <metal_stdlib>
 using namespace metal;
-
+"#,
+        );
+        if self.binding_model != MslBindingModel::Standalone {
+            self.out.push_str(
+                r#"
 struct Mt4BufDescEntry {
     uint64_t gpu_va;
     uint64_t tex_id;
@@ -658,7 +1077,11 @@ struct Mt4TexDescEntry {
     TexT tex;
     uint64_t metadata;
 };
-
+"#,
+            );
+        }
+        self.out.push_str(
+            r#"
 static inline uint mt4_ftoi(float f) {
     if (isnan(f)) return 0u;
     if (f > 2147483520.0f) return 0x7FFFFFFFu;
@@ -1155,6 +1578,19 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         }
     }
 
+    fn emit_binding_params(&self, params: &mut Vec<String>) {
+        if self.binding_model == MslBindingModel::Standalone {
+            for p in &self.standalone_params {
+                params.push(p.clone());
+            }
+            return;
+        }
+        if self.has_root_args {
+            params.push("constant Mt4RootArgs* root_args [[buffer(2)]]".to_string());
+        }
+        self.emit_static_sampler_params(params);
+    }
+
     fn emit_static_sampler_params(&self, params: &mut Vec<String>) {
         let mut emitted = Vec::new();
         for s in self.static_samplers {
@@ -1196,10 +1632,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
 
     fn emit_compute_entry(&mut self) -> Result<(), DxilError> {
         let mut fn_params = Vec::new();
-        if self.has_root_args {
-            fn_params.push("constant Mt4RootArgs* root_args [[buffer(2)]]".to_string());
-        }
-        self.emit_static_sampler_params(&mut fn_params);
+        self.emit_binding_params(&mut fn_params);
         if self.uses_tid {
             fn_params.push("uint3 v_tid [[thread_position_in_grid]]".to_string());
         }
@@ -1250,7 +1683,12 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 DxilSemanticKind::InstanceId => has_instance_id = true,
                 _ => {
                     let k = vs_in_fields.len();
-                    let attr_idx = STAGE_IN_ATTRIBUTE_START_INDEX + k as u32;
+                    let base = if self.binding_model == MslBindingModel::Standalone {
+                        0
+                    } else {
+                        STAGE_IN_ATTRIBUTE_START_INDEX
+                    };
+                    let attr_idx = base + k as u32;
                     stage_in_attrs.push(DxilStageInAttr {
                         name: elem.canonical_name(),
                         attribute_index: attr_idx,
@@ -1325,10 +1763,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         if !vs_in_fields.is_empty() {
             fn_params.push("VsIn in [[stage_in]]".to_string());
         }
-        if self.has_root_args {
-            fn_params.push("constant Mt4RootArgs* root_args [[buffer(2)]]".to_string());
-        }
-        self.emit_static_sampler_params(&mut fn_params);
+        self.emit_binding_params(&mut fn_params);
         if has_vertex_id {
             fn_params.push("uint v_vid [[vertex_id]]".to_string());
             fn_params.push("uint v_base_vert [[base_vertex]]".to_string());
@@ -1660,10 +2095,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         if has_ps_in_struct {
             fn_params.push("PsIn in [[stage_in]]".to_string());
         }
-        if self.has_root_args {
-            fn_params.push("constant Mt4RootArgs* root_args [[buffer(2)]]".to_string());
-        }
-        self.emit_static_sampler_params(&mut fn_params);
+        self.emit_binding_params(&mut fn_params);
         if has_pos_in {
             fn_params.push("float4 v_pos [[position]]".to_string());
         }
@@ -3193,6 +3625,20 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 self.line("uint _blen = 0u;");
                 self.line("bool _bounded = false;");
             }
+            BindingLoc::StandaloneBuffer {
+                param_name,
+                byte_len,
+                bounded,
+            } => {
+                self.line(&format!(
+                    "uint64_t _va = reinterpret_cast<uint64_t>({param_name});"
+                ));
+                self.line(&format!("uint _blen = {byte_len}u;"));
+                self.line(&format!(
+                    "bool _bounded = {};",
+                    if bounded { "true" } else { "false" }
+                ));
+            }
             BindingLoc::TableEntry {
                 param_idx,
                 offset_in_descriptors,
@@ -3238,6 +3684,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                     ),
                 ))
             }
+            BindingLoc::StandaloneTexture { param_name } => Ok((info, param_name)),
             _ => Err(DxilError::EmitError(
                 "texture resource must be bound in descriptor table".into(),
             )),
@@ -3256,6 +3703,9 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 Ok(format!(
                     "reinterpret_cast<const device Mt4BufDescEntry*>(root_args->p{param_idx})[{slot}].tex_id"
                 ))
+            }
+            BindingLoc::StandaloneTexture { param_name } => {
+                Ok(format!("(is_null_texture({param_name}) ? 0ul : 1ul)"))
             }
             _ => Err(DxilError::EmitError(
                 "texture resource must be bound in descriptor table".into(),
@@ -3276,6 +3726,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                     "reinterpret_cast<const device Mt4BufDescEntry*>(root_args->p{param_idx})[{slot}].metadata"
                 ))
             }
+            BindingLoc::StandaloneTexture { .. } => Ok("0ul".into()),
             _ => Err(DxilError::EmitError(
                 "texture resource must be bound in descriptor table".into(),
             )),
@@ -3290,6 +3741,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         let (info, binding) = self.resolve_handle(handle_vid)?;
         match binding {
             BindingLoc::StaticSampler { metal_slot } => Ok(format!("mt4_static_s{metal_slot}")),
+            BindingLoc::StandaloneSampler { param_name } => Ok(param_name),
             BindingLoc::TableEntry {
                 param_idx,
                 offset_in_descriptors,
@@ -3351,6 +3803,16 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                     ));
                     self.line(&format!(
                         "uint4 _cb = mt4_load_cb_u4(_de.gpu_va, uint(_de.metadata & 0xFFFFFFFFul), {idx_expr}, true);"
+                    ));
+                }
+                BindingLoc::StandaloneBuffer {
+                    param_name,
+                    byte_len,
+                    bounded,
+                } => {
+                    let b_str = if bounded { "true" } else { "false" };
+                    self.line(&format!(
+                        "uint4 _cb = mt4_load_cb_u4(reinterpret_cast<uint64_t>({param_name}), {byte_len}u, {idx_expr}, {b_str});"
                     ));
                 }
                 _ => {
@@ -3436,6 +3898,43 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                     self.line("uint64_t _va = _de.gpu_va;");
                     self.line("uint _blen = uint(_de.metadata & 0xFFFFFFFFul);");
                     self.line("bool _bounded = true;");
+                    if elem_bytes == 8 {
+                        self.line(&format!(
+                            "uint _w0 = mt4_load_buf_u32(_va, _blen, uint64_t({idx_expr}), _bounded);"
+                        ));
+                        self.line(&format!(
+                            "uint _w1 = mt4_load_buf_u32(_va, _blen, uint64_t({idx_expr}) + 4ul, _bounded);"
+                        ));
+                        self.line(&format!(
+                            "v{vid} = uint64_t(_w0) | (uint64_t(_w1) << 32ul);"
+                        ));
+                    } else if elem_bytes < 4 {
+                        self.line(&format!(
+                            "uint _w0 = mt4_load_buf_bytes(_va, _blen, uint64_t({idx_expr}), {elem_bytes}u, _bounded);"
+                        ));
+                        let conv = self.cast_u32_to_ty("_w0", inst.ty)?;
+                        self.line(&format!("v{vid} = {conv};"));
+                    } else {
+                        self.line(&format!(
+                            "uint _w0 = mt4_load_buf_u32(_va, _blen, uint64_t({idx_expr}), _bounded);"
+                        ));
+                        let conv = self.cast_u32_to_ty("_w0", inst.ty)?;
+                        self.line(&format!("v{vid} = {conv};"));
+                    }
+                }
+                BindingLoc::StandaloneBuffer {
+                    param_name,
+                    byte_len,
+                    bounded,
+                } => {
+                    self.line(&format!(
+                        "uint64_t _va = reinterpret_cast<uint64_t>({param_name});"
+                    ));
+                    self.line(&format!("uint _blen = {byte_len}u;"));
+                    self.line(&format!(
+                        "bool _bounded = {};",
+                        if bounded { "true" } else { "false" }
+                    ));
                     if elem_bytes == 8 {
                         self.line(&format!(
                             "uint _w0 = mt4_load_buf_u32(_va, _blen, uint64_t({idx_expr}), _bounded);"
@@ -4224,17 +4723,26 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 DxilCompType::U32
             };
             let tex_ty = msl_texture_type(info.shape, comp, true, false, false)?;
-            let BindingLoc::TableEntry {
-                param_idx,
-                offset_in_descriptors,
-                base_register,
-            } = binding
-            else {
-                return Err(DxilError::EmitError(
-                    "texture UAV atomic requires descriptor table".into(),
-                ));
-            };
-            let slot = self.slot_expr_for_handle(&info, offset_in_descriptors, base_register)?;
+            match binding {
+                BindingLoc::TableEntry {
+                    param_idx,
+                    offset_in_descriptors,
+                    base_register,
+                } => {
+                    let slot = self.slot_expr_for_handle(&info, offset_in_descriptors, base_register)?;
+                    self.line(&format!(
+                        "auto _tex = reinterpret_cast<const device Mt4TexDescEntry<{tex_ty}>*>(root_args->p{param_idx})[{slot}].tex;"
+                    ));
+                }
+                BindingLoc::StandaloneTexture { param_name } => {
+                    self.line(&format!("auto _tex = {param_name};"));
+                }
+                _ => {
+                    return Err(DxilError::EmitError(
+                        "texture UAV atomic requires descriptor table".into(),
+                    ));
+                }
+            }
             let (coord_arg, bounds_cond) = match info.shape {
                 DxilResourceShape::Texture1D => (
                     c0.clone(),
@@ -4268,9 +4776,6 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 8 => "atomic_exchange",
                 other => return Err(DxilError::UnsupportedOp(format!("dx.op.atomicBinOp {other}"))),
             };
-            self.line(&format!(
-                "auto _tex = reinterpret_cast<const device Mt4TexDescEntry<{tex_ty}>*>(root_args->p{param_idx})[{slot}].tex;"
-            ));
             self.line(&format!("if ({bounds_cond}) {{"));
             self.indent += 1;
             if is_signed {
@@ -4343,17 +4848,26 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 | DxilResourceShape::Texture3D
         ) {
             let tex_ty = msl_texture_type(info.shape, DxilCompType::U32, true, false, false)?;
-            let BindingLoc::TableEntry {
-                param_idx,
-                offset_in_descriptors,
-                base_register,
-            } = binding
-            else {
-                return Err(DxilError::EmitError(
-                    "texture UAV atomic requires descriptor table".into(),
-                ));
-            };
-            let slot = self.slot_expr_for_handle(&info, offset_in_descriptors, base_register)?;
+            match binding {
+                BindingLoc::TableEntry {
+                    param_idx,
+                    offset_in_descriptors,
+                    base_register,
+                } => {
+                    let slot = self.slot_expr_for_handle(&info, offset_in_descriptors, base_register)?;
+                    self.line(&format!(
+                        "auto _tex = reinterpret_cast<const device Mt4TexDescEntry<{tex_ty}>*>(root_args->p{param_idx})[{slot}].tex;"
+                    ));
+                }
+                BindingLoc::StandaloneTexture { param_name } => {
+                    self.line(&format!("auto _tex = {param_name};"));
+                }
+                _ => {
+                    return Err(DxilError::EmitError(
+                        "texture UAV atomic requires descriptor table".into(),
+                    ));
+                }
+            }
             let (coord_arg, bounds_cond) = match info.shape {
                 DxilResourceShape::Texture1D => (
                     c0.clone(),
@@ -4377,9 +4891,6 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 ),
                 _ => unreachable!(),
             };
-            self.line(&format!(
-                "auto _tex = reinterpret_cast<const device Mt4TexDescEntry<{tex_ty}>*>(root_args->p{param_idx})[{slot}].tex;"
-            ));
             self.line(&format!("if ({bounds_cond}) {{"));
             self.indent += 1;
             self.line(&format!(

@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>d3d12-mt4 Shader Playground — Pure-Rust DXBC &amp; DXIL → Metal</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>d3d12-mt4 <span>Shader Playground</span></h1>
+      <p class="subtitle">Pure-Rust · Zero-LLVM · WebAssembly · DXBC (SM4/5) &amp; DXIL (SM6.0–6.6) → Metal</p>
+    </div>
+    <nav class="links">
+      <a href="https://github.com/NUT-JP/d3d12-mt4" target="_blank" rel="noreferrer">GitHub</a>
+      <a href="https://crates.io/crates/mt4-dxbc" target="_blank" rel="noreferrer">mt4-dxbc</a>
+      <a href="https://crates.io/crates/mt4-dxil" target="_blank" rel="noreferrer">mt4-dxil</a>
+      <a href="https://docs.rs/mt4-dxil" target="_blank" rel="noreferrer">docs.rs</a>
+    </nav>
+  </header>
+
+  <section class="controls">
+    <div class="control-group">
+      <label for="presetSelect">Preset</label>
+      <select id="presetSelect">
+        <option value="0">SM6.0 DXIL Compute — UAV Dispatch</option>
+        <option value="1">SM5.0 DXBC Compute — Branching &amp; UAV Atomics</option>
+        <option value="2">SM5.0 DXBC Vertex — 3D Transform &amp; Color</option>
+        <option value="3">SM5.0 DXBC Pixel — Albedo Sample &amp; PCF Shadow</option>
+      </select>
+    </div>
+
+    <div class="control-group">
+      <label for="bindingSelect">Binding Model</label>
+      <select id="bindingSelect">
+        <option value="0">Standalone Metal 3.1+ (Direct)</option>
+        <option value="1">Metal 4 Bindless (mt4-core)</option>
+      </select>
+    </div>
+
+    <div class="control-group upload-group">
+      <label for="fileInput" class="btn btn-secondary">Load .dxbc / .dxil / .cso</label>
+      <input id="fileInput" type="file" accept=".dxbc,.dxil,.cso,.bin" hidden />
+    </div>
+
+    <div class="status-group">
+      <span id="metaBadge" class="badge">Initializing WASM…</span>
+      <span id="timeBadge" class="badge badge-muted">—</span>
+    </div>
+  </section>
+
+  <div id="errorBanner" class="error-banner" hidden></div>
+
+  <main class="workspace">
+    <section class="pane">
+      <div class="pane-header">
+        <h2>Decoded IR / Disassembly</h2>
+        <span id="irLabel" class="pane-tag">—</span>
+      </div>
+      <pre id="irOutput" class="code-view">Loading WebAssembly module…</pre>
+
+      <details id="reflectionPanel" class="reflection-panel" open>
+        <summary>Shader Reflection &amp; Metal Binding Map</summary>
+        <div class="reflection-body">
+          <div id="summaryGrid" class="summary-grid"></div>
+          <table class="binding-table">
+            <thead>
+              <tr>
+                <th>Kind</th>
+                <th>D3D Register</th>
+                <th>Space</th>
+                <th>Metal Slot</th>
+                <th>Identifier</th>
+              </tr>
+            </thead>
+            <tbody id="bindingRows"></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+
+    <section class="pane">
+      <div class="pane-header">
+        <h2>Generated Metal Shading Language (MSL)</h2>
+        <div class="pane-actions">
+          <button id="copyBtn" type="button" class="btn btn-small">Copy MSL</button>
+          <button id="downloadBtn" type="button" class="btn btn-small">Download .metal</button>
+        </div>
+      </div>
+      <pre id="mslOutput" class="code-view">Loading WebAssembly module…</pre>
+    </section>
+  </main>
+
+  <div id="dropOverlay" class="drop-overlay" hidden>
+    <div class="drop-box">Drop a compiled <code>.dxbc</code>, <code>.dxil</code>, or <code>.cso</code> shader blob</div>
+  </div>
+
+  <footer class="footer">
+    Runs 100% client-side in your browser via WebAssembly. Dual-licensed MIT OR Apache-2.0.
+    Zero LLVM, zero server uploads, zero external CDN dependencies.
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

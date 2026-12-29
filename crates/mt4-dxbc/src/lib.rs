@@ -33,17 +33,62 @@
 
 pub mod container;
 pub mod msl;
+pub mod reflect;
 pub mod sm5;
 
 use core::fmt;
 
 pub use container::{DxbcContainer, ShaderStage, SigComponentType, SigElement, SystemValue};
+pub use reflect::{
+    disassemble_dxbc, infer_root_binding_plan, reflect_dxbc, DxbcCbufferInfo, DxbcReflection,
+    DxbcResourceInfo, DxbcSamplerInfo,
+};
 pub use sm5::Sm5Program;
 
 /// Base Metal vertex `[[attribute(N)]]` index matching Apple Metal Shader Converter ABI.
 pub const STAGE_IN_ATTRIBUTE_START_INDEX: u32 = 11;
 
+/// Target Metal resource-binding ABI for emitted MSL source.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum MslBindingModel {
+    /// `mt4-core`'s Metal 4 bindless argument-buffer ABI (`[[buffer(2)]]` + 24-byte entries).
+    #[default]
+    Mt4Bindless,
+    /// Direct Metal 3.1+/4 parameter bindings (`[[buffer(0..)]]`, `[[texture(0..)]]`,
+    /// `[[sampler(0..)]]`, vertex `[[attribute(0..)]]`).
+    Standalone,
+}
+
+/// Metal shader argument space assigned to a standalone binding.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum MslArgumentSpace {
+    Buffer,
+    Texture,
+    Sampler,
+}
+
+/// Reflected mapping from a Direct3D shader register to a direct Metal argument slot.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StandaloneMslBinding {
+    pub kind: DescType,
+    pub shader_register: u32,
+    pub register_space: u32,
+    pub msl_space: MslArgumentSpace,
+    pub msl_index: u32,
+    pub msl_name: String,
+}
+
+/// Translation output produced under [`MslBindingModel::Standalone`].
+///
+/// Buffer arguments (`[[buffer(0..)]]`) start at index 0 in sorted order (CBVs, buffer SRVs,
+/// buffer UAVs). Vertex stage-in attributes start at `[[attribute(0)]]`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StandaloneDxbcTranslation {
+    pub translation: DxbcTranslation,
+    pub bindings: Vec<StandaloneMslBinding>,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum DescType {
     Srv,
     Uav,
@@ -231,4 +276,21 @@ pub fn translate_dxbc_to_msl_with_options(
     let container = DxbcContainer::parse(bytes)?;
     let program = Sm5Program::decode(container.shader_words())?;
     msl::emit_msl(&container, &program, root_plan, so_plan, ps_opts)
+}
+
+/// Translates a DXBC SM4.0/SM5.0/SM5.1 container directly to standalone Metal 3.1+/4 MSL
+/// using direct `[[buffer(N)]]`, `[[texture(T)]]`, and `[[sampler(S)]]` parameters.
+pub fn translate_dxbc_standalone(bytes: &[u8]) -> Result<StandaloneDxbcTranslation, DxbcError> {
+    translate_dxbc_standalone_with_options(bytes, None)
+}
+
+/// Translates a DXBC container directly to standalone Metal 3.1+/4 MSL with optional
+/// pixel-shader pipeline specialization (RTV format classes, sample count, VS outputs).
+pub fn translate_dxbc_standalone_with_options(
+    bytes: &[u8],
+    ps_opts: Option<&PixelShaderOptions>,
+) -> Result<StandaloneDxbcTranslation, DxbcError> {
+    let container = DxbcContainer::parse(bytes)?;
+    let program = Sm5Program::decode(container.shader_words())?;
+    msl::emit_msl_standalone(&container, &program, ps_opts)
 }

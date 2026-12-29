@@ -1,0 +1,59 @@
+name: Deploy Shader Playground
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "crates/mt4-dxbc/**"
+      - "crates/mt4-dxil/**"
+      - "crates/mt4-playground-wasm/**"
+      - "crates/mt4-shader/tests/fixtures/**"
+      - "playground/**"
+      - "scripts/verify_playground_wasm.mjs"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build WASM playground module
+        run: cargo build -p mt4-playground-wasm --target wasm32-unknown-unknown --release
+
+      - name: Verify WASM module in Node.js
+        run: node scripts/verify_playground_wasm.mjs
+
+      - name: Assemble Pages site
+        run: |
+          mkdir -p _site
+          cp -r playground/. _site/
+          cp target/wasm32-unknown-unknown/release/mt4_playground_wasm.wasm _site/
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - id: deployment
+        uses: actions/deploy-pages@v4

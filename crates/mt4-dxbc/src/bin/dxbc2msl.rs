@@ -6,22 +6,25 @@ use std::io::{self, Write};
 use std::process;
 
 use mt4_dxbc::{
-    translate_dxbc_to_msl, DescRangeBinding, DescType, DxbcContainer, RootBindingPlan,
-    RootParamBinding, Sm5Program,
+    disassemble_dxbc, infer_root_binding_plan, translate_dxbc_standalone, translate_dxbc_to_msl,
+    DxbcContainer, MslBindingModel, Sm5Program, StandaloneMslBinding,
 };
 
 fn usage() {
     eprintln!(
-        "dxbc2msl - clean-room DXBC (SM4.0/5.0/5.1) to Metal Shading Language 4 translator\n\
+        "dxbc2msl - clean-room DXBC (SM4.0/5.0/5.1) to Metal Shading Language translator\n\
          \n\
          USAGE:\n\
            dxbc2msl <input.dxbc> [OPTIONS]\n\
          \n\
          OPTIONS:\n\
-           --inspect          Print container signatures, resource bindings, and SM5 stats\n\
-           --json             Emit structured JSON output\n\
-           -o, --output FILE  Write output to FILE instead of stdout\n\
-           -h, --help         Show this help message"
+           --inspect                 Print container signatures, resource bindings, and SM5 stats\n\
+           --disasm                  Print human-readable SM4/5 disassembly\n\
+           --standalone              Emit direct Metal 3.1+/4 bindings (alias for --binding-model standalone)\n\
+           --binding-model <MODEL>   Target ABI: mt4 (default) or standalone\n\
+           --json                    Emit structured JSON output\n\
+           -o, --output FILE         Write output to FILE instead of stdout\n\
+           -h, --help                Show this help message"
     );
 }
 
@@ -44,115 +47,6 @@ fn json_escape(s: &str) -> String {
     }
     out.push('"');
     out
-}
-
-fn push_binding(
-    bounded: &mut Vec<DescRangeBinding>,
-    unbounded: &mut Vec<DescRangeBinding>,
-    off: &mut u32,
-    kind: DescType,
-    lower: u32,
-    upper: u32,
-    space: u32,
-) {
-    if upper == u32::MAX {
-        unbounded.push(DescRangeBinding {
-            kind,
-            num_descriptors: u32::MAX,
-            base_register: lower,
-            register_space: space,
-            offset_in_descriptors: 0,
-        });
-    } else {
-        let count = upper.saturating_sub(lower).saturating_add(1);
-        bounded.push(DescRangeBinding {
-            kind,
-            num_descriptors: count,
-            base_register: lower,
-            register_space: space,
-            offset_in_descriptors: *off,
-        });
-        *off = off.saturating_add(count);
-    }
-}
-
-fn infer_root_plan(prog: &Sm5Program) -> RootBindingPlan {
-    let mut cbv_srv_uav_ranges = Vec::new();
-    let mut unbounded_tables = Vec::new();
-    let mut off = 0u32;
-
-    for cb in &prog.cbuffers {
-        push_binding(
-            &mut cbv_srv_uav_ranges,
-            &mut unbounded_tables,
-            &mut off,
-            DescType::Cbv,
-            cb.lower_bound,
-            cb.upper_bound,
-            cb.space,
-        );
-    }
-    for srv in &prog.srvs {
-        push_binding(
-            &mut cbv_srv_uav_ranges,
-            &mut unbounded_tables,
-            &mut off,
-            DescType::Srv,
-            srv.lower_bound,
-            srv.upper_bound,
-            srv.space,
-        );
-    }
-    for uav in &prog.uavs {
-        push_binding(
-            &mut cbv_srv_uav_ranges,
-            &mut unbounded_tables,
-            &mut off,
-            DescType::Uav,
-            uav.lower_bound,
-            uav.upper_bound,
-            uav.space,
-        );
-    }
-
-    let mut sampler_ranges = Vec::new();
-    let mut soff = 0u32;
-    for s in &prog.samplers {
-        push_binding(
-            &mut sampler_ranges,
-            &mut unbounded_tables,
-            &mut soff,
-            DescType::Sampler,
-            s.lower_bound,
-            s.upper_bound,
-            s.space,
-        );
-    }
-
-    let mut params = Vec::new();
-    if !cbv_srv_uav_ranges.is_empty() {
-        params.push(RootParamBinding::DescriptorTable {
-            ranges: cbv_srv_uav_ranges,
-            visibility: 0,
-        });
-    }
-    if !sampler_ranges.is_empty() {
-        params.push(RootParamBinding::DescriptorTable {
-            ranges: sampler_ranges,
-            visibility: 0,
-        });
-    }
-    for range in unbounded_tables {
-        params.push(RootParamBinding::DescriptorTable {
-            ranges: vec![range],
-            visibility: 0,
-        });
-    }
-
-    RootBindingPlan {
-        params,
-        static_samplers: Vec::new(),
-    }
 }
 
 fn format_inspect(container: &DxbcContainer, prog: &Sm5Program, as_json: bool) -> String {
@@ -238,11 +132,35 @@ fn format_inspect(container: &DxbcContainer, prog: &Sm5Program, as_json: bool) -
     out
 }
 
+fn format_bindings_json(bindings: &[StandaloneMslBinding]) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::from("[");
+    for (i, b) in bindings.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"kind\":{},\"register\":{},\"space\":{},\"msl_space\":{},\"msl_index\":{},\"msl_name\":{}}}",
+            json_escape(&format!("{:?}", b.kind)),
+            b.shader_register,
+            b.register_space,
+            json_escape(&format!("{:?}", b.msl_space)),
+            b.msl_index,
+            json_escape(&b.msl_name),
+        );
+    }
+    out.push(']');
+    out
+}
+
 fn run() -> Result<(), String> {
     let mut input_path: Option<String> = None;
     let mut output_path: Option<String> = None;
     let mut inspect = false;
+    let mut disasm = false;
     let mut as_json = false;
+    let mut binding_model = MslBindingModel::Mt4Bindless;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -252,7 +170,23 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             "--inspect" => inspect = true,
+            "--disasm" => disasm = true,
             "--json" => as_json = true,
+            "--standalone" => binding_model = MslBindingModel::Standalone,
+            "--binding-model" => {
+                let val = args
+                    .next()
+                    .ok_or("missing value after --binding-model (expected mt4 or standalone)")?;
+                binding_model = match val.as_str() {
+                    "mt4" | "mt4-bindless" => MslBindingModel::Mt4Bindless,
+                    "standalone" => MslBindingModel::Standalone,
+                    other => {
+                        return Err(format!(
+                            "unknown binding model '{other}' (expected mt4 or standalone)"
+                        ));
+                    }
+                };
+            }
             "-o" | "--output" => {
                 output_path = Some(args.next().ok_or("missing path after -o/--output")?);
             }
@@ -276,34 +210,89 @@ fn run() -> Result<(), String> {
         }
     };
 
-    let bytes = fs::read(&input_path)
-        .map_err(|e| format!("failed to read '{input_path}': {e}"))?;
+    let bytes =
+        fs::read(&input_path).map_err(|e| format!("failed to read '{input_path}': {e}"))?;
     let container = DxbcContainer::parse(&bytes).map_err(|e| e.to_string())?;
     let prog = Sm5Program::decode(container.shader_words()).map_err(|e| e.to_string())?;
 
     let rendered = if inspect {
         format_inspect(&container, &prog, as_json)
-    } else {
-        let plan = infer_root_plan(&prog);
-        let tr = translate_dxbc_to_msl(&bytes, &plan).map_err(|e| e.to_string())?;
+    } else if disasm {
+        let asm = disassemble_dxbc(&bytes).map_err(|e| e.to_string())?;
         if as_json {
             use core::fmt::Write as _;
             let mut j = String::new();
             let _ = writeln!(j, "{{");
-            let _ = writeln!(j, "  \"stage\": {},", json_escape(&format!("{:?}", tr.stage)));
-            let _ = writeln!(j, "  \"entry_point\": {},", json_escape(&tr.entry_point));
+            let _ = writeln!(j, "  \"stage\": {},", json_escape(&format!("{:?}", prog.stage)));
             let _ = writeln!(
                 j,
-                "  \"threads_per_threadgroup\": [{}, {}, {}],",
-                tr.threads_per_threadgroup[0],
-                tr.threads_per_threadgroup[1],
-                tr.threads_per_threadgroup[2]
+                "  \"shader_model\": \"{}.{}\",",
+                prog.major_version, prog.minor_version
             );
-            let _ = writeln!(j, "  \"msl_source\": {}", json_escape(&tr.msl_source));
+            let _ = writeln!(j, "  \"disassembly\": {}", json_escape(&asm));
             let _ = writeln!(j, "}}");
             j
         } else {
-            tr.msl_source
+            asm
+        }
+    } else {
+        match binding_model {
+            MslBindingModel::Mt4Bindless => {
+                let plan = infer_root_binding_plan(&prog);
+                let tr = translate_dxbc_to_msl(&bytes, &plan).map_err(|e| e.to_string())?;
+                if as_json {
+                    use core::fmt::Write as _;
+                    let mut j = String::new();
+                    let _ = writeln!(j, "{{");
+                    let _ = writeln!(j, "  \"stage\": {},", json_escape(&format!("{:?}", tr.stage)));
+                    let _ = writeln!(j, "  \"entry_point\": {},", json_escape(&tr.entry_point));
+                    let _ = writeln!(
+                        j,
+                        "  \"binding_model\": \"mt4-bindless\","
+                    );
+                    let _ = writeln!(
+                        j,
+                        "  \"threads_per_threadgroup\": [{}, {}, {}],",
+                        tr.threads_per_threadgroup[0],
+                        tr.threads_per_threadgroup[1],
+                        tr.threads_per_threadgroup[2]
+                    );
+                    let _ = writeln!(j, "  \"msl_source\": {}", json_escape(&tr.msl_source));
+                    let _ = writeln!(j, "}}");
+                    j
+                } else {
+                    tr.msl_source
+                }
+            }
+            MslBindingModel::Standalone => {
+                let res = translate_dxbc_standalone(&bytes).map_err(|e| e.to_string())?;
+                let tr = res.translation;
+                if as_json {
+                    use core::fmt::Write as _;
+                    let mut j = String::new();
+                    let _ = writeln!(j, "{{");
+                    let _ = writeln!(j, "  \"stage\": {},", json_escape(&format!("{:?}", tr.stage)));
+                    let _ = writeln!(j, "  \"entry_point\": {},", json_escape(&tr.entry_point));
+                    let _ = writeln!(j, "  \"binding_model\": \"standalone\",");
+                    let _ = writeln!(
+                        j,
+                        "  \"threads_per_threadgroup\": [{}, {}, {}],",
+                        tr.threads_per_threadgroup[0],
+                        tr.threads_per_threadgroup[1],
+                        tr.threads_per_threadgroup[2]
+                    );
+                    let _ = writeln!(
+                        j,
+                        "  \"bindings\": {},",
+                        format_bindings_json(&res.bindings)
+                    );
+                    let _ = writeln!(j, "  \"msl_source\": {}", json_escape(&tr.msl_source));
+                    let _ = writeln!(j, "}}");
+                    j
+                } else {
+                    tr.msl_source
+                }
+            }
         }
     };
 

@@ -4,6 +4,21 @@ All notable changes to `d3d12-mt4` are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Standalone direct Metal 3.1+/4 binding mode, reflection, and disassembly/IR APIs (`mt4-dxbc`, `mt4-dxil`)**:
+  - Added `MslBindingModel::Standalone`, `MslArgumentSpace`, `StandaloneMslBinding`, `translate_dxbc_standalone`, and `translate_dxil_standalone` emitting direct `[[buffer(0..)]]`, `[[texture(0..)]]`, `[[sampler(0..)]]`, and vertex `[[attribute(0..)]]` parameters verified against `xcrun metal -std=metal3.1 -Wall -Wextra -Wno-unused-function -Werror`.
+  - Added public reflection (`reflect_dxbc`, `reflect_dxil`), root-binding inference (`infer_root_binding_plan`), SM4/5 disassembly (`disassemble_dxbc`), and DXIL LLVM 3.7 SSA IR formatting (`format_dxil_ir`).
+  - Extended `dxbc2msl` and `dxil2msl` CLIs with `--standalone`, `--binding-model`, `--disasm`, and `--emit-ir` flags plus JSON binding metadata.
+- **Browser WebAssembly Shader Playground (`mt4-playground-wasm`, `playground/`, GitHub Pages)**:
+  - Added zero-dependency `wasm32-unknown-unknown` compiler crate (~1 MiB) with 4 built-in presets, drag-and-drop `.dxbc`/`.dxil`/`.cso` inspection, standalone vs bindless toggling, Node.js verifier (`scripts/verify_playground_wasm.mjs`), and GitHub Pages deployment workflow (`.github/workflows/pages.yml`).
+- **Prebuilt Wine 12 ARM64EC release packaging and installer (`scripts/package_release.py`, `scripts/install_wine.sh`)**:
+  - Added deterministic tarball packager (`SHA256SUMS.txt` + optional `--smoke-test` on a `/tmp` APFS CoW Wine clone) and signature-preserving `install`/`restore`/`status` installer that verifies `wine.app` before and after without modifying it.
+
+### Fixed
+
+- **`ID3D12Resource::Map` error contract (`pe/d3d12/d3d12.c`)**: Clear `*ppData` to `NULL` before returning `E_INVALIDARG` or unixlib failure codes.
+
 ## [0.1.0] - 2026-12-29
 
 ### Added

@@ -639,6 +639,7 @@ pub struct ResourceDecl {
     pub return_type: ReturnType,
     pub byte_stride: u32,
     pub is_uav: bool,
+    pub globally_coherent: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -869,6 +870,7 @@ impl Sm5Program {
                         return_type: ret_ty,
                         byte_stride: 0,
                         is_uav: false,
+                        globally_coherent: false,
                     });
                 }
                 DCL_CONSTANT_BUFFER => {
@@ -979,6 +981,7 @@ impl Sm5Program {
                 }
                 DCL_UAV_TYPED => {
                     let dim = ResourceDim::from_u32(controls & 0x1F);
+                    let globally_coherent = (controls & 0x20) != 0;
                     let mut pos = 0;
                     let op = decode_operand(body, &mut pos)?;
                     let ret_tok = read_word(body, &mut pos, "dcl_uav_typed return type")?;
@@ -994,9 +997,11 @@ impl Sm5Program {
                         return_type: ret_ty,
                         byte_stride: 0,
                         is_uav: true,
+                        globally_coherent,
                     });
                 }
                 DCL_UAV_RAW => {
+                    let globally_coherent = (controls & 0x20) != 0;
                     let mut pos = 0;
                     let op = decode_operand(body, &mut pos)?;
                     let (id, lo, hi, space) =
@@ -1010,9 +1015,11 @@ impl Sm5Program {
                         return_type: ReturnType::Uint,
                         byte_stride: 4,
                         is_uav: true,
+                        globally_coherent,
                     });
                 }
                 DCL_UAV_STRUCTURED => {
+                    let globally_coherent = (controls & 0x20) != 0;
                     let mut pos = 0;
                     let op = decode_operand(body, &mut pos)?;
                     let stride = read_word(body, &mut pos, "dcl_uav_structured stride")?;
@@ -1027,6 +1034,7 @@ impl Sm5Program {
                         return_type: ReturnType::Uint,
                         byte_stride: stride,
                         is_uav: true,
+                        globally_coherent,
                     });
                 }
                 DCL_TGSM_RAW => {
@@ -1071,6 +1079,7 @@ impl Sm5Program {
                         return_type: ReturnType::Uint,
                         byte_stride: 4,
                         is_uav: false,
+                        globally_coherent: false,
                     });
                 }
                 DCL_RESOURCE_STRUCTURED => {
@@ -1088,6 +1097,7 @@ impl Sm5Program {
                         return_type: ReturnType::Uint,
                         byte_stride: stride,
                         is_uav: false,
+                        globally_coherent: false,
                     });
                 }
                 _ => {

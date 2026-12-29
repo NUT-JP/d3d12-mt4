@@ -1,12 +1,15 @@
 # d3d12-mt4
 
 [![CI](https://github.com/NUT-JP/d3d12-mt4/actions/workflows/ci.yml/badge.svg)](https://github.com/NUT-JP/d3d12-mt4/actions/workflows/ci.yml)
+[![Playground](https://img.shields.io/badge/playground-WebAssembly-58a6ff.svg)](https://nut-jp.github.io/d3d12-mt4/)
 [![mt4-dxbc on crates.io](https://img.shields.io/crates/v/mt4-dxbc.svg?label=mt4-dxbc)](https://crates.io/crates/mt4-dxbc)
 [![mt4-dxil on crates.io](https://img.shields.io/crates/v/mt4-dxil.svg?label=mt4-dxil)](https://crates.io/crates/mt4-dxil)
 [![docs.rs](https://img.shields.io/docsrs/mt4-dxil?label=docs.rs)](https://docs.rs/mt4-dxil)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-Clean-room Rust Direct3D 12 to Apple Metal 4 translation pipeline for Apple Silicon (macOS 26+ and Wine 12 ARM64EC).
+Clean-room Rust Direct3D 12 to Apple Metal 4 translation pipeline for Apple Silicon (macOS 26+ and Wine 12 ARM64EC), plus standalone pure-Rust DXBC/DXIL inspection, disassembly/IR, and Metal 3.1+/4 shader compilers (macOS, Linux, Windows, and WebAssembly).
+
+**[Try the Live WebAssembly Shader Playground →](https://nut-jp.github.io/d3d12-mt4/)** — drop any `.dxbc`, `.dxil`, or `.cso` shader in your browser to inspect SM4/5 disassembly or DXIL SSA IR, reflection bindings, and emitted Metal Shading Language with zero server uploads and zero LLVM.
 
 ![Unmodified Microsoft D3D12Multithreading (SquidRoom, SM6.0 DXIL) rendered on Apple Metal 4 via d3d12-mt4](docs/images/d3d12_multithreading.png)
 
@@ -40,8 +43,9 @@ Apple `clang -fobjc-arc` compiles every Objective-C Metal 4 selector against the
 | `crates/mt4-sys` | Objective-C Metal 4 C-ABI bridge (`mt4_bridge.m`) and Rust FFI declarations |
 | `crates/mt4-hal` | Safe RAII Metal 4 Rust wrappers (`Mt4Device`, `Mt4CommandQueue`, `Mt4CommandBuffer`, `Mt4RenderEncoder`, `Mt4ComputeEncoder`, `Mt4ArgumentTable`, `Mt4ResidencySet`, `Mt4Compiler`, `Mt4Archive`, `Mt4CounterHeap`) plus GPU examples (`hello_compute`, `parallel_encode`, `triangle_render`) |
 | `crates/mt4-ir` | `#![forbid(unsafe_code)]` POD stream decoder, pass segmenter, TBDR `LoadAction::Clear` and `StoreAction::DontCare` optimizer, cross-domain queue barrier splitter, and legacy plus Enhanced Barrier to Metal 4 stage barrier resolver |
-| `crates/mt4-dxbc` | Clean-room, zero-LLVM, `#![forbid(unsafe_code)]`, zero-dependency DXBC SM4.0, SM5.0, and SM5.1 to MSL 4 translator, StreamOutput kernel generator, and standalone `dxbc2msl` CLI |
-| `crates/mt4-dxil` | Clean-room, zero-LLVM, `#![forbid(unsafe_code)]` DXIL (LLVM 3.7 bitcode, SM6.0 through SM6.6) to MSL 4 compiler covering bitstream parsing, SSA IR, metadata, multi-block CFG lowering, bindless resources, UAV atomics and counters, wave intrinsics, StreamOutput kernels, and standalone `dxil2msl` CLI |
+| `crates/mt4-dxbc` | Clean-room, zero-LLVM, `#![forbid(unsafe_code)]`, zero-dependency DXBC SM4.0, SM5.0, and SM5.1 to MSL 3.1+/4 translator (bindless and standalone direct-binding modes), reflection API, SM4/5 disassembler, StreamOutput kernel generator, and `dxbc2msl` CLI |
+| `crates/mt4-dxil` | Clean-room, zero-LLVM, `#![forbid(unsafe_code)]` DXIL (LLVM 3.7 bitcode, SM6.0 through SM6.6) to MSL 3.1+/4 compiler (bindless and standalone direct-binding modes), reflection API, SSA IR formatter, StreamOutput kernels, and `dxil2msl` CLI |
+| `crates/mt4-playground-wasm` | Zero-dependency WebAssembly bridge (`wasm32-unknown-unknown`) powering the browser Shader Playground (`playground/`) |
 | `crates/mt4-shader` | `ShaderTranslator` trait, `DirectMslTranslator`, `DxbcMslTranslator`, `DxilMslTranslator`, `CompositeTranslator`, and an optional dynamic C-ABI loader (`MetalIrConverterTranslator`) for user-supplied Apple `libmetalirconverter.dylib` |
 | `crates/mt4-core` | D3D12 device, queues, allocators, parallel `Close()` command list compiler, bindless 24-byte `IrDescriptorTableEntry` heaps, 64-parameter root signatures, dynamic vertex strides, dual-source blending, compute-lowered StreamOutput (`SOSetTargets`), epoch-batched residency and deferred retirement, single-flight sharded PSO cache, heaps and placed resources, query heaps, sparse MRT support, and GPU-driven `ExecuteIndirect` and `SetPredication` |
 | `crates/mt4-wine` | Native `cdylib` (`d3d12mt4.so`) exposing the Wine unixlib entry point and `winemac.so` `CAMetalLayer` presentation bridge |
@@ -49,6 +53,8 @@ Apple `clang -fobjc-arc` compiles every Objective-C Metal 4 selector against the
 | `verification/mt4_ir_z3.py` | Unbounded Z3 SMT proof suite (`BitVec(32)`, `BitVec(64)`, `BitVec(128)`) with automated 68-constant parity checks against `crates/mt4-ir/src/barrier.rs` |
 | `.agents/skills/verify-mt4-ir` | Project-local formal verification skill pairing `verification/mt4_ir_z3.py` with the bounded operational GPU oracle (`crates/mt4-ir/tests/formal_oracle.rs`) |
 | `pe/` | ARM64EC PE COM shims (`d3d12.dll`, `dxgi.dll`, `d3d12mt4.dll`), `d3d12_smoke.exe`, and the live 3D SwapChain sample `pe/samples/d3d12_cube.c` (`d3d12_cube.exe`) |
+| `scripts/install_wine.sh` | Signature-preserving drop-in installer (`install`, `restore`, `status`) for prebuilt ARM64EC Wine 12 binaries (verifies `wine.app` before and after; never touches `wine.app`) |
+| `scripts/package_release.py` | Reproducible release packager producing deterministic Wine 12 ARM64EC and shader-tool tarballs plus `SHA256SUMS.txt` (with optional `--smoke-test` against a `/tmp` APFS CoW Wine clone) |
 | `scripts/run_vkd3d_tests.py` | Parallel, isolated APFS-cloned Wine runner for external `vkd3d-proton` `d3d12.exe` conformance suites (with optional `--via` detached terminal offloading and `--reuse-clone`) |
 | `scripts/run_via_terminal.py` | macOS detached command runner that offloads Wine workloads to a non-IDE `tmux` session, `Ghostty.app`, or `Terminal.app` while streaming output and exit codes |
 
@@ -78,16 +84,47 @@ Interleaved warm steady-state runs (`--runs 7 --warmup 2`, Apple M5 Max, 18 CPUs
 
 ## Prerequisites and building
 
-### Install standalone shader CLIs (`crates.io`)
+### Install prebuilt Wine 12 ARM64EC binaries (GitHub Releases)
 
-The pure-Rust DXBC and DXIL shader translators (`mt4-dxbc`, `mt4-dxil`) and IR crates (`mt4-wire`, `mt4-ir`) build on macOS, Linux, and Windows with zero LLVM dependencies and no Metal 4 GPU required:
+Download `d3d12-mt4-v0.1.0-macos-arm64-wine12-arm64ec.tar.gz` (and `SHA256SUMS.txt`) from the [v0.1.0 release](https://github.com/NUT-JP/d3d12-mt4/releases/tag/v0.1.0), unpack it, and install without `llvm-mingw` or Rust:
+
+```bash
+tar -xzf d3d12-mt4-v0.1.0-macos-arm64-wine12-arm64ec.tar.gz
+./install_wine.sh install --wine-dir /path/to/wine
+# Run the bundled smoke test:
+WINEDLLOVERRIDES="d3d12,dxgi,d3d12mt4=b" /path/to/wine/bin/wine samples/d3d12_smoke.exe
+# Restore original Wine DLLs anytime:
+./install_wine.sh restore --wine-dir /path/to/wine
+```
+
+`install_wine.sh` backs up any existing `d3d12.dll` / `dxgi.dll`, never modifies `wine.app`, and verifies `codesign --verify --deep --strict` on `wine.app` before and after installation.
+
+### Install standalone shader CLIs (`crates.io` or WebAssembly)
+
+The pure-Rust DXBC and DXIL shader translators (`mt4-dxbc`, `mt4-dxil`) and IR crates (`mt4-wire`, `mt4-ir`) build on macOS, Linux, Windows, and `wasm32-unknown-unknown` with zero LLVM dependencies and no Metal 4 GPU required:
 
 ```bash
 cargo install mt4-dxbc
 cargo install mt4-dxil
 
+# Inspect metadata, disassemble SM4/5, or dump DXIL LLVM 3.7 SSA IR
 dxbc2msl shader.dxbc --inspect --json
-dxil2msl shader.dxil -o shader.msl
+dxbc2msl shader.dxbc --disasm
+dxil2msl shader.dxil --emit-ir
+
+# Emit standalone direct Metal 3.1+/4 bindings ([[buffer(0..)]], [[texture(0..)]], [[sampler(0..)]])
+dxbc2msl shader.dxbc --standalone -o shader.metal
+dxil2msl shader.dxil --standalone --json
+```
+
+Rust library API:
+
+```rust
+let refl = mt4_dxil::reflect_dxil(dxil_bytes)?;
+let ir = mt4_dxil::format_dxil_ir(dxil_bytes)?;
+let out = mt4_dxil::translate_dxil_standalone(dxil_bytes)?;
+// out.translation.msl_source compiles directly with `xcrun metal -std=metal3.1`
+// out.bindings maps every D3D register/space to its direct Metal slot index
 ```
 
 Published crates and API docs:

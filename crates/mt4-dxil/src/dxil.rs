@@ -71,7 +71,7 @@ impl DxilCompType {
     }
 }
 
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum DxilResourceClass {
     Srv = 0,
     Uav = 1,
@@ -230,7 +230,7 @@ impl DxilInterpMode {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DxilSigElement {
     pub sig_id: u32,
     pub semantic_name: String,

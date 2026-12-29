@@ -7,6 +7,7 @@ members = [
     "crates/mt4-ir",
     "crates/mt4-dxbc",
     "crates/mt4-dxil",
+    "crates/mt4-playground-wasm",
     "crates/mt4-shader",
     "crates/mt4-core",
     "crates/mt4-wine",

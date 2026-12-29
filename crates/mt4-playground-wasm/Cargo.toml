@@ -1,0 +1,17 @@
+[package]
+name = "mt4-playground-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Zero-dependency WebAssembly bridge for the d3d12-mt4 pure-Rust DXBC/DXIL shader playground"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mt4-dxbc = { version = "0.1.0", path = "../mt4-dxbc" }
+mt4-dxil = { version = "0.1.0", path = "../mt4-dxil" }

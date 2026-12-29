@@ -64,6 +64,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mt4-playground-wasm"
+version = "0.1.0"
+dependencies = [
+ "mt4-dxbc",
+ "mt4-dxil",
+]
+
+[[package]]
 name = "mt4-shader"
 version = "0.1.0"
 dependencies = [

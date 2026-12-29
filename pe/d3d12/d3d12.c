@@ -685,6 +685,7 @@ static HRESULT STDMETHODCALLTYPE res_map(
     ID3D12Resource *iface, UINT subresource, const D3D12_RANGE *read_range, void **data) {
     Mt4D3D12Resource *self = (Mt4D3D12Resource *)iface;
     (void)read_range;
+    if (data) *data = NULL;
     if (self->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && subresource != 0) {
         return E_INVALIDARG;
     }

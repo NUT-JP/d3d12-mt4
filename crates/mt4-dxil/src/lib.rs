@@ -36,15 +36,29 @@ pub mod bitstream;
 pub mod dxil;
 pub mod ir;
 pub mod msl;
+pub mod reflect;
 
 use core::fmt;
 
 pub use mt4_dxbc::{
-    DescRangeBinding, DescType, DxbcStageInAttr as DxilStageInAttr, PixelShaderOptions,
-    RootBindingPlan, RootParamBinding, RtvFormatClass, ShaderStage, StageOutputVar,
-    StaticSamplerBinding, StreamOutputEntry, StreamOutputPlan, StreamOutputVertexElem,
-    STAGE_IN_ATTRIBUTE_START_INDEX,
+    DescRangeBinding, DescType, DxbcStageInAttr as DxilStageInAttr, MslArgumentSpace,
+    MslBindingModel, PixelShaderOptions, RootBindingPlan, RootParamBinding, RtvFormatClass,
+    ShaderStage, StageOutputVar, StandaloneMslBinding, StaticSamplerBinding, StreamOutputEntry,
+    StreamOutputPlan, StreamOutputVertexElem, STAGE_IN_ATTRIBUTE_START_INDEX,
 };
+pub use reflect::{
+    format_dxil_ir, infer_root_binding_plan, reflect_dxil, DxilReflection, DxilResourceInfo,
+};
+
+/// Translation output produced under [`MslBindingModel::Standalone`].
+///
+/// Buffer arguments (`[[buffer(0..)]]`) start at index 0 in sorted order (CBVs, buffer SRVs,
+/// buffer UAVs). Vertex stage-in attributes start at `[[attribute(0)]]`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StandaloneDxilTranslation {
+    pub translation: DxilTranslation,
+    pub bindings: Vec<StandaloneMslBinding>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DxilTranslation {
@@ -112,4 +126,22 @@ pub fn translate_dxil_to_msl_with_options(
     let module = ir::LlvmModule::parse(container.bitcode())?;
     let program = dxil::DxilProgram::from_module(&container, &module)?;
     msl::emit_msl(&program, root_plan, so_plan, ps_opts)
+}
+
+/// Translates a DXBC-wrapped or raw LLVM 3.7 DXIL blob directly to standalone Metal 3.1+/4 MSL
+/// using direct `[[buffer(N)]]`, `[[texture(T)]]`, and `[[sampler(S)]]` parameters.
+pub fn translate_dxil_standalone(bytes: &[u8]) -> Result<StandaloneDxilTranslation, DxilError> {
+    translate_dxil_standalone_with_options(bytes, None)
+}
+
+/// Translates a DXIL blob directly to standalone Metal 3.1+/4 MSL with optional pixel-shader
+/// pipeline specialization (RTV format classes, sample count, VS outputs).
+pub fn translate_dxil_standalone_with_options(
+    bytes: &[u8],
+    ps_opts: Option<&PixelShaderOptions>,
+) -> Result<StandaloneDxilTranslation, DxilError> {
+    let container = dxil::DxilContainer::parse(bytes)?;
+    let module = ir::LlvmModule::parse(container.bitcode())?;
+    let program = dxil::DxilProgram::from_module(&container, &module)?;
+    msl::emit_msl_standalone(&program, ps_opts)
 }

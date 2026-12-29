@@ -16,6 +16,7 @@ Run on Apple Silicon with macOS 26+ and Xcode Metal 4 SDK headers:
 ```bash
 cargo run -p mt4-hal --example hello_compute
 cargo run -p mt4-hal --example parallel_encode
+cargo run -p mt4-hal --example triangle_render
 cargo test -p mt4-hal
 ```
 

@@ -9,6 +9,14 @@ Clean-room, zero-LLVM, `#![forbid(unsafe_code)]`, pure-Rust translator from Dire
 - `dxil.rs`: DXBC container and DXIL metadata parser (`dx.entryPoints`, `dx.shaderModel`, `dx.resources`, `ISG1`, and `OSG1` signatures).
 - `msl.rs`: DXIL SSA and control-flow graph to MSL 4 code generator sharing root-binding types (`mt4-dxbc::RootBindingPlan`) and the Metal 4 bindless memory layout.
 
+## CLI (`dxil2msl`)
+
+```bash
+cargo run -p mt4-dxil --bin dxil2msl -- shader.dxil --inspect
+cargo run -p mt4-dxil --bin dxil2msl -- shader.dxil --inspect --json
+cargo run -p mt4-dxil --bin dxil2msl -- shader.dxil -o shader.msl
+```
+
 ## License
 
 Dual-licensed under `MIT OR Apache-2.0`.

@@ -12,6 +12,11 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/irconv_x86_64_helper.c");
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
+
+    if env::var_os("DOCS_RS").is_some() {
+        return;
+    }
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();

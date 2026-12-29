@@ -20,6 +20,17 @@ fn xcrun(args: &[&str]) -> String {
 fn main() {
     println!("cargo:rerun-if-changed=objc/mt4_bridge.h");
     println!("cargo:rerun-if-changed=objc/mt4_bridge.m");
+    println!("cargo:rerun-if-env-changed=DOCS_RS");
+
+    if std::env::var_os("DOCS_RS").is_some() {
+        return;
+    }
+
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    assert!(
+        target_os == "macos",
+        "mt4-sys requires macOS 26+ with Xcode Metal 4 SDK headers (found target_os={target_os:?})"
+    );
 
     let clang = xcrun(&["--sdk", "macosx", "--find", "clang"]);
     let sdk_path = xcrun(&["--sdk", "macosx", "--show-sdk-path"]);

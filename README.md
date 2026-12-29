@@ -1,5 +1,11 @@
 # d3d12-mt4
 
+[![CI](https://github.com/NUT-JP/d3d12-mt4/actions/workflows/ci.yml/badge.svg)](https://github.com/NUT-JP/d3d12-mt4/actions/workflows/ci.yml)
+[![mt4-dxbc on crates.io](https://img.shields.io/crates/v/mt4-dxbc.svg?label=mt4-dxbc)](https://crates.io/crates/mt4-dxbc)
+[![mt4-dxil on crates.io](https://img.shields.io/crates/v/mt4-dxil.svg?label=mt4-dxil)](https://crates.io/crates/mt4-dxil)
+[![docs.rs](https://img.shields.io/docsrs/mt4-dxil?label=docs.rs)](https://docs.rs/mt4-dxil)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+
 Clean-room Rust Direct3D 12 to Apple Metal 4 translation pipeline for Apple Silicon (macOS 26+ and Wine 12 ARM64EC).
 
 ![Unmodified Microsoft D3D12Multithreading (SquidRoom, SM6.0 DXIL) rendered on Apple Metal 4 via d3d12-mt4](docs/images/d3d12_multithreading.png)
@@ -71,6 +77,24 @@ Interleaved warm steady-state runs (`--runs 7 --warmup 2`, Apple M5 Max, 18 CPUs
 | `--passes 8 --threads 4 --size 256` | Total `0.585 [0.556..1.357] ms` (CPU encode `0.121 ms`) | Total `0.616 [0.585..1.082] ms` (CPU encode `0.083 ms`) | No measurable difference. Limiter: GPU submit/wait at low pass counts. |
 
 ## Prerequisites and building
+
+### Install standalone shader CLIs (`crates.io`)
+
+The pure-Rust DXBC and DXIL shader translators (`mt4-dxbc`, `mt4-dxil`) and IR crates (`mt4-wire`, `mt4-ir`) build on macOS, Linux, and Windows with zero LLVM dependencies and no Metal 4 GPU required:
+
+```bash
+cargo install mt4-dxbc
+cargo install mt4-dxil
+
+dxbc2msl shader.dxbc --inspect --json
+dxil2msl shader.dxil -o shader.msl
+```
+
+Published crates and API docs:
+- [`mt4-wire`](https://crates.io/crates/mt4-wire) ([docs.rs](https://docs.rs/mt4-wire))
+- [`mt4-ir`](https://crates.io/crates/mt4-ir) ([docs.rs](https://docs.rs/mt4-ir))
+- [`mt4-dxbc`](https://crates.io/crates/mt4-dxbc) ([docs.rs](https://docs.rs/mt4-dxbc))
+- [`mt4-dxil`](https://crates.io/crates/mt4-dxil) ([docs.rs](https://docs.rs/mt4-dxil))
 
 ### Native Rust core and Metal 4 GPU tests
 

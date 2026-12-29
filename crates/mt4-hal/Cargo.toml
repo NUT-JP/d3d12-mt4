@@ -13,3 +13,6 @@ categories = ["graphics", "rendering::graphics-api", "os::macos-apis"]
 
 [dependencies]
 mt4-sys = { version = "0.1.0", path = "../mt4-sys" }
+
+[package.metadata.docs.rs]
+targets = ["x86_64-unknown-linux-gnu"]

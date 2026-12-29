@@ -33,6 +33,7 @@ jobs:
         run: |
           cargo clippy -p mt4-wire -p mt4-ir -p mt4-dxbc -p mt4-dxil --all-targets -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p mt4-wire -p mt4-ir -p mt4-dxbc -p mt4-dxil
+          DOCS_RS=1 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p mt4-sys -p mt4-hal -p mt4-shader -p mt4-core
           cargo test --doc -p mt4-wire -p mt4-ir -p mt4-dxbc -p mt4-dxil
           cargo test -p mt4-wire -p mt4-ir -p mt4-dxbc -p mt4-dxil
 

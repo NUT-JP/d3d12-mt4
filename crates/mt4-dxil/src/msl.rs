@@ -1323,13 +1323,31 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         self.out.push_str("};\n");
     }
 
+    fn struct_contains_pointer(&self, ty_id: usize, depth: usize) -> bool {
+        if depth > MAX_CONST_EVAL_DEPTH {
+            return false;
+        }
+        match self.prog.module.type_of(ty_id) {
+            Some(LlvmType::Pointer { .. }) => true,
+            Some(LlvmType::Array { elem, .. }) | Some(LlvmType::Vector { elem, .. }) => {
+                self.struct_contains_pointer(*elem, depth + 1)
+            }
+            Some(LlvmType::Struct { fields, .. }) => fields
+                .iter()
+                .any(|&ft| self.struct_contains_pointer(ft, depth + 1)),
+            _ => false,
+        }
+    }
+
     fn collect_structs(&self, ty_id: usize, needed: &mut Vec<usize>, depth: usize) {
         if depth > MAX_CONST_EVAL_DEPTH {
             return;
         }
         match self.prog.module.type_of(ty_id) {
             Some(ty @ LlvmType::Struct { .. })
-                if !is_handle_or_meta_struct(ty) && !needed.contains(&ty_id) =>
+                if !is_handle_or_meta_struct(ty)
+                    && !self.struct_contains_pointer(ty_id, depth)
+                    && !needed.contains(&ty_id) =>
             {
                 needed.push(ty_id);
             }
@@ -1346,7 +1364,15 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
     fn emit_needed_structs(&mut self) -> Result<(), DxilError> {
         let mut needed = Vec::new();
         for g in &self.prog.module.globals {
-            if g.addr_space == 3 || (g.is_const && g.addr_space == 0) {
+            if g.addr_space == 3
+                || (g.is_const
+                    && g.addr_space == 0
+                    && g.init_val.is_some()
+                    && matches!(
+                        self.prog.module.type_of(g.pointee_ty),
+                        Some(LlvmType::Array { .. })
+                    ))
+            {
                 self.collect_structs(g.pointee_ty, &mut needed, 0);
             }
         }
@@ -2274,6 +2300,69 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             }
         }
 
+        for _ in 0..2 {
+            for bb in &body.blocks {
+                for inst in &bb.instructions {
+                    let Some(vid) = inst.value_id else {
+                        continue;
+                    };
+                    if self.ptrs.contains_key(&vid) {
+                        continue;
+                    }
+                    match &inst.kind {
+                        InstKind::Gep { ptr, indices } => {
+                            if let Ok(Some(base)) = self.resolve_ptr(*ptr, 0) {
+                                if let Ok(derived) = self.apply_gep_steps(&base, indices) {
+                                    self.ptrs.insert(vid, derived);
+                                }
+                            }
+                        }
+                        InstKind::Cast { src, dst_ty, .. }
+                            if matches!(
+                                self.prog.module.type_of(*dst_ty),
+                                Some(LlvmType::Pointer { .. })
+                            ) =>
+                        {
+                            if let Ok(Some(p)) = self.resolve_ptr(*src, 0) {
+                                self.ptrs.insert(vid, p);
+                            }
+                        }
+                        InstKind::Select {
+                            cond,
+                            true_val,
+                            false_val,
+                        } if matches!(
+                            self.prog.module.type_of(inst.ty),
+                            Some(LlvmType::Pointer { .. })
+                        ) =>
+                        {
+                            if let (Ok(Some(p1)), Ok(Some(p2)), Ok(c)) = (
+                                self.resolve_ptr(*true_val, 0),
+                                self.resolve_ptr(*false_val, 0),
+                                self.eval_val(*cond),
+                            ) {
+                                self.ptrs.insert(
+                                    vid,
+                                    PtrInfo {
+                                        root: format!(
+                                            "(({c}) ? ({}) : ({}))",
+                                            p1.to_expr(),
+                                            p2.to_expr()
+                                        ),
+                                        steps: Vec::new(),
+                                        cur_ty: p1.cur_ty,
+                                        addr_space: p1.addr_space,
+                                        global_id: p1.global_id.or(p2.global_id),
+                                    },
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         if body.blocks.len() <= 1 {
             if let Some(bb) = body.blocks.first() {
                 for inst in &bb.instructions {
@@ -2406,6 +2495,81 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         Ok(())
     }
 
+    fn resolve_ptr(&self, vid: usize, depth: usize) -> Result<Option<PtrInfo>, DxilError> {
+        if depth > MAX_CONST_EVAL_DEPTH {
+            return Ok(None);
+        }
+        if let Some(p) = self.ptrs.get(&vid) {
+            return Ok(Some(p.clone()));
+        }
+        match self.const_val(vid) {
+            Some(ConstVal::Cast(_, _, src)) => self.resolve_ptr(*src, depth + 1),
+            Some(ConstVal::Gep(base_vid, indices)) => {
+                if let Some(base) = self.resolve_ptr(*base_vid, depth + 1)? {
+                    Ok(Some(self.apply_gep_steps(&base, indices)?))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn apply_gep_steps(&self, base: &PtrInfo, indices: &[usize]) -> Result<PtrInfo, DxilError> {
+        let mut steps = base.steps.clone();
+        let mut cur_ty = base.cur_ty;
+        for (pos, &idx_vid) in indices.iter().enumerate() {
+            if pos == 0 {
+                if self.const_u64(idx_vid) != Some(0) {
+                    let idx_e = self.eval_val_as_u32(idx_vid)?;
+                    if let Some(GepStep::Index(prev)) = steps.last_mut() {
+                        if prev == "0u" {
+                            *prev = idx_e;
+                        } else {
+                            *prev = format!("(({prev}) + ({idx_e}))");
+                        }
+                    } else {
+                        return Err(DxilError::EmitError(format!(
+                            "non-zero pointer offset on non-array pointer {}",
+                            base.root
+                        )));
+                    }
+                }
+            } else {
+                match self.prog.module.type_of(cur_ty) {
+                    Some(LlvmType::Struct { fields, .. }) => {
+                        let field_idx = self.const_u64(idx_vid).ok_or_else(|| {
+                            DxilError::EmitError("non-constant struct GEP index".into())
+                        })? as usize;
+                        let next_ty = *fields.get(field_idx).ok_or_else(|| {
+                            DxilError::EmitError(format!(
+                                "struct GEP field {field_idx} out of bounds"
+                            ))
+                        })?;
+                        steps.push(GepStep::Field(field_idx));
+                        cur_ty = next_ty;
+                    }
+                    Some(LlvmType::Array { elem, .. }) | Some(LlvmType::Vector { elem, .. }) => {
+                        let idx_e = self.eval_val_as_u32(idx_vid)?;
+                        steps.push(GepStep::Index(idx_e));
+                        cur_ty = *elem;
+                    }
+                    _ => {
+                        let idx_e = self.eval_val_as_u32(idx_vid)?;
+                        steps.push(GepStep::Index(idx_e));
+                    }
+                }
+            }
+        }
+        Ok(PtrInfo {
+            root: base.root.clone(),
+            steps,
+            cur_ty,
+            addr_space: base.addr_space,
+            global_id: base.global_id,
+        })
+    }
+
     fn emit_inst(&mut self, cur_bb: usize, inst: &Inst) -> Result<(), DxilError> {
         match &inst.kind {
             InstKind::Phi { .. } | InstKind::Alloca { .. } => Ok(()),
@@ -2417,6 +2581,15 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             }
             InstKind::Cast { op, src, dst_ty } => {
                 let vid = inst.value_id.unwrap_or(0);
+                if matches!(
+                    self.prog.module.type_of(*dst_ty),
+                    Some(LlvmType::Pointer { .. })
+                ) {
+                    if let Some(p) = self.resolve_ptr(*src, 0)? {
+                        self.ptrs.insert(vid, p);
+                    }
+                    return Ok(());
+                }
                 let expr = self.emit_cast(*op, *src, *dst_ty)?;
                 self.line(&format!("v{vid} = {expr};"));
                 Ok(())
@@ -2434,6 +2607,27 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             } => {
                 let vid = inst.value_id.unwrap_or(0);
                 let c = self.eval_val(*cond)?;
+                if matches!(
+                    self.prog.module.type_of(inst.ty),
+                    Some(LlvmType::Pointer { .. })
+                ) {
+                    if let (Some(p1), Some(p2)) = (
+                        self.resolve_ptr(*true_val, 0)?,
+                        self.resolve_ptr(*false_val, 0)?,
+                    ) {
+                        self.ptrs.insert(
+                            vid,
+                            PtrInfo {
+                                root: format!("(({c}) ? ({}) : ({}))", p1.to_expr(), p2.to_expr()),
+                                steps: Vec::new(),
+                                cur_ty: p1.cur_ty,
+                                addr_space: p1.addr_space,
+                                global_id: p1.global_id.or(p2.global_id),
+                            },
+                        );
+                    }
+                    return Ok(());
+                }
                 let t = self.eval_val(*true_val)?;
                 let f = self.eval_val(*false_val)?;
                 self.line(&format!("v{vid} = ({c}) ? ({t}) : ({f});"));
@@ -2478,74 +2672,19 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             }
             InstKind::Gep { ptr, indices } => {
                 let vid = inst.value_id.unwrap_or(0);
-                if let Some(base) = self.ptrs.get(ptr).cloned() {
-                    let mut steps = base.steps.clone();
-                    let mut cur_ty = base.cur_ty;
-                    for (pos, &idx_vid) in indices.iter().enumerate() {
-                        if pos == 0 {
-                            if self.const_u64(idx_vid) != Some(0) {
-                                let idx_e = self.eval_val_as_u32(idx_vid)?;
-                                if let Some(GepStep::Index(prev)) = steps.last_mut() {
-                                    if prev == "0u" {
-                                        *prev = idx_e;
-                                    } else {
-                                        *prev = format!("(({prev}) + ({idx_e}))");
-                                    }
-                                } else {
-                                    return Err(DxilError::EmitError(format!(
-                                        "non-zero pointer offset on non-array pointer {}",
-                                        base.root
-                                    )));
-                                }
-                            }
-                        } else {
-                            match self.prog.module.type_of(cur_ty) {
-                                Some(LlvmType::Struct { fields, .. }) => {
-                                    let field_idx = self.const_u64(idx_vid).ok_or_else(|| {
-                                        DxilError::EmitError("non-constant struct GEP index".into())
-                                    })? as usize;
-                                    let next_ty =
-                                        *fields.get(field_idx).ok_or_else(|| {
-                                            DxilError::EmitError(format!(
-                                                "struct GEP field {field_idx} out of bounds"
-                                            ))
-                                        })?;
-                                    steps.push(GepStep::Field(field_idx));
-                                    cur_ty = next_ty;
-                                }
-                                Some(LlvmType::Array { elem, .. })
-                                | Some(LlvmType::Vector { elem, .. }) => {
-                                    let idx_e = self.eval_val_as_u32(idx_vid)?;
-                                    steps.push(GepStep::Index(idx_e));
-                                    cur_ty = *elem;
-                                }
-                                _ => {
-                                    let idx_e = self.eval_val_as_u32(idx_vid)?;
-                                    steps.push(GepStep::Index(idx_e));
-                                }
-                            }
-                        }
-                    }
-                    self.ptrs.insert(
-                        vid,
-                        PtrInfo {
-                            root: base.root,
-                            steps,
-                            cur_ty,
-                            addr_space: base.addr_space,
-                            global_id: base.global_id,
-                        },
-                    );
+                if let Some(base) = self.resolve_ptr(*ptr, 0)? {
+                    let derived = self.apply_gep_steps(&base, indices)?;
+                    self.ptrs.insert(vid, derived);
                 }
                 Ok(())
             }
             InstKind::Load { ptr } => {
                 let vid = inst.value_id.unwrap_or(0);
-                let p = self.ptrs.get(ptr).ok_or_else(|| {
+                let p = self.resolve_ptr(*ptr, 0)?.ok_or_else(|| {
                     DxilError::EmitError(format!("load from untracked pointer v{ptr}"))
                 })?;
                 let expr = p.to_expr();
-                if self.is_atomic_ptr(p) {
+                if self.is_atomic_ptr(&p) {
                     self.line(&format!(
                         "v{vid} = atomic_load_explicit(&({expr}), memory_order_relaxed);"
                     ));
@@ -2555,11 +2694,11 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 Ok(())
             }
             InstKind::Store { ptr, val } => {
-                let p = self.ptrs.get(ptr).ok_or_else(|| {
+                let p = self.resolve_ptr(*ptr, 0)?.ok_or_else(|| {
                     DxilError::EmitError(format!("store to untracked pointer v{ptr}"))
                 })?;
                 let expr = p.to_expr();
-                let is_atomic = self.is_atomic_ptr(p);
+                let is_atomic = self.is_atomic_ptr(&p);
                 let v = self.eval_val(*val)?;
                 if is_atomic {
                     self.line(&format!(
@@ -2572,7 +2711,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             }
             InstKind::AtomicRmw { op, ptr, val } => {
                 let vid = inst.value_id.unwrap_or(0);
-                let p = self.ptrs.get(ptr).ok_or_else(|| {
+                let p = self.resolve_ptr(*ptr, 0)?.ok_or_else(|| {
                     DxilError::EmitError(format!("atomicrmw on untracked pointer v{ptr}"))
                 })?;
                 let expr = p.to_expr();
@@ -2605,7 +2744,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             }
             InstKind::CmpXchg { ptr, cmp, new_val } => {
                 let vid = inst.value_id.unwrap_or(0);
-                let p = self.ptrs.get(ptr).ok_or_else(|| {
+                let p = self.resolve_ptr(*ptr, 0)?.ok_or_else(|| {
                     DxilError::EmitError(format!("cmpxchg on untracked pointer v{ptr}"))
                 })?;
                 let expr = p.to_expr();
@@ -3194,6 +3333,84 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 let a = self.eval_val_as_u32(*args.get(2).unwrap_or(&0))?;
                 let b = self.eval_val_as_u32(*args.get(3).unwrap_or(&0))?;
                 self.line(&format!("v{v} = mt4_dot4_u8({a}, {b}, {acc});"));
+                Ok(())
+            }
+            // Unpack4x8(op, unpackMode, pk) (SM6.6): mode 0=Signed, 1=Unsigned
+            219 => {
+                if let Some(v) = vid {
+                    let mode = args.get(1).and_then(|&a| self.const_u64(a)).unwrap_or(0);
+                    let pk = self.eval_val_as_u32(*args.get(2).unwrap_or(&0))?;
+                    let is_16 = match self.prog.module.type_of(inst.ty) {
+                        Some(LlvmType::Vector { elem, .. }) => {
+                            matches!(self.prog.module.type_of(*elem), Some(LlvmType::Int(16)))
+                        }
+                        Some(LlvmType::Struct { fields, .. }) => fields
+                            .first()
+                            .is_some_and(|&f| matches!(self.prog.module.type_of(f), Some(LlvmType::Int(16)))),
+                        _ => false,
+                    };
+                    let mut lanes = Vec::with_capacity(4);
+                    for i in 0..4u32 {
+                        let shift = i * 8;
+                        let byte_e = format!("((({pk}) >> {shift}u) & 0xFFu)");
+                        let lane = match (mode, is_16) {
+                            (1, true) => format!("ushort({byte_e})"),
+                            (1, false) => byte_e,
+                            (_, true) => format!("as_type<ushort>(short(as_type<char>(uchar({byte_e}))))"),
+                            (_, false) => format!("as_type<uint>(int(as_type<char>(uchar({byte_e}))))"),
+                        };
+                        lanes.push(lane);
+                    }
+                    match self.prog.module.type_of(inst.ty) {
+                        Some(LlvmType::Struct { .. }) => {
+                            for (i, lane) in lanes.iter().enumerate() {
+                                self.line(&format!("v{v}.f{i} = {lane};"));
+                            }
+                        }
+                        _ => {
+                            let vec_ty = if is_16 { "ushort4" } else { "uint4" };
+                            self.line(&format!("v{v} = {vec_ty}({});", lanes.join(", ")));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            // Pack4x8(op, packMode, x, y, z, w) (SM6.6): mode 0=Trunc, 1=UClamp [0,255], 2=SClamp [-128,127]
+            220 => {
+                if let Some(v) = vid {
+                    let mode = args.get(1).and_then(|&a| self.const_u64(a)).unwrap_or(0);
+                    let mut parts = Vec::with_capacity(4);
+                    for i in 0..4usize {
+                        let c_vid = *args.get(2 + i).unwrap_or(&0);
+                        let is_i16 = matches!(
+                            self.prog.module.type_of(self.val_ty(c_vid)),
+                            Some(LlvmType::Int(16))
+                        );
+                        let byte_e = match mode {
+                            1 => {
+                                let sv = if is_i16 {
+                                    format!("int(as_type<short>(ushort({})))", self.eval_val(c_vid)?)
+                                } else {
+                                    format!("as_type<int>({})", self.eval_val_as_u32(c_vid)?)
+                                };
+                                format!("(uint(clamp({sv}, 0, 255)) & 0xFFu)")
+                            }
+                            2 => {
+                                let sv = if is_i16 {
+                                    format!("int(as_type<short>(ushort({})))", self.eval_val(c_vid)?)
+                                } else {
+                                    format!("as_type<int>({})", self.eval_val_as_u32(c_vid)?)
+                                };
+                                format!("(uint(clamp({sv}, -128, 127)) & 0xFFu)")
+                            }
+                            _ => {
+                                format!("(uint({}) & 0xFFu)", self.eval_val_as_u32(c_vid)?)
+                            }
+                        };
+                        parts.push(format!("({byte_e} << {}u)", i * 8));
+                    }
+                    self.line(&format!("v{v} = ({});", parts.join(" | ")));
+                }
                 Ok(())
             }
             // IsHelperLane(op)
@@ -5111,6 +5328,278 @@ mod tests {
             let _ = std::fs::create_dir_all(&dir);
             let src = dir.join("viewid_ballot.metal");
             let air = dir.join("viewid_ballot.air");
+            std::fs::write(&src, &tr.msl_source).expect("write temp metal");
+            let out = std::process::Command::new("xcrun")
+                .args([
+                    "-sdk",
+                    "macosx",
+                    "metal",
+                    "-std=metal3.1",
+                    "-Wall",
+                    "-Wextra",
+                    "-Wno-unused-function",
+                    "-Wno-unused-but-set-variable",
+                    "-Werror",
+                    "-c",
+                ])
+                .arg(&src)
+                .arg("-o")
+                .arg(&air)
+                .output()
+                .expect("run xcrun metal");
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&air);
+            assert!(
+                out.status.success(),
+                "xcrun metal failed:\nstdout: {}\nstderr: {}\n--- MSL ---\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+                tr.msl_source
+            );
+        }
+    }
+
+    #[test]
+    fn unpack4x8_pack4x8_ptr_cast_and_const_gep_compile_metal31() {
+        use crate::ir::GlobalVar;
+
+        // Types: 0=void, 1=i32, 2=i8, 3=v4i32, 4=fn(), 5=[2 x i32], 6=[2 x i32]*, 7=i8*, 8=i32*
+        //        9=struct containing pointer (must be skipped by emit_needed_structs)
+        let types = vec![
+            LlvmType::Void,
+            LlvmType::Int(32),
+            LlvmType::Int(8),
+            LlvmType::Vector { len: 4, elem: 1 },
+            LlvmType::Function {
+                ret: 0,
+                params: vec![],
+                is_vararg: false,
+            },
+            LlvmType::Array { len: 2, elem: 1 },
+            LlvmType::Pointer {
+                pointee: 5,
+                addr_space: 0,
+            },
+            LlvmType::Pointer {
+                pointee: 2,
+                addr_space: 0,
+            },
+            LlvmType::Pointer {
+                pointee: 1,
+                addr_space: 0,
+            },
+            LlvmType::Struct {
+                name: Some("class.RWBuffer".into()),
+                fields: vec![7],
+            },
+        ];
+
+        let mut global_consts = HashMap::new();
+        global_consts.insert(10, ConstVal::Int(1, 219)); // Unpack4x8
+        global_consts.insert(11, ConstVal::Int(1, 220)); // Pack4x8
+        global_consts.insert(12, ConstVal::Int(2, 0)); // Signed / Trunc
+        global_consts.insert(13, ConstVal::Int(2, 1)); // Unsigned / UClamp
+        global_consts.insert(14, ConstVal::Int(2, 2)); // SClamp
+        global_consts.insert(15, ConstVal::Int(1, 0x0102_03FE));
+        global_consts.insert(16, ConstVal::Int(1, 0));
+        global_consts.insert(17, ConstVal::Int(1, 1));
+        global_consts.insert(18, ConstVal::Data(5, vec![11, 22]));
+        // Global array @g19 = constant [2 x i32] [11, 22]
+        // ConstVal::Gep into @g19[1]
+        global_consts.insert(20, ConstVal::Gep(19, vec![16, 17]));
+
+        let globals = vec![
+            GlobalVar {
+                value_id: 19,
+                name: "tbl".into(),
+                ty: 6,
+                pointee_ty: 5,
+                addr_space: 0,
+                is_const: true,
+                init_val: Some(18),
+            },
+            GlobalVar {
+                value_id: 21,
+                name: "res_meta".into(),
+                ty: 9,
+                pointee_ty: 9,
+                addr_space: 0,
+                is_const: false,
+                init_val: None,
+            },
+        ];
+
+        let functions = vec![
+            FunctionDecl {
+                value_id: 1,
+                name: "main".into(),
+                fn_ty: 4,
+                is_proto: false,
+            },
+            FunctionDecl {
+                value_id: 2,
+                name: "dx.op.unpack4x8.i32".into(),
+                fn_ty: 4,
+                is_proto: true,
+            },
+            FunctionDecl {
+                value_id: 3,
+                name: "dx.op.pack4x8.i32".into(),
+                fn_ty: 4,
+                is_proto: true,
+            },
+        ];
+
+        let mut value_types = HashMap::new();
+        for &(id, ty) in &[
+            (10, 1),
+            (11, 1),
+            (12, 2),
+            (13, 2),
+            (14, 2),
+            (15, 1),
+            (16, 1),
+            (17, 1),
+            (18, 5),
+            (19, 6),
+            (20, 8),
+            (21, 9),
+            (30, 8),
+            (31, 7),
+            (32, 3),
+            (33, 1),
+            (34, 1),
+            (35, 1),
+            (36, 1),
+            (37, 1),
+        ] {
+            value_types.insert(id, ty);
+        }
+
+        let body = FunctionBody {
+            decl_idx: 0,
+            param_value_ids: vec![],
+            local_consts: HashMap::new(),
+            value_types: value_types.clone(),
+            blocks: vec![BasicBlock {
+                instructions: vec![
+                    Inst {
+                        value_id: Some(30),
+                        ty: 8,
+                        kind: InstKind::Alloca {
+                            elem_ty: 1,
+                            count_val: 17,
+                        },
+                    },
+                    // Pointer bitcast (i32* -> i8*) must not emit `unsupported MSL value type Pointer`.
+                    Inst {
+                        value_id: Some(31),
+                        ty: 7,
+                        kind: InstKind::Cast {
+                            op: 11,
+                            src: 30,
+                            dst_ty: 7,
+                        },
+                    },
+                    Inst {
+                        value_id: None,
+                        ty: 0,
+                        kind: InstKind::Store { ptr: 30, val: 15 },
+                    },
+                    // Load from ConstVal::Gep into constant global array.
+                    Inst {
+                        value_id: Some(33),
+                        ty: 1,
+                        kind: InstKind::Load { ptr: 20 },
+                    },
+                    Inst {
+                        value_id: Some(32),
+                        ty: 3,
+                        kind: InstKind::Call {
+                            callee: 2,
+                            args: vec![10, 12, 15],
+                        },
+                    },
+                    Inst {
+                        value_id: Some(34),
+                        ty: 1,
+                        kind: InstKind::ExtractElem { vec: 32, idx: 16 },
+                    },
+                    Inst {
+                        value_id: Some(35),
+                        ty: 1,
+                        kind: InstKind::Call {
+                            callee: 3,
+                            args: vec![11, 13, 34, 33, 15, 16],
+                        },
+                    },
+                    Inst {
+                        value_id: Some(36),
+                        ty: 1,
+                        kind: InstKind::Call {
+                            callee: 3,
+                            args: vec![11, 14, 34, 33, 15, 16],
+                        },
+                    },
+                    Inst {
+                        value_id: Some(37),
+                        ty: 1,
+                        kind: InstKind::BinOp {
+                            op: 0,
+                            lhs: 35,
+                            rhs: 36,
+                            fast_math_flags: 0,
+                        },
+                    },
+                    Inst {
+                        value_id: None,
+                        ty: 0,
+                        kind: InstKind::Ret { val: None },
+                    },
+                ],
+            }],
+        };
+
+        let module = LlvmModule {
+            types,
+            globals,
+            functions,
+            global_consts,
+            value_types,
+            value_names: HashMap::new(),
+            metadata: vec![],
+            named_metadata: HashMap::new(),
+            bodies: vec![body],
+            num_module_values: 40,
+        };
+
+        let prog = DxilProgram {
+            module: &module,
+            stage: ShaderStage::Compute,
+            shader_model: (6, 6),
+            entry_name: "main".into(),
+            entry_body_idx: 0,
+            threads_per_threadgroup: [8, 1, 1],
+            inputs: vec![],
+            outputs: vec![],
+            srvs: vec![],
+            uavs: vec![],
+            cbvs: vec![],
+            samplers: vec![],
+        };
+
+        let tr = emit_msl(&prog, &RootBindingPlan::default(), None, None)
+            .expect("emit_msl unpack4x8/pack4x8 + const gep + ptr cast");
+        assert!(tr.msl_source.contains("_g19[0x00000001u]"), "missing const gep load:\n{}", tr.msl_source);
+        assert!(tr.msl_source.contains("clamp("), "missing clamp for pack4x8:\n{}", tr.msl_source);
+        assert!(!tr.msl_source.contains("Mt4Struct_9"), "must skip pointer-containing struct:\n{}", tr.msl_source);
+
+        #[cfg(target_os = "macos")]
+        {
+            let dir = std::env::temp_dir().join("mt4_dxil_pack_test");
+            let _ = std::fs::create_dir_all(&dir);
+            let src = dir.join("pack_unpack.metal");
+            let air = dir.join("pack_unpack.air");
             std::fs::write(&src, &tr.msl_source).expect("write temp metal");
             let out = std::process::Command::new("xcrun")
                 .args([

@@ -676,11 +676,17 @@ fn parse_metadata_block(
 }
 
 fn resolve_rel_val(next_vid: usize, rel: u64) -> Result<usize, DxilError> {
-    next_vid.checked_sub(rel as usize).ok_or_else(|| {
-        DxilError::IrDecodeError(format!(
+    if rel <= next_vid as u64 {
+        Ok(next_vid - rel as usize)
+    } else if rel <= u32::MAX as u64 {
+        // LLVM 3.7 bitcode encodes forward value references as 32-bit unsigned wrapping deltas
+        // (e.g. `next_vid - fwd_vid` mod 2^32).
+        Ok((next_vid as u32).wrapping_sub(rel as u32) as usize)
+    } else {
+        Err(DxilError::IrDecodeError(format!(
             "relative value id {rel} exceeds current value id {next_vid}"
-        ))
-    })
+        )))
+    }
 }
 
 fn resolve_signed_rel_val(next_vid: usize, raw: u64) -> Result<usize, DxilError> {
@@ -717,7 +723,7 @@ fn read_val_or_fwd(
             DxilError::IrDecodeError("forward value reference missing type id".into())
         })? as usize;
         *pos += 1;
-        let vid = next_vid.wrapping_sub(raw as usize);
+        let vid = (next_vid as u32).wrapping_sub(raw as u32) as usize;
         value_types.insert(vid, fwd_ty);
         Ok((vid, fwd_ty))
     }
@@ -1436,4 +1442,27 @@ fn gep_result_type(
             })
         })
         .unwrap_or(cur_elem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forward_relative_value_ids_wrap_in_32_bits() {
+        // Real-world LLVM 3.7 bitcode delta observed in SM6.6 shaders:
+        // 4294967017 == (-279i32) as u32 -> 444 + 279 == 723
+        assert_eq!(resolve_rel_val(444, 4_294_967_017).unwrap(), 723);
+        assert_eq!(resolve_rel_val(444, 4_294_967_251).unwrap(), 489);
+        assert_eq!(resolve_rel_val(242, 4_294_963_903).unwrap(), 3635);
+        assert_eq!(resolve_rel_val(444, 4).unwrap(), 440);
+        assert!(resolve_rel_val(444, u32::MAX as u64 + 1).is_err());
+
+        let mut vtypes = HashMap::new();
+        let mut pos = 0;
+        let ops = [4_294_967_017u64, 7u64];
+        let (vid, ty) = read_val_or_fwd(&ops, &mut pos, 444, &mut vtypes).unwrap();
+        assert_eq!((vid, ty), (723, 7));
+        assert_eq!(vtypes.get(&723).copied(), Some(7));
+    }
 }

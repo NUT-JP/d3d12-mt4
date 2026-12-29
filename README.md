@@ -2,6 +2,10 @@
 
 Clean-room Rust Direct3D 12 to Apple Metal 4 translation pipeline for Apple Silicon (macOS 26+ and Wine 12 ARM64EC).
 
+![Rotating 3D Direct3D 12 cube rendered through Wine, pure-Rust mt4-dxbc, and Apple Metal 4](docs/images/d3d12_cube.png)
+
+*Live frame from `pe/samples/d3d12_cube.c`: Windows x86_64 Direct3D 12 windowed `IDXGISwapChain3` rendering translated by `d3d12-mt4` and pure-Rust `mt4-dxbc` onto Apple Metal 4 with zero Apple shader binaries and zero LLVM.*
+
 ## Architecture
 
 `d3d12-mt4` splits the Wine boundary into two components (Shape A). See the [architecture guide](docs/ARCHITECTURE.md) for dataflow diagrams, the ownership table, and the shader ABI specification.
@@ -17,30 +21,32 @@ Apple `clang -fobjc-arc` compiles every Objective-C Metal 4 selector against the
 |---|---|
 | `crates/mt4-wire` | `#[repr(C)]` POD command stream, Wine unixlib ABI structs, and C header generator (`gen-wire-h`) with `_Static_assert` layout parity |
 | `crates/mt4-sys` | Objective-C Metal 4 C-ABI bridge (`mt4_bridge.m`) and Rust FFI declarations |
-| `crates/mt4-hal` | Safe RAII Metal 4 Rust wrappers (`Mt4Device`, `Mt4CommandQueue`, `Mt4CommandBuffer`, `Mt4RenderEncoder`, `Mt4ComputeEncoder`, `Mt4ArgumentTable`, `Mt4ResidencySet`, `Mt4Compiler`, `Mt4Archive`, `Mt4CounterHeap`) |
-| `crates/mt4-ir` | `#![forbid(unsafe_code)]` POD stream decoder, pass segmenter, TBDR `LoadAction::Clear` and `StoreAction::DontCare` optimizer, and legacy plus Enhanced Barrier to Metal 4 stage barrier resolver |
-| `crates/mt4-dxbc` | Clean-room, zero-LLVM, `#![forbid(unsafe_code)]`, zero-dependency DXBC SM4.0, SM5.0, and SM5.1 to MSL 4 translator targeting `mt4-core`'s Metal 4 bindless ABI |
-| `crates/mt4-dxil` | Clean-room, zero-LLVM, `#![forbid(unsafe_code)]` DXIL (LLVM 3.7 bitcode, SM6.0 through SM6.6) to MSL 4 compiler covering bitstream parsing, SSA IR, metadata, multi-block CFG lowering, bindless resources, UAV atomics and counters, and wave intrinsics |
+| `crates/mt4-hal` | Safe RAII Metal 4 Rust wrappers (`Mt4Device`, `Mt4CommandQueue`, `Mt4CommandBuffer`, `Mt4RenderEncoder`, `Mt4ComputeEncoder`, `Mt4ArgumentTable`, `Mt4ResidencySet`, `Mt4Compiler`, `Mt4Archive`, `Mt4CounterHeap`) plus GPU examples (`hello_compute`, `parallel_encode`, `triangle_render`) |
+| `crates/mt4-ir` | `#![forbid(unsafe_code)]` POD stream decoder, pass segmenter, TBDR `LoadAction::Clear` and `StoreAction::DontCare` optimizer, cross-domain queue barrier splitter, and legacy plus Enhanced Barrier to Metal 4 stage barrier resolver |
+| `crates/mt4-dxbc` | Clean-room, zero-LLVM, `#![forbid(unsafe_code)]`, zero-dependency DXBC SM4.0, SM5.0, and SM5.1 to MSL 4 translator, StreamOutput kernel generator, and standalone `dxbc2msl` CLI |
+| `crates/mt4-dxil` | Clean-room, zero-LLVM, `#![forbid(unsafe_code)]` DXIL (LLVM 3.7 bitcode, SM6.0 through SM6.6) to MSL 4 compiler covering bitstream parsing, SSA IR, metadata, multi-block CFG lowering, bindless resources, UAV atomics and counters, wave intrinsics, StreamOutput kernels, and standalone `dxil2msl` CLI |
 | `crates/mt4-shader` | `ShaderTranslator` trait, `DirectMslTranslator`, `DxbcMslTranslator`, `DxilMslTranslator`, `CompositeTranslator`, and an optional dynamic C-ABI loader (`MetalIrConverterTranslator`) for user-supplied Apple `libmetalirconverter.dylib` |
-| `crates/mt4-core` | D3D12 device, queues, allocators, parallel `Close()` command list compiler, bindless 24-byte `IrDescriptorTableEntry` heaps, 64-parameter root signatures, epoch-batched residency and deferred retirement, single-flight sharded PSO cache, heaps and placed resources, query heaps, sparse MRT support, and GPU-driven `ExecuteIndirect` and `SetPredication` |
+| `crates/mt4-core` | D3D12 device, queues, allocators, parallel `Close()` command list compiler, bindless 24-byte `IrDescriptorTableEntry` heaps, 64-parameter root signatures, dynamic vertex strides, dual-source blending, compute-lowered StreamOutput (`SOSetTargets`), epoch-batched residency and deferred retirement, single-flight sharded PSO cache, heaps and placed resources, query heaps, sparse MRT support, and GPU-driven `ExecuteIndirect` and `SetPredication` |
 | `crates/mt4-wine` | Native `cdylib` (`d3d12mt4.so`) exposing the Wine unixlib entry point and `winemac.so` `CAMetalLayer` presentation bridge |
 | `crates/mt4-bench` | Standalone interleaved Metal 4 versus Metal 3 serial-`MTLFence` A/B benchmark with byte-for-byte parity checks and separate hardware GPU timestamp passes |
 | `verification/mt4_ir_z3.py` | Unbounded Z3 SMT proof suite (`BitVec(32)`, `BitVec(64)`, `BitVec(128)`) with automated 68-constant parity checks against `crates/mt4-ir/src/barrier.rs` |
 | `.agents/skills/verify-mt4-ir` | Project-local formal verification skill pairing `verification/mt4_ir_z3.py` with the bounded operational GPU oracle (`crates/mt4-ir/tests/formal_oracle.rs`) |
-| `pe/` | ARM64EC PE COM shims (`d3d12.dll`, `dxgi.dll`, `d3d12mt4.dll`) and `d3d12_smoke.exe` |
+| `pe/` | ARM64EC PE COM shims (`d3d12.dll`, `dxgi.dll`, `d3d12mt4.dll`), `d3d12_smoke.exe`, and the live 3D SwapChain sample `pe/samples/d3d12_cube.c` (`d3d12_cube.exe`) |
 | `scripts/run_vkd3d_tests.py` | Parallel, isolated APFS-cloned Wine runner for external `vkd3d-proton` `d3d12.exe` conformance suites |
 
 ## Current verification status
 
 Measured on Apple M5 Max (18-core CPU, macOS 27.3.1, `rustc 1.95.0`):
 
-- **Workspace tests (`cargo test --workspace`)**: 84 of 84 passed, 0 failed, 0 ignored (verified without `MT4_IRCONVERTER_PATH` and with user-supplied `MT4_D3DMETAL_ZIP`). `mt4-sys`, `mt4-hal`, and `mt4-bench` also pass under `MTL_DEBUG_LAYER=1`.
-- **Static analysis (`cargo clippy --workspace --all-targets -- -D warnings`)**: 0 warnings across all 10 crates, tests, and examples.
+- **Workspace tests (`MTL_DEBUG_LAYER=1 cargo test --workspace`)**: 88 of 88 passed (85 unit and integration tests plus 3 doctests), 0 failed, 0 ignored, and 0 Metal API Validation faults with zero Apple binaries configured.
+- **Static analysis and rustdoc (`cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace`)**: 0 warnings across all 10 crates, binaries, tests, and examples.
+- **Standalone Metal 4 render example (`MTL_DEBUG_LAYER=1 cargo run -p mt4-hal --example triangle_render`)**: Passes pixel readback and PPM output verification under Metal API Validation.
 - **Formal verification (`python3 verification/mt4_ir_z3.py && cargo test -p mt4-ir --test formal_oracle`)**: 16 of 16 unbounded Z3 SMT theorems proven (68 D3D12 constants synced against `crates/mt4-ir/src/barrier.rs`) and 3 of 3 bounded operational oracle suites passed.
 - **Zero LLVM check (`cargo tree --workspace | grep -i llvm`)**: Empty output.
-- **External `vkd3d-proton` `d3d12.exe` conformance (pure Rust `mt4-dxbc` and `mt4-dxil`, `irconv=no`, zero Apple binaries, zero LLVM, zero Rosetta 2)**:
-  - **Core suite (53 tests, `--suite core`)**: 49 PASS, 1 FAIL, 3 SKIP, 0 CRASH, 0 TIMEOUT (49 of 50 runnable tests pass, or 98.0%). Passes include GPU-driven `SetPredication` (`test_execute_indirect_state_predication`: 1,572 of 1,572), `ExecuteIndirect` (direct, indirect count clamping, multi-dispatch, indirect root constants, indirect root descriptors, and indirect VBO offsets), all non-skipped Enhanced Barrier tests, sparse MRT, RTV/DSV/UAV clears, and compute CBV and `RWBuffer` workloads. The single core failure requires StreamOutput (`SOSetTargets`) in `test_execute_indirect_state`. The 3 skips require unadvertised tiers (`ExecuteIndirect` Tier 1.1 and `ID3D12Device12` castable formats).
-  - **Full non-stress suite (587 tests, `--suite all --jobs 4`)**: 207 PASS, 183 FAIL, 132 SKIP, 0 CRASH, 65 TIMEOUT (207 of 455 runnable tests pass, or 45.5%; up 60 passes from the 147-pass Wave 3 baseline with 0 regressions and 0 crashes). This total includes 28 pure-Rust DXIL and SM6 tests (`test_shader_instructions_dxil`, `test_atomic_instructions_dxil`, `test_bindless_cbv_dxil`, `test_bindless_srv_dxil`, `test_bindless_uav_dxil`, `test_bindless_uav_counter_dxil`, `test_bindless_samplers_dxil`, `test_fp16_rounding_behavior_sm62`, `test_derivative_hoisting_dxil`, `test_memory_model_uav_coherence_thread_group_dxil`, `test_render_a8_dxil`, and others).
+- **Live 3D Direct3D 12 SwapChain app (`pe/samples/d3d12_cube.c`)**: Renders 60 animated 640x480 frames through `IDXGISwapChain3::Present`, verifies lit cube pixels on readback, executes `ResizeBuffers` to 800x600 plus 5 additional frames, writes a 921,615-byte PPM frame capture, and exits 0.
+- **External `vkd3d-proton` `d3d12.exe` conformance (pure Rust `mt4-dxbc` and `mt4-dxil`, `irconv=no`, zero Apple binaries, zero LLVM, zero Rosetta 2, `--jobs 4 --timeout 35`)**:
+  - **Core suite (53 tests, `--suite core`)**: 50 PASS, 0 FAIL, 3 SKIP, 0 CRASH, 0 TIMEOUT (50 of 50 runnable tests pass, or 100.0%, in 58.1 s). Passes include compute-lowered StreamOutput (`SOSetTargets` in `test_execute_indirect_state`), GPU-driven `SetPredication` (`test_execute_indirect_state_predication`: 1,572 of 1,572), `ExecuteIndirect` (direct, indirect count clamping, multi-dispatch, indirect root constants, indirect root descriptors, and indirect VBO offsets), all non-skipped Enhanced Barrier tests, sparse MRT, RTV/DSV/UAV clears, and compute CBV and `RWBuffer` workloads. The 3 skips require unadvertised tiers (`ExecuteIndirect` Tier 1.1 and `ID3D12Device12` castable formats).
+  - **Full non-stress suite (587 tests, `--suite all`)**: 308 PASS, 133 FAIL, 140 SKIP, 4 CRASH, 2 TIMEOUT (308 of 447 runnable tests pass, or 68.9%, in 122.0 s; up 101 passes from Wave 4's 207-pass baseline, with timeouts cut from 65 to 2). This total includes 42 pure-Rust DXIL and SM6 passes (up from 28), covering `test_shader_instructions_dxil`, `test_atomic_instructions_dxil`, `test_bindless_cbv_dxil`, `test_bindless_srv_dxil`, `test_bindless_uav_dxil`, `test_bindless_uav_counter_dxil`, `test_bindless_samplers_dxil`, `test_dual_source_blending_dxil`, `test_face_culling_dxil`, `test_instance_id_dxil`, `test_shader_sm64_packed`, `test_shader_sm66_wave_size`, `test_fp16_rounding_behavior_sm62`, `test_derivative_hoisting_dxil`, `test_memory_model_uav_coherence_thread_group_dxil`, and `test_render_a8_dxil`. All 4 `CRASH` entries are upstream `vkd3d-proton` guest test bugs (3 tests omit `return;` after `skip(); destroy_test_context();`, and `test_clear_unordered_access_view_buffer` reads `BUFFER_SIZE / format_size` `uint32_t` values past a `BUFFER_SIZE`-byte readback buffer on 8-bit and 16-bit formats); `d3d12-mt4` has 0 crashes.
 
 ### Metal 4 vs Metal 3 benchmark (`mt4-bench`)
 
@@ -76,11 +82,14 @@ Run with an optional user-supplied Apple Metal Shader Converter (`libmetalirconv
 MT4_IRCONVERTER_PATH=/path/to/libmetalirconverter.dylib cargo test --workspace
 ```
 
-Run the standalone Metal 4 GPU examples and the A/B benchmark:
+Run the standalone Metal 4 GPU examples, shader CLIs, and A/B benchmark:
 
 ```bash
 cargo run -p mt4-hal --example hello_compute
 cargo run -p mt4-hal --example parallel_encode
+cargo run -p mt4-hal --example triangle_render -- --ppm /tmp/triangle.ppm
+cargo run -p mt4-dxbc --bin dxbc2msl -- shader.dxbc --inspect --json
+cargo run -p mt4-dxil --bin dxil2msl -- shader.dxil -o shader.msl
 cargo run --release -p mt4-bench -- --runs 7 --warmup 2 --passes 64 --threads 4 --size 128
 ```
 
@@ -134,7 +143,8 @@ You can also pass `MT4_WINE_DIR`, `VKD3D_D3D12_EXE`, `MT4_IRCONVERTER_PATH`, and
 - **Wave 2 (completed)**: Standalone Metal 4 Rust crates (`mt4-sys`, `mt4-hal`, `mt4-bench`) validated under `MTL_DEBUG_LAYER=1`, plus unbounded Z3 SMT proofs (`verification/mt4_ir_z3.py`) and bounded operational oracle (`crates/mt4-ir/tests/formal_oracle.rs`) uncovering and fixing 12 soundness defects in `mt4-ir`.
 - **Wave 3 (completed)**: Pure-Rust, zero-LLVM, `#![forbid(unsafe_code)]` DXBC SM4.0, SM5.0, and SM5.1 to MSL 4 translator (`crates/mt4-dxbc`) matching Apple's converter pass-for-pass (48 of 50 core) without Rosetta 2.
 - **Wave 4 (completed)**: Pure-Rust, zero-LLVM, `#![forbid(unsafe_code)]` DXIL SM6.0 through SM6.6 to MSL 4 compiler (`crates/mt4-dxil`), GPU-driven `SetPredication` (49 of 50 core, 98.0%), 64-parameter bindless root signatures, UAV counters, hardware SRV swizzle, sparse MRT, texture UAV atomics, 207 of 587 non-stress `vkd3d-proton` passes (+60 over baseline, 0 regressions, 0 crashes), 16 of 16 Z3 SMT theorems, and CI plus OSS documentation.
-- **Next**: StreamOutput (`SOSetTargets`), DXIL geometry, tessellation, and mesh stages, `ID3D12Device12` castable formats, and real-game bring-up.
+- **Wave 5 (completed)**: Compute-lowered StreamOutput (`SOSetTargets`) reaching 50 of 50 runnable `vkd3d-proton` core passes (100.0%), live 3D windowed `IDXGISwapChain3` sample (`pe/samples/d3d12_cube.c`), full 587-test sweep lifted to 308 passes (+101 over Wave 4, timeouts cut from 65 to 2, 42 pure-Rust DXIL/SM6 passes), Metal 4 `MTLBufferLayoutStrideDynamic`, dual-source blending, cross-domain queue barrier splitting, standalone `dxbc2msl` and `dxil2msl` CLIs, `mt4-hal` `triangle_render` example, warning-free rustdoc, and full `MTL_DEBUG_LAYER=1` workspace test pass (88 of 88).
+- **Next**: DXIL geometry, tessellation, and mesh stages, `ID3D12Device12` castable formats, and real-game bring-up.
 
 ## License
 

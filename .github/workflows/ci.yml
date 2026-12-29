@@ -29,9 +29,11 @@ jobs:
             exit 1
           fi
 
-      - name: Run pure-Rust crates clippy and tests (no Metal 4 GPU required)
+      - name: Run pure-Rust crates clippy, rustdoc, and tests (no Metal 4 GPU required)
         run: |
           cargo clippy -p mt4-wire -p mt4-ir -p mt4-dxbc -p mt4-dxil --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p mt4-wire -p mt4-ir -p mt4-dxbc -p mt4-dxil
+          cargo test --doc -p mt4-wire -p mt4-ir -p mt4-dxbc -p mt4-dxil
           cargo test -p mt4-wire -p mt4-ir -p mt4-dxbc -p mt4-dxil
 
       - name: Verify wire.h matches mt4-wire generator
@@ -57,19 +59,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Workspace clippy with warnings denied
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace clippy and rustdoc with warnings denied
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
+          cargo test --doc --workspace
 
-      - name: Workspace GPU tests (pure Rust, zero Apple shader converter)
-        run: cargo test --workspace
-
-      - name: Metal debug layer validation on HAL and benchmark crates
-        run: MTL_DEBUG_LAYER=1 cargo test -p mt4-sys -p mt4-hal -p mt4-bench
+      - name: Workspace GPU tests under Metal debug layer (pure Rust, zero Apple shader converter)
+        run: MTL_DEBUG_LAYER=1 cargo test --workspace
 
       - name: Verify standalone mt4-hal GPU examples
         run: |
-          cargo run -p mt4-hal --example hello_compute
-          cargo run -p mt4-hal --example parallel_encode
+          MTL_DEBUG_LAYER=1 cargo run -p mt4-hal --example hello_compute
+          MTL_DEBUG_LAYER=1 cargo run -p mt4-hal --example parallel_encode
+          MTL_DEBUG_LAYER=1 cargo run -p mt4-hal --example triangle_render -- --ppm /tmp/mt4_ci_triangle.ppm
+          rm -f /tmp/mt4_ci_triangle.ppm
 
       - name: Verify mt4-ir formal proofs and operational oracle
         run: |

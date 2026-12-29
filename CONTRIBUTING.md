@@ -29,8 +29,8 @@ Run the full workspace test suite and Metal validation layer checks:
 
 ```bash
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-MTL_DEBUG_LAYER=1 cargo test -p mt4-sys -p mt4-hal -p mt4-bench
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
+MTL_DEBUG_LAYER=1 cargo test --workspace
 cargo test -p mt4-ir --test formal_oracle
 ```
 

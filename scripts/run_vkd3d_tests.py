@@ -3,6 +3,7 @@
 
 import argparse
 import concurrent.futures
+import fcntl
 import json
 import os
 import re
@@ -184,7 +185,68 @@ def main() -> int:
     parser.add_argument("--jobs", type=int, default=1, help="Parallel Wine prefix shards (default: 1)")
     parser.add_argument("--json-out", default=None, help="Optional path to save full JSON report")
     parser.add_argument("--verbose", action="store_true", help="Print full test stdout/stderr")
+    parser.add_argument(
+        "--via",
+        choices=["direct", "auto", "tmux", "ghostty", "terminal"],
+        default=os.environ.get("MT4_VKD3D_VIA", "direct"),
+        help="Execution route: direct (in-process) or detached via run_via_terminal.py (default: direct or MT4_VKD3D_VIA)",
+    )
+    parser.add_argument(
+        "--tmux-session",
+        default=os.environ.get("MT4_TMUX_SESSION", "mt4-wine"),
+        help="Target tmux session when --via is tmux or auto (default: mt4-wine)",
+    )
+    parser.add_argument(
+        "--reuse-clone",
+        default=os.environ.get("MT4_WINE_CLONE_DIR", ""),
+        help="Optional stable directory to reuse the APFS-cloned Wine tree across runs (or set MT4_WINE_CLONE_DIR)",
+    )
     args = parser.parse_args()
+
+    if args.via != "direct":
+        offload_script = Path(__file__).resolve().parent / "run_via_terminal.py"
+        child_cmd = [
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--via",
+            "direct",
+            "--vkd3d-exe",
+            str(Path(args.vkd3d_exe).resolve()),
+            "--wine-src",
+            str(Path(args.wine_src).resolve()) if args.wine_src else "",
+            "--suite",
+            args.suite,
+            "--timeout",
+            str(args.timeout),
+            "--limit",
+            str(args.limit),
+            "--jobs",
+            str(args.jobs),
+        ]
+        if args.filter:
+            child_cmd.extend(["--filter", args.filter])
+        if args.json_out:
+            child_cmd.extend(["--json-out", str(Path(args.json_out).resolve())])
+        if args.verbose:
+            child_cmd.append("--verbose")
+        if args.reuse_clone:
+            child_cmd.extend(["--reuse-clone", str(Path(args.reuse_clone).resolve())])
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(offload_script),
+                "--backend",
+                args.via,
+                "--tmux-session",
+                args.tmux_session,
+                "--cwd",
+                str(repo_root()),
+                "--",
+                *child_cmd,
+            ],
+            check=False,
+        )
+        return res.returncode
 
     vkd3d_exe = Path(args.vkd3d_exe).resolve()
     if not vkd3d_exe.is_file():
@@ -207,18 +269,52 @@ def main() -> int:
         return 2
 
     jobs = max(1, args.jobs)
-    wine_app = Path(args.wine_src) / "lib/wine/aarch64-unix/wine.app"
+    wine_src_resolved = Path(args.wine_src).resolve()
+    wine_app = wine_src_resolved / "lib/wine/aarch64-unix/wine.app"
     tmp_dir = Path(tempfile.mkdtemp(prefix="d3d12-mt4-vkd3d-"))
-    wine_bin = tmp_dir / "wine/bin/wine"
-    wineserver_bin = tmp_dir / "wine/bin/wineserver"
     prefix_dir = tmp_dir / "prefix"
     shard_prefixes: list[Path] = []
+    clone_lock_fh = None
+
+    if args.reuse_clone:
+        reuse_root = Path(args.reuse_clone).resolve()
+        reuse_root.mkdir(parents=True, exist_ok=True)
+        wine_tree = reuse_root / "wine"
+        meta_path = reuse_root / ".mt4_clone_meta.json"
+        lock_path = reuse_root / ".mt4_clone.lock"
+        clone_lock_fh = open(lock_path, "w", encoding="utf-8")
+    else:
+        wine_tree = tmp_dir / "wine"
+        meta_path = None
+
+    wine_bin = wine_tree / "bin/wine"
+    wineserver_bin = wine_tree / "bin/wineserver"
 
     try:
-        subprocess.run(["cp", "-Rcp", args.wine_src, str(tmp_dir / "wine")], check=True)
-        for dll in ("d3d12.dll", "dxgi.dll", "d3d12mt4.dll"):
-            shutil.copy2(pe_win / dll, tmp_dir / "wine/lib/wine/aarch64-windows" / dll)
-        shutil.copy2(pe_unix / "d3d12mt4.so", tmp_dir / "wine/lib/wine/aarch64-unix/d3d12mt4.so")
+        if args.reuse_clone and clone_lock_fh is not None and meta_path is not None:
+            fcntl.flock(clone_lock_fh, fcntl.LOCK_EX)
+            src_mtime = wine_app.stat().st_mtime_ns if wine_app.exists() else wine_src_resolved.stat().st_mtime_ns
+            expected_meta = {"wine_src": str(wine_src_resolved), "src_mtime_ns": src_mtime}
+            cur_meta = None
+            if meta_path.is_file():
+                try:
+                    cur_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    cur_meta = None
+            if cur_meta != expected_meta or not wine_bin.is_file():
+                if wine_tree.exists():
+                    shutil.rmtree(wine_tree)
+                subprocess.run(["cp", "-Rcp", str(wine_src_resolved), str(wine_tree)], check=True)
+                meta_path.write_text(json.dumps(expected_meta), encoding="utf-8")
+            for dll in ("d3d12.dll", "dxgi.dll", "d3d12mt4.dll"):
+                shutil.copy2(pe_win / dll, wine_tree / "lib/wine/aarch64-windows" / dll)
+            shutil.copy2(pe_unix / "d3d12mt4.so", wine_tree / "lib/wine/aarch64-unix/d3d12mt4.so")
+            fcntl.flock(clone_lock_fh, fcntl.LOCK_SH)
+        else:
+            subprocess.run(["cp", "-Rcp", str(wine_src_resolved), str(wine_tree)], check=True)
+            for dll in ("d3d12.dll", "dxgi.dll", "d3d12mt4.dll"):
+                shutil.copy2(pe_win / dll, wine_tree / "lib/wine/aarch64-windows" / dll)
+            shutil.copy2(pe_unix / "d3d12mt4.so", wine_tree / "lib/wine/aarch64-unix/d3d12mt4.so")
 
         irconv = find_default_irconv(tmp_dir)
         base_env = os.environ.copy()
@@ -229,7 +325,7 @@ def main() -> int:
             base_env["MT4_IRCONVERTER_PATH"] = irconv
 
         subprocess.run(
-            [str(tmp_dir / "wine/bin/wineboot"), "--init"],
+            [str(wine_tree / "bin/wineboot"), "--init"],
             env=base_env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -413,6 +509,11 @@ def main() -> int:
                     stderr=subprocess.DEVNULL,
                 )
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        if clone_lock_fh is not None:
+            try:
+                fcntl.flock(clone_lock_fh, fcntl.LOCK_UN)
+            finally:
+                clone_lock_fh.close()
 
 
 if __name__ == "__main__":

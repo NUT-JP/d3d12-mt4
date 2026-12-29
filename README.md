@@ -32,7 +32,8 @@ Apple `clang -fobjc-arc` compiles every Objective-C Metal 4 selector against the
 | `verification/mt4_ir_z3.py` | Unbounded Z3 SMT proof suite (`BitVec(32)`, `BitVec(64)`, `BitVec(128)`) with automated 68-constant parity checks against `crates/mt4-ir/src/barrier.rs` |
 | `.agents/skills/verify-mt4-ir` | Project-local formal verification skill pairing `verification/mt4_ir_z3.py` with the bounded operational GPU oracle (`crates/mt4-ir/tests/formal_oracle.rs`) |
 | `pe/` | ARM64EC PE COM shims (`d3d12.dll`, `dxgi.dll`, `d3d12mt4.dll`), `d3d12_smoke.exe`, and the live 3D SwapChain sample `pe/samples/d3d12_cube.c` (`d3d12_cube.exe`) |
-| `scripts/run_vkd3d_tests.py` | Parallel, isolated APFS-cloned Wine runner for external `vkd3d-proton` `d3d12.exe` conformance suites |
+| `scripts/run_vkd3d_tests.py` | Parallel, isolated APFS-cloned Wine runner for external `vkd3d-proton` `d3d12.exe` conformance suites (with optional `--via` detached terminal offloading and `--reuse-clone`) |
+| `scripts/run_via_terminal.py` | macOS detached command runner that offloads Wine workloads to a non-IDE `tmux` session, `Ghostty.app`, or `Terminal.app` while streaming output and exit codes |
 
 ## Current verification status
 
@@ -119,7 +120,21 @@ python3 scripts/run_vkd3d_tests.py \
   --vkd3d-exe /path/to/vkd3d-proton/build-tests/d3d12.exe
 ```
 
-You can also pass `MT4_WINE_DIR`, `VKD3D_D3D12_EXE`, `MT4_IRCONVERTER_PATH`, and `MT4_D3DMETAL_ZIP` through environment variables.
+When launching long Wine runs from an IDE on macOS, pass `--via auto` (or set `MT4_VKD3D_VIA=auto`) and `--reuse-clone` (or `MT4_WINE_CLONE_DIR`) to detach Wine under a non-IDE `tmux` session, `Ghostty.app`, or `Terminal.app` and reuse one stable APFS clone path across runs:
+
+```bash
+python3 scripts/run_vkd3d_tests.py \
+  --via auto \
+  --reuse-clone /tmp/d3d12-mt4-wine-cache \
+  --suite all \
+  --jobs 4 \
+  --wine-src /path/to/wine \
+  --vkd3d-exe /path/to/vkd3d-proton/build-tests/d3d12.exe
+```
+
+To avoid opening a temporary Ghostty window on each run, start a `tmux` session once from Ghostty or Terminal (`tmux new-session -d -s mt4-wine`). `--via auto` detects that session, verifies its server does not descend from an IDE, and runs workloads inside an ephemeral `tmux` window. You can also wrap any other Wine command directly with `python3 scripts/run_via_terminal.py -- <command>`.
+
+You can also pass `MT4_WINE_DIR`, `VKD3D_D3D12_EXE`, `MT4_IRCONVERTER_PATH`, `MT4_D3DMETAL_ZIP`, `MT4_VKD3D_VIA`, `MT4_TMUX_SESSION`, and `MT4_WINE_CLONE_DIR` through environment variables.
 
 ## Shader translation and clean-room boundary
 

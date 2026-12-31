@@ -685,7 +685,6 @@ static HRESULT STDMETHODCALLTYPE res_map(
     ID3D12Resource *iface, UINT subresource, const D3D12_RANGE *read_range, void **data) {
     Mt4D3D12Resource *self = (Mt4D3D12Resource *)iface;
     (void)read_range;
-    if (data) *data = NULL;
     if (self->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && subresource != 0) {
         return E_INVALIDARG;
     }
@@ -3345,12 +3344,76 @@ static HRESULT STDMETHODCALLTYPE dev_create_command_allocator(
     return hr;
 }
 
+static UINT extract_gs_expected_topology_type(const void *bc, SIZE_T len) {
+    if (!bc || len < 32) return 0u;
+    const uint8_t *bytes = (const uint8_t *)bc;
+    if (memcmp(bytes, "DXBC", 4) != 0) return 0u;
+    uint32_t chunk_cnt = 0;
+    memcpy(&chunk_cnt, bytes + 28, 4);
+    for (uint32_t i = 0; i < chunk_cnt; ++i) {
+        if (32 + (SIZE_T)(i + 1) * 4 > len) break;
+        uint32_t coff = 0;
+        memcpy(&coff, bytes + 32 + i * 4, 4);
+        if ((SIZE_T)coff + 8 > len) continue;
+        if (memcmp(bytes + coff, "SHDR", 4) != 0 && memcmp(bytes + coff, "SHEX", 4) != 0) {
+            continue;
+        }
+        uint32_t csz = 0;
+        memcpy(&csz, bytes + coff + 4, 4);
+        if (csz < 8 || (SIZE_T)coff + 8 + csz > len) return 0u;
+        const uint8_t *pay = bytes + coff + 8;
+        uint32_t num_words = csz / 4;
+        uint32_t declared = 0;
+        memcpy(&declared, pay + 4, 4);
+        if (declared < 2 || declared > num_words) declared = num_words;
+        uint32_t pc = 2;
+        while (pc < declared) {
+            uint32_t tok = 0;
+            memcpy(&tok, pay + pc * 4, 4);
+            uint32_t op = tok & 0x7ffu;
+            if (op == 53u /* CUSTOMDATA */) {
+                if (pc + 1 >= declared) break;
+                uint32_t cd_len = 0;
+                memcpy(&cd_len, pay + (pc + 1) * 4, 4);
+                if (cd_len < 2 || pc + cd_len > declared) break;
+                pc += cd_len;
+                continue;
+            }
+            uint32_t ilen = (tok >> 24) & 0x7fu;
+            if (ilen == 0 || pc + ilen > declared) break;
+            if (op == 93u /* DCL_INPUT_PRIMITIVE */) {
+                uint32_t prim = (tok >> 11) & 0x3fu;
+                if (prim == 1u) return (UINT)D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
+                if (prim == 2u || prim == 6u) return (UINT)D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
+                if (prim == 3u || prim == 7u) return (UINT)D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                if (prim >= 8u && prim <= 39u) return (UINT)D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH;
+                return 0u;
+            }
+            pc += ilen;
+        }
+        return 0u;
+    }
+    return 0u;
+}
+
 static HRESULT STDMETHODCALLTYPE dev_create_gfx_pso(
     ID3D12Device10 *iface, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **ppv) {
     Mt4D3D12Device *self = (Mt4D3D12Device *)iface;
     if (!desc || !ppv) return E_INVALIDARG;
     *ppv = NULL;
     if (desc->NodeMask > 1u || desc->NumRenderTargets > 8u) return E_INVALIDARG;
+    {
+        BOOL has_ds = desc->DS.pShaderBytecode && desc->DS.BytecodeLength > 0;
+        BOOL has_gs = desc->GS.pShaderBytecode && desc->GS.BytecodeLength > 0;
+        if (has_gs && !has_ds &&
+            desc->PrimitiveTopologyType != D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED) {
+            UINT expected = extract_gs_expected_topology_type(
+                desc->GS.pShaderBytecode, desc->GS.BytecodeLength);
+            if (expected != 0u && expected != (UINT)desc->PrimitiveTopologyType) {
+                return E_INVALIDARG;
+            }
+        }
+    }
     for (UINT i = desc->NumRenderTargets; i < 8u; ++i) {
         if (desc->RTVFormats[i] != DXGI_FORMAT_UNKNOWN) return E_INVALIDARG;
     }
@@ -4320,8 +4383,7 @@ static HRESULT STDMETHODCALLTYPE dev_create_root_signature(
     ID3D12Device10 *iface, UINT node_mask, const void *blob, SIZE_T blob_len,
     REFIID riid, void **ppv) {
     Mt4D3D12Device *self = (Mt4D3D12Device *)iface;
-    if (!ppv) return E_INVALIDARG;
-    *ppv = NULL;
+    if (ppv) *ppv = NULL;
     if (node_mask > 1u || !blob || blob_len == 0) return E_INVALIDARG;
     Mt4UnixCreateRootSignatureArgs args;
     args.device = self->handle;
@@ -4331,6 +4393,10 @@ static HRESULT STDMETHODCALLTYPE dev_create_root_signature(
     args.out_rs = 0;
     HRESULT hr = mt4_call_unix(MT4_UNIX_CREATE_ROOT_SIGNATURE, &args);
     if (FAILED(hr)) return hr;
+    if (!ppv) {
+        mt4_destroy_handle(args.out_rs, MT4_OBJ_ROOT_SIGNATURE);
+        return S_FALSE;
+    }
 
     Mt4D3D12RootSignature *rs = (Mt4D3D12RootSignature *)calloc(1, sizeof(Mt4D3D12RootSignature));
     if (!rs) {
@@ -4986,6 +5052,12 @@ static HRESULT STDMETHODCALLTYPE dev_create_committed_resource(
         desc->Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR) {
         return E_INVALIDARG;
     }
+    if ((heap_flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH) != 0 &&
+        (heap_props->Type != D3D12_HEAP_TYPE_CUSTOM ||
+         heap_props->CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_WRITE_BACK ||
+         heap_props->MemoryPoolPreference != D3D12_MEMORY_POOL_L0)) {
+        return E_INVALIDARG;
+    }
 
     Mt4UnixCreateCommittedResourceArgs args;
     memset(&args, 0, sizeof(args));
@@ -5635,6 +5707,9 @@ static HRESULT STDMETHODCALLTYPE dev_create_pipeline_state_stream(
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS:
             case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS: {
                 const D3D12_SHADER_BYTECODE *bc = (const D3D12_SHADER_BYTECODE *)val;
+                if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS) gfx.DS = *bc;
+                else if (type == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS) gfx.HS = *bc;
+                else gfx.GS = *bc;
                 if (bc->pShaderBytecode && bc->BytecodeLength > 0) {
                     has_gfx_entry = TRUE;
                     has_gfx_shader = TRUE;
@@ -6688,15 +6763,16 @@ static HRESULT parse_root_signature_blob(
 
     if (rts_sz < 24) return E_INVALIDARG;
     uint32_t ver = read_u32_le(rts + 0);
-    if (ver != 1u && ver != 2u) return E_INVALIDARG;
+    if (ver != 1u && ver != 2u && ver != 3u) return E_INVALIDARG;
     uint32_t num_params = read_u32_le(rts + 4);
     uint32_t params_off = read_u32_le(rts + 8);
     uint32_t num_samplers = read_u32_le(rts + 12);
     uint32_t samplers_off = read_u32_le(rts + 16);
     uint32_t flags = read_u32_le(rts + 20);
+    SIZE_T sampler_stride = (ver >= 3u) ? 56 : 52;
 
     if ((SIZE_T)params_off + (SIZE_T)num_params * 12 > rts_sz) return E_INVALIDARG;
-    if ((SIZE_T)samplers_off + (SIZE_T)num_samplers * 52 > rts_sz) return E_INVALIDARG;
+    if ((SIZE_T)samplers_off + (SIZE_T)num_samplers * sampler_stride > rts_sz) return E_INVALIDARG;
 
     Mt4RsDeserStorage *st = (Mt4RsDeserStorage *)calloc(1, sizeof(Mt4RsDeserStorage));
     if (!st) return E_OUTOFMEMORY;
@@ -6756,13 +6832,13 @@ static HRESULT parse_root_signature_blob(
                     uint32_t nd = read_u32_le(rp + 4);
                     uint32_t breg = read_u32_le(rp + 8);
                     uint32_t rspc = read_u32_le(rp + 12);
-                    uint32_t rflg = (ver == 2u)
+                    uint32_t rflg = (ver >= 2u)
                         ? read_u32_le(rp + 16)
                         : ((rt == (uint32_t)D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER)
                             ? (uint32_t)D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
                             : (uint32_t)(D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE |
                                          D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE));
-                    uint32_t off = read_u32_le(rp + (ver == 2u ? 20 : 16));
+                    uint32_t off = read_u32_le(rp + (ver >= 2u ? 20 : 16));
                     st->ranges0[i][r].RangeType = (D3D12_DESCRIPTOR_RANGE_TYPE)rt;
                     st->ranges0[i][r].NumDescriptors = nd;
                     st->ranges0[i][r].BaseShaderRegister = breg;
@@ -6790,11 +6866,11 @@ static HRESULT parse_root_signature_blob(
             st->params0[i].Constants.Num32BitValues = nval;
             st->params1[i].Constants = st->params0[i].Constants;
         } else {
-            SIZE_T dsz = (ver == 2u) ? 12 : 8;
+            SIZE_T dsz = (ver >= 2u) ? 12 : 8;
             if ((SIZE_T)doff + dsz > rts_sz) { rs_storage_release(st); return E_INVALIDARG; }
             uint32_t sreg = read_u32_le(rts + doff + 0);
             uint32_t rspc = read_u32_le(rts + doff + 4);
-            uint32_t dflg = (ver == 2u)
+            uint32_t dflg = (ver >= 2u)
                 ? read_u32_le(rts + doff + 8)
                 : (uint32_t)D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
             st->params0[i].Descriptor.ShaderRegister = sreg;
@@ -6806,7 +6882,7 @@ static HRESULT parse_root_signature_blob(
     }
 
     for (UINT i = 0; i < num_samplers; ++i) {
-        const uint8_t *sp = rts + samplers_off + (SIZE_T)i * 52;
+        const uint8_t *sp = rts + samplers_off + (SIZE_T)i * sampler_stride;
         D3D12_STATIC_SAMPLER_DESC *d = &st->samplers[i];
         d->Filter = (D3D12_FILTER)read_u32_le(sp + 0);
         d->AddressU = (D3D12_TEXTURE_ADDRESS_MODE)read_u32_le(sp + 4);

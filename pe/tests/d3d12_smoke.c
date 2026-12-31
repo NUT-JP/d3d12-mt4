@@ -956,11 +956,12 @@ int main(void) {
             }
         }
 
-        /* F1.5: Map(subresource=1) on buffer must return E_INVALIDARG and clear *ppData */
+        /* F1.5: Map(subresource=1) on buffer must return E_INVALIDARG and preserve *ppData */
         {
-            void *sub1_ptr = (void *)(uintptr_t)0xDEADBEEFull;
+            void *sentinel = (void *)(uintptr_t)0xDEADBEEFull;
+            void *sub1_ptr = sentinel;
             HRESULT map_sub1_hr = ID3D12Resource_Map(vb_res, 1, NULL, &sub1_ptr);
-            if (map_sub1_hr != E_INVALIDARG || sub1_ptr != NULL) {
+            if (map_sub1_hr != E_INVALIDARG || sub1_ptr != sentinel) {
                 fprintf(stderr, "FAIL F1.5 Map(subresource=1) on buffer got hr=0x%08lx ptr=%p\n",
                         (unsigned long)map_sub1_hr, sub1_ptr);
                 return 1;

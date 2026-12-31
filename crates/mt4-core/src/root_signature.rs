@@ -102,6 +102,20 @@ impl ArgumentTableSlotPlan {
 
         let mut total_dword_cost: u32 = 0;
         let mut root_params = Vec::with_capacity(layout.params.len());
+        let mut reg_intervals: Vec<(RootDescriptorType, u32, u32, u64, u64)> = Vec::new();
+        let mut record_interval =
+            |kind: RootDescriptorType, space: u32, vis: u32, lo: u64, hi: u64| -> Mt4Result<()> {
+                let conflict = reg_intervals.iter().any(|&(k, sp, v, l, h)| {
+                    k == kind && sp == space && (v == 0 || vis == 0 || v == vis) && l <= hi && lo <= h
+                });
+                if conflict {
+                    return Err(Mt4Error::InvalidArg(format!(
+                        "overlapping shader register ranges in root signature ({kind:?} space {space} [{lo}..={hi}])"
+                    )));
+                }
+                reg_intervals.push((kind, space, vis, lo, hi));
+                Ok(())
+            };
 
         for (idx, param) in layout.params.iter().enumerate() {
             let param_index = idx as u32;
@@ -114,6 +128,18 @@ impl ArgumentTableSlotPlan {
                     num_32bit_values,
                     visibility,
                 } => {
+                    if *visibility > 7 {
+                        return Err(Mt4Error::InvalidArg(format!(
+                            "invalid shader visibility {visibility}"
+                        )));
+                    }
+                    record_interval(
+                        RootDescriptorType::Cbv,
+                        *register_space,
+                        *visibility,
+                        *shader_register as u64,
+                        *shader_register as u64,
+                    )?;
                     total_dword_cost = total_dword_cost
                         .checked_add(*num_32bit_values)
                         .ok_or_else(|| {
@@ -137,11 +163,23 @@ impl ArgumentTableSlotPlan {
                     flags,
                     visibility,
                 } => {
+                    if *visibility > 7 {
+                        return Err(Mt4Error::InvalidArg(format!(
+                            "invalid shader visibility {visibility}"
+                        )));
+                    }
                     if *kind == RootDescriptorType::Sampler {
                         return Err(Mt4Error::InvalidArg(
                             "root descriptor cannot have Sampler type".into(),
                         ));
                     }
+                    record_interval(
+                        *kind,
+                        *register_space,
+                        *visibility,
+                        *shader_register as u64,
+                        *shader_register as u64,
+                    )?;
                     total_dword_cost = total_dword_cost.checked_add(2).ok_or_else(|| {
                         Mt4Error::InvalidArg("root signature DWORD cost overflow".into())
                     })?;
@@ -158,6 +196,11 @@ impl ArgumentTableSlotPlan {
                     });
                 }
                 RootParameter::DescriptorTable { ranges, visibility } => {
+                    if *visibility > 7 {
+                        return Err(Mt4Error::InvalidArg(format!(
+                            "invalid shader visibility {visibility}"
+                        )));
+                    }
                     total_dword_cost = total_dword_cost.checked_add(1).ok_or_else(|| {
                         Mt4Error::InvalidArg("root signature DWORD cost overflow".into())
                     })?;
@@ -184,6 +227,29 @@ impl ArgumentTableSlotPlan {
                             ));
                         }
                         let is_unbounded = r.num_descriptors == u32::MAX;
+                        if is_unbounded {
+                            if r.base_shader_register == u32::MAX {
+                                return Err(Mt4Error::InvalidArg(
+                                    "unbounded descriptor range cannot start at u32::MAX".into(),
+                                ));
+                            }
+                        } else if r.base_shader_register.checked_add(r.num_descriptors).is_none() {
+                            return Err(Mt4Error::InvalidArg(
+                                "descriptor table shader register range overflow".into(),
+                            ));
+                        }
+                        let hi_reg = if is_unbounded {
+                            u64::MAX
+                        } else {
+                            (r.base_shader_register as u64) + (r.num_descriptors as u64) - 1
+                        };
+                        record_interval(
+                            r.range_type,
+                            r.register_space,
+                            *visibility,
+                            r.base_shader_register as u64,
+                            hi_reg,
+                        )?;
                         let offset_in_descriptors =
                             if r.offset_in_descriptors_from_table_start
                                 == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND
@@ -206,30 +272,9 @@ impl ArgumentTableSlotPlan {
                         }
 
                         let metal_slot_base = match r.range_type {
-                            RootDescriptorType::Srv | RootDescriptorType::Uav => {
-                                if !is_unbounded {
-                                    r.base_shader_register
-                                        .checked_add(r.num_descriptors)
-                                        .ok_or_else(|| {
-                                            Mt4Error::InvalidArg(
-                                                "texture register range overflow".into(),
-                                            )
-                                        })?;
-                                }
-                                r.base_shader_register
-                            }
-                            RootDescriptorType::Sampler => {
-                                if !is_unbounded {
-                                    r.base_shader_register
-                                        .checked_add(r.num_descriptors)
-                                        .ok_or_else(|| {
-                                            Mt4Error::InvalidArg(
-                                                "sampler register range overflow".into(),
-                                            )
-                                        })?;
-                                }
-                                r.base_shader_register
-                            }
+                            RootDescriptorType::Srv
+                            | RootDescriptorType::Uav
+                            | RootDescriptorType::Sampler => r.base_shader_register,
                             RootDescriptorType::Cbv => 0,
                         };
 
@@ -284,6 +329,13 @@ impl ArgumentTableSlotPlan {
                     ss.shader_register, ss.register_space
                 )));
             }
+            record_interval(
+                RootDescriptorType::Sampler,
+                ss.register_space,
+                ss.shader_visibility,
+                ss.shader_register as u64,
+                ss.shader_register as u64,
+            )?;
             seen_samplers.push((ss.shader_register, ss.register_space, ss.shader_visibility));
             static_samplers.push(StaticSamplerSlot {
                 shader_register: ss.shader_register,
@@ -503,11 +555,12 @@ pub fn parse_serialized_root_signature(blob: &[u8]) -> Mt4Result<RootSignatureLa
         return Err(Mt4Error::InvalidArg("RTS0 payload shorter than 24 bytes".into()));
     }
     let version = read_u32_at(rts, 0)?;
-    if version != 1 && version != 2 {
+    if version != 1 && version != 2 && version != 3 {
         return Err(Mt4Error::InvalidArg(format!(
             "unsupported root signature version {version}"
         )));
     }
+    let sampler_stride = if version >= 3 { 56 } else { 52 };
     let num_params = read_u32_at(rts, 4)? as usize;
     let params_offset = read_u32_at(rts, 8)? as usize;
     let num_static_samplers = read_u32_at(rts, 12)? as usize;
@@ -533,7 +586,7 @@ pub fn parse_serialized_root_signature(blob: &[u8]) -> Mt4Result<RootSignatureLa
 
     if num_static_samplers > 0 {
         let samplers_end = static_samplers_offset
-            .checked_add(num_static_samplers * 52)
+            .checked_add(num_static_samplers * sampler_stride)
             .ok_or_else(|| Mt4Error::InvalidArg("static samplers table overflow".into()))?;
         if static_samplers_offset < 24 || samplers_end > rts.len() {
             return Err(Mt4Error::InvalidArg(
@@ -627,7 +680,7 @@ pub fn parse_serialized_root_signature(blob: &[u8]) -> Mt4Result<RootSignatureLa
                 };
                 let shader_register = read_u32_at(rts, data_off)?;
                 let register_space = read_u32_at(rts, data_off + 4)?;
-                let dflags = if version == 2 {
+                let dflags = if version >= 2 {
                     read_u32_at(rts, data_off + 8)?
                 } else {
                     0
@@ -650,7 +703,7 @@ pub fn parse_serialized_root_signature(blob: &[u8]) -> Mt4Result<RootSignatureLa
 
     let mut static_samplers = Vec::with_capacity(num_static_samplers);
     for i in 0..num_static_samplers {
-        let so = static_samplers_offset + i * 52;
+        let so = static_samplers_offset + i * sampler_stride;
         static_samplers.push(StaticSamplerDesc {
             filter: read_u32_at(rts, so)?,
             addr_u: read_u32_at(rts, so + 4)?,
@@ -929,7 +982,7 @@ mod tests {
                     visibility: 0,
                 },
             ],
-            static_samplers: vec![sample_static_sampler(15, 0)],
+            static_samplers: vec![sample_static_sampler(15, 1)],
             flags: 0,
         };
 
@@ -1071,5 +1124,97 @@ mod tests {
             .flat_map(|v| v.to_le_bytes())
             .collect::<Vec<_>>();
         assert!(parse_serialized_root_signature(&bad_ver).is_err());
+    }
+
+    #[test]
+    fn register_overlap_validation_and_v1_2_static_sampler_parsing() {
+        // Overlapping CBV at b0 space 0 with overlapping visibility -> rejected
+        let overlap = RootSignatureLayout {
+            params: vec![
+                RootParameter::Constants32Bit {
+                    shader_register: 0,
+                    register_space: 0,
+                    num_32bit_values: 4,
+                    visibility: 0, // ALL
+                },
+                RootParameter::Descriptor {
+                    kind: RootDescriptorType::Cbv,
+                    shader_register: 0,
+                    register_space: 0,
+                    flags: 0,
+                    visibility: 1, // VERTEX
+                },
+            ],
+            static_samplers: Vec::new(),
+            flags: 0,
+        };
+        assert!(matches!(
+            ArgumentTableSlotPlan::from_layout(&overlap),
+            Err(Mt4Error::InvalidArg(_))
+        ));
+
+        // Same b0 space 0 with disjoint visibilities (VERTEX=1 vs PIXEL=5) -> allowed
+        let disjoint_vis = RootSignatureLayout {
+            params: vec![
+                RootParameter::Constants32Bit {
+                    shader_register: 0,
+                    register_space: 0,
+                    num_32bit_values: 4,
+                    visibility: 1,
+                },
+                RootParameter::Descriptor {
+                    kind: RootDescriptorType::Cbv,
+                    shader_register: 0,
+                    register_space: 0,
+                    flags: 0,
+                    visibility: 5,
+                },
+            ],
+            static_samplers: Vec::new(),
+            flags: 0,
+        };
+        assert!(ArgumentTableSlotPlan::from_layout(&disjoint_vis).is_ok());
+
+        // CBV register overflow (base=u32::MAX, count=2) -> rejected
+        let cbv_ovf = RootSignatureLayout {
+            params: vec![RootParameter::DescriptorTable {
+                ranges: vec![RootDescriptorRange {
+                    range_type: RootDescriptorType::Cbv,
+                    num_descriptors: 2,
+                    base_shader_register: u32::MAX,
+                    register_space: 0,
+                    offset_in_descriptors_from_table_start: 0,
+                    flags: 0,
+                }],
+                visibility: 0,
+            }],
+            static_samplers: Vec::new(),
+            flags: 0,
+        };
+        assert!(matches!(
+            ArgumentTableSlotPlan::from_layout(&cbv_ovf),
+            Err(Mt4Error::InvalidArg(_))
+        ));
+
+        // Minimal v1.2 (version=3) root signature with 1x 56-byte static sampler
+        let mut rts = Vec::new();
+        for w in [3u32, 0, 24, 1, 24, 0] {
+            rts.extend_from_slice(&w.to_le_bytes());
+        }
+        // 14 u32 words = 56 bytes (D3D12_STATIC_SAMPLER_DESC1)
+        let mut samp = [0u32; 14];
+        samp[5] = 1; // max_anisotropy
+        samp[10] = 3; // shader_register s3
+        samp[11] = 2; // register_space 2
+        samp[12] = 5; // PIXEL visibility
+        samp[13] = 0; // Flags
+        for w in samp {
+            rts.extend_from_slice(&w.to_le_bytes());
+        }
+        let parsed = parse_serialized_root_signature(&rts).expect("parse RS v1.2");
+        assert_eq!(parsed.static_samplers.len(), 1);
+        assert_eq!(parsed.static_samplers[0].shader_register, 3);
+        assert_eq!(parsed.static_samplers[0].register_space, 2);
+        assert_eq!(parsed.static_samplers[0].shader_visibility, 5);
     }
 }

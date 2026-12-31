@@ -649,3 +649,101 @@ fn reflect_disasm_and_standalone_cs_vs_ps_compile() {
     assert!(translate_dxbc_standalone(&cnt_blob).is_err());
     assert!(reflect_dxbc(&cnt_blob).expect("reflect counter CS").uavs[0].has_counter);
 }
+
+#[test]
+fn xorshift64_fuzz_no_panic_2000_cases() {
+    use mt4_dxbc::DxbcContainer;
+
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn fill(&mut self, buf: &mut [u8]) {
+            for b in buf.iter_mut() {
+                *b = (self.next() & 0xFF) as u8;
+            }
+        }
+    }
+
+    let mut rng = XorShift64(0xD3D1_2B0C_5AFE_C0DE);
+    let plan = RootBindingPlan::default();
+    let seed_cs = wrap_dxbc(&[(
+        b"SHEX",
+        &[0x0005_0050u32, 4, 104 | (2 << 24), 1]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<_>>(),
+    )]);
+
+    for i in 0..2_500usize {
+        let input: Vec<u8> = match i % 5 {
+            // Completely arbitrary bytes
+            0 => {
+                let len = (rng.next() as usize) % 256;
+                let mut v = vec![0u8; len];
+                rng.fill(&mut v);
+                v
+            }
+            // DXBC magic with randomized/truncated chunk table
+            1 => {
+                let len = 32 + ((rng.next() as usize) % 192);
+                let mut v = vec![0u8; len];
+                rng.fill(&mut v);
+                v[0..4].copy_from_slice(b"DXBC");
+                let num_chunks = (rng.next() % 12) as u32;
+                v[28..32].copy_from_slice(&num_chunks.to_le_bytes());
+                v
+            }
+            // Valid DXBC container wrapping random SM4/5 word stream
+            2 => {
+                let words = 2 + ((rng.next() as usize) % 48);
+                let mut shex = vec![0u32; words];
+                shex[0] = match rng.next() % 3 {
+                    0 => 0x0005_0050, // cs_5_0
+                    1 => 0x0001_0050, // vs_5_0
+                    _ => 0x0000_0050, // ps_5_0
+                };
+                shex[1] = words as u32;
+                for w in &mut shex[2..] {
+                    *w = (rng.next() & 0xFFFF_FFFF) as u32;
+                }
+                let bytes: Vec<u8> = shex.iter().flat_map(|w| w.to_le_bytes()).collect();
+                wrap_dxbc(&[(b"SHEX", &bytes)])
+            }
+            // Mutated seed DXBC container
+            3 => {
+                let mut v = seed_cs.clone();
+                let flips = 1 + ((rng.next() as usize) % 6);
+                for _ in 0..flips {
+                    let idx = (rng.next() as usize) % v.len();
+                    v[idx] ^= (rng.next() & 0xFF) as u8;
+                }
+                v
+            }
+            // Truncations of seed + random ISGN/OSGN
+            _ => {
+                let mut v = wrap_dxbc(&[(b"ISGN", &[0, 0, 0, 0]), (b"OSGN", &[0, 0, 0, 0]), (b"SHEX", &[0x50, 0, 5, 0, 2, 0, 0, 0])]);
+                let mutators = (rng.next() as usize) % 8;
+                for _ in 0..mutators {
+                    let idx = (rng.next() as usize) % v.len();
+                    v[idx] = (rng.next() & 0xFF) as u8;
+                }
+                let keep = (rng.next() as usize) % (v.len() + 1);
+                v.truncate(keep);
+                v
+            }
+        };
+
+        let _ = DxbcContainer::parse(&input);
+        let _ = disassemble_dxbc(&input);
+        let _ = reflect_dxbc(&input);
+        let _ = translate_dxbc_to_msl(&input, &plan);
+        let _ = translate_dxbc_standalone(&input);
+    }
+}

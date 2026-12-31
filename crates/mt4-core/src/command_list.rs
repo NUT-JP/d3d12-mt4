@@ -54,6 +54,7 @@ pub struct EncoderScratch {
     arg_tables: Vec<Mt4ArgumentTable>,
     arg_cursor: usize,
     scratch_buffers: Vec<Mt4Buffer>,
+    temp_buffers: Vec<Mt4Buffer>,
     scratch_cursor: usize,
     scratch_offset: usize,
 }
@@ -61,7 +62,7 @@ pub struct EncoderScratch {
 impl Drop for EncoderScratch {
     fn drop(&mut self) {
         let trackers = self.device.queue_trackers();
-        for buf in self.scratch_buffers.drain(..) {
+        for buf in self.scratch_buffers.drain(..).chain(self.temp_buffers.drain(..)) {
             let raw = buf.allocation_raw() as usize;
             if raw != 0 {
                 self.device
@@ -79,6 +80,7 @@ impl EncoderScratch {
             arg_tables: Vec::new(),
             arg_cursor: 0,
             scratch_buffers: Vec::new(),
+            temp_buffers: Vec::new(),
             scratch_cursor: 0,
             scratch_offset: 0,
         }
@@ -88,6 +90,17 @@ impl EncoderScratch {
         self.arg_cursor = 0;
         self.scratch_cursor = 0;
         self.scratch_offset = 0;
+        if !self.temp_buffers.is_empty() {
+            let trackers = self.device.queue_trackers();
+            for buf in self.temp_buffers.drain(..) {
+                let raw = buf.allocation_raw() as usize;
+                if raw != 0 {
+                    self.device
+                        .residency
+                        .retire_allocation(&trackers, raw, Box::new(buf));
+                }
+            }
+        }
     }
 
     fn alloc_bytes(&mut self, device: &DeviceState, bytes: &[u8]) -> Mt4Result<u64> {
@@ -178,7 +191,7 @@ impl EncoderScratch {
             .hal
             .new_buffer(len, Mt4ResourceOptions::STORAGE_MODE_PRIVATE)?;
         device.residency.add_allocation(&buf);
-        self.scratch_buffers.push(buf.clone());
+        self.temp_buffers.push(buf.clone());
         Ok(buf)
     }
 
@@ -775,8 +788,6 @@ impl CommandListState {
     /// scratch constant allocations only queue into `device.residency.add_allocation` (deferred commit
     /// happens at `CommandQueueState::execute_command_lists`).
     pub fn close(&self, chunks: &[&[u8]]) -> Mt4Result<()> {
-        let passes = compile_command_stream(chunks, self.device.as_ref())?;
-
         let mut guard = self.inner.lock().unwrap();
         if guard.phase != CmdListPhase::Recording {
             return Err(Mt4Error::InvalidArg(
@@ -784,11 +795,38 @@ impl CommandListState {
             ));
         }
 
-        let mut bundle = acquire_bundle(&self.device, &mut guard.pool)?;
+        // Per D3D12 spec, Close() always transitions a recording command list to Closed and
+        // releases the allocator's recording claim even when validation/encoding fails.
+        let compile_res = compile_command_stream(chunks, self.device.as_ref());
+        let passes = match compile_res {
+            Ok(p) => p,
+            Err(e) => {
+                guard.compiled_passes = None;
+                guard.active_bundle = None;
+                guard.phase = CmdListPhase::Closed;
+                guard.allocator.dec_open();
+                return Err(e.into());
+            }
+        };
+
+        let mut bundle = match acquire_bundle(&self.device, &mut guard.pool) {
+            Ok(b) => b,
+            Err(e) => {
+                guard.compiled_passes = None;
+                guard.active_bundle = None;
+                guard.phase = CmdListPhase::Closed;
+                guard.allocator.dec_open();
+                return Err(e);
+            }
+        };
         let encode_res =
             encode_passes_into_bundle(&self.device, &passes, &mut bundle, &guard.allocator);
         if let Err(e) = encode_res {
             guard.pool.push(bundle);
+            guard.compiled_passes = None;
+            guard.active_bundle = None;
+            guard.phase = CmdListPhase::Closed;
+            guard.allocator.dec_open();
             return Err(e);
         }
 
@@ -5573,5 +5611,86 @@ fragment float4 fs_solid(constant ColorConst &c [[buffer(0)]]) {
                 },
             )
             .is_ok());
+    }
+
+    #[test]
+    fn scratch_temp_buffer_isolation_close_error_releases_allocator_and_write_watch_rejected() {
+        use crate::heap::{HeapState, D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH};
+        use crate::resource::{
+            ResourceState, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+            D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DIMENSION_BUFFER,
+        };
+        use mt4_wire::{UnixCreateCommittedResourceArgs, UnixCreateHeapArgs};
+
+        let hal = Mt4Device::create_system_default().unwrap();
+        let tables = Arc::new(ObjectTables::new());
+        let device = Arc::new(DeviceState::new(hal.clone(), tables, None).unwrap());
+
+        // 1. EncoderScratch::alloc_temp_buffer must not pollute shared scratch_buffers.
+        let mut scratch = EncoderScratch::new(device.clone());
+        let _tmp = scratch.alloc_temp_buffer(&device, 1024).unwrap();
+        scratch.reset();
+        assert!(scratch.alloc_bytes(&device, &[1, 2, 3, 4]).is_ok());
+
+        // 2. CommandListState::close transitions Recording -> Closed and releases allocator even on error.
+        let alloc = Arc::new(CommandAllocatorState::new(device.clone(), 0).unwrap());
+        let list = CommandListState::new(device, 0, alloc.clone()).unwrap();
+        assert!(list.close(&[&[0xFFu8; 4]]).is_err());
+        assert_eq!(list.phase(), CmdListPhase::Closed);
+        assert!(alloc.reset().is_ok());
+        assert!(list.reset(alloc).is_ok());
+
+        // 3. D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH (0x200) rejected on DEFAULT/UPLOAD/READBACK.
+        for ht in [
+            D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_HEAP_TYPE_READBACK,
+        ] {
+            let h_err = HeapState::create(
+                &hal,
+                &UnixCreateHeapArgs {
+                    device: 0,
+                    size_in_bytes: 65536,
+                    alignment: 65536,
+                    heap_type: ht,
+                    heap_flags: D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH,
+                    cpu_page_property: 0,
+                    memory_pool: 0,
+                    out_heap: 0,
+                },
+            );
+            assert!(matches!(h_err, Err(Mt4Error::InvalidArg(_))));
+
+            let r_err = ResourceState::create_committed(
+                &hal,
+                &UnixCreateCommittedResourceArgs {
+                    device: 0,
+                    heap_type: ht,
+                    heap_flags: D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH,
+                    dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    resource_flags: 0,
+                    alignment: 0,
+                    width: 256,
+                    height: 1,
+                    depth_or_array_size: 1,
+                    mip_levels: 1,
+                    format: 0,
+                    sample_count: 1,
+                    sample_quality: 0,
+                    layout: 1,
+                    initial_state: 0,
+                    has_clear_value: 0,
+                    clear_format: 0,
+                    clear_depth: 0.0,
+                    clear_color: [0.0; 4],
+                    clear_stencil: 0,
+                    _pad: [0; 7],
+                    out_resource: 0,
+                    out_gpu_va: 0,
+                    out_cpu_ptr: 0,
+                },
+            );
+            assert!(matches!(r_err, Err(Mt4Error::InvalidArg(_))));
+        }
     }
 }

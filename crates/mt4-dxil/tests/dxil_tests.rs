@@ -261,3 +261,73 @@ fn reflect_ir_and_standalone_cs_u0_dxil_compile() {
     #[cfg(target_os = "macos")]
     assert_metal31_compiles("dxil_cs_u0_standalone", &st.translation.msl_source);
 }
+
+#[test]
+fn xorshift64_fuzz_no_panic_2000_cases() {
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn fill(&mut self, buf: &mut [u8]) {
+            for b in buf.iter_mut() {
+                *b = (self.next() & 0xFF) as u8;
+            }
+        }
+    }
+
+    let seed = include_bytes!("../../mt4-shader/tests/fixtures/cs_u0.dxil");
+    let mut rng = XorShift64(0xD3D1_2D11_9988_7766);
+    let plan = RootBindingPlan::default();
+
+    for i in 0..2_500usize {
+        let input: Vec<u8> = match i % 4 {
+            // Completely arbitrary bytes
+            0 => {
+                let len = (rng.next() as usize) % 256;
+                let mut v = vec![0u8; len];
+                rng.fill(&mut v);
+                v
+            }
+            // Raw LLVM bitcode header with random bitstream payload
+            1 => {
+                let len = 4 + ((rng.next() as usize) % 192);
+                let mut v = vec![0u8; len];
+                rng.fill(&mut v);
+                v[0..4].copy_from_slice(b"BC\xC0\xDE");
+                v
+            }
+            // Single- to multi-byte mutations of real SM6.0 cs_u0.dxil fixture
+            2 => {
+                let mut v = seed.to_vec();
+                let flips = 1 + ((rng.next() as usize) % 8);
+                for _ in 0..flips {
+                    let idx = (rng.next() as usize) % v.len();
+                    v[idx] ^= (rng.next() & 0xFF) as u8;
+                }
+                v
+            }
+            // Random truncations of real DXIL fixture (occasionally mutated)
+            _ => {
+                let mut v = seed.to_vec();
+                let keep = (rng.next() as usize) % (v.len() + 1);
+                v.truncate(keep);
+                if !v.is_empty() && (rng.next() & 1) == 0 {
+                    let idx = (rng.next() as usize) % v.len();
+                    v[idx] = (rng.next() & 0xFF) as u8;
+                }
+                v
+            }
+        };
+
+        let _ = reflect_dxil(&input);
+        let _ = format_dxil_ir(&input);
+        let _ = translate_dxil_to_msl(&input, &plan);
+        let _ = translate_dxil_standalone(&input);
+    }
+}

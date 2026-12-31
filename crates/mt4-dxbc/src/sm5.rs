@@ -959,13 +959,24 @@ impl Sm5Program {
                 }
                 DCL_TEMPS => {
                     let mut pos = 0;
-                    prog.temp_count = read_word(body, &mut pos, "dcl_temps count")?;
+                    let count = read_word(body, &mut pos, "dcl_temps count")?;
+                    if count > 4096 {
+                        return Err(DxbcError::DecodeError(format!(
+                            "dcl_temps count {count} exceeds SM5 limit 4096"
+                        )));
+                    }
+                    prog.temp_count = count;
                 }
                 DCL_INDEXABLE_TEMP => {
                     let mut pos = 0;
                     let index = read_word(body, &mut pos, "dcl_indexableTemp idx")?;
                     let vec4_count = read_word(body, &mut pos, "dcl_indexableTemp size")?;
                     let num_components = read_word(body, &mut pos, "dcl_indexableTemp comps")?;
+                    if vec4_count > 65_536 || num_components > 4 {
+                        return Err(DxbcError::DecodeError(format!(
+                            "dcl_indexableTemp size {vec4_count}x{num_components} exceeds limits"
+                        )));
+                    }
                     prog.indexable_temps.push(IndexableTempDecl {
                         index,
                         vec4_count,
@@ -1042,6 +1053,11 @@ impl Sm5Program {
                     let op = decode_operand(body, &mut pos)?;
                     let index = op_imm_idx(&op, 0)?;
                     let byte_size = read_word(body, &mut pos, "dcl_tgsm_raw size")?;
+                    if byte_size > 1_048_576 {
+                        return Err(DxbcError::DecodeError(format!(
+                            "dcl_tgsm_raw size {byte_size} exceeds limit 1048576"
+                        )));
+                    }
                     prog.tgsms.push(TgsmDecl {
                         index,
                         byte_size,
@@ -1058,6 +1074,11 @@ impl Sm5Program {
                     let byte_size = byte_stride
                         .checked_mul(struct_count)
                         .ok_or_else(|| DxbcError::DecodeError("TGSM size overflow".into()))?;
+                    if byte_size > 1_048_576 {
+                        return Err(DxbcError::DecodeError(format!(
+                            "dcl_tgsm_structured size {byte_size} exceeds limit 1048576"
+                        )));
+                    }
                     prog.tgsms.push(TgsmDecl {
                         index,
                         byte_size,

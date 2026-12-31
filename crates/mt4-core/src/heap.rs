@@ -16,6 +16,7 @@ pub const D3D12_HEAP_FLAG_DENY_BUFFERS: u32 = 0x4;
 pub const D3D12_HEAP_FLAG_ALLOW_DISPLAY: u32 = 0x8;
 pub const D3D12_HEAP_FLAG_DENY_RT_DS_TEXTURES: u32 = 0x40;
 pub const D3D12_HEAP_FLAG_DENY_NON_RT_DS_TEXTURES: u32 = 0x80;
+pub const D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH: u32 = 0x200;
 
 pub const D3D12_CPU_PAGE_PROPERTY_UNKNOWN: u32 = 0;
 pub const D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE: u32 = 1;
@@ -48,6 +49,16 @@ impl HeapState {
         if (args.heap_flags & D3D12_HEAP_FLAG_ALLOW_DISPLAY) != 0 {
             return Err(Mt4Error::InvalidArg(
                 "CreateHeap does not support D3D12_HEAP_FLAG_ALLOW_DISPLAY".into(),
+            ));
+        }
+        if (args.heap_flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH) != 0
+            && (args.heap_type != D3D12_HEAP_TYPE_CUSTOM
+                || args.cpu_page_property != D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+                || args.memory_pool != 1)
+        {
+            return Err(Mt4Error::InvalidArg(
+                "D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH is only valid on CUSTOM WRITE_BACK L0 heaps"
+                    .into(),
             ));
         }
         let all_deny = D3D12_HEAP_FLAG_DENY_BUFFERS

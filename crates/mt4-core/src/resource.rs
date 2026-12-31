@@ -32,7 +32,7 @@ pub const D3D12_RESOURCE_DIMENSION_TEXTURE1D: u32 = 2;
 pub const D3D12_RESOURCE_DIMENSION_TEXTURE2D: u32 = 3;
 pub const D3D12_RESOURCE_DIMENSION_TEXTURE3D: u32 = 4;
 
-pub const D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH: u32 = 0x100;
+pub const D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH: u32 = 0x200;
 
 pub const D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET: u32 = 0x1;
 pub const D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: u32 = 0x2;
@@ -261,10 +261,11 @@ impl ResourceState {
             }
         };
         if (args.heap_flags & D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH) != 0
-            && args.heap_type == D3D12_HEAP_TYPE_DEFAULT
+            && args.heap_type != D3D12_HEAP_TYPE_CUSTOM
         {
             return Err(Mt4Error::InvalidArg(
-                "D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH is not valid on DEFAULT heap".into(),
+                "D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH is only valid on CUSTOM WRITE_BACK L0 heaps"
+                    .into(),
             ));
         }
         validate_initial_state(args.heap_type, args.resource_flags, args.initial_state)?;

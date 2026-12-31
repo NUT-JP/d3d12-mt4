@@ -33,6 +33,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bitstream;
+pub(crate) mod cfg;
 pub mod dxil;
 pub mod ir;
 pub mod msl;

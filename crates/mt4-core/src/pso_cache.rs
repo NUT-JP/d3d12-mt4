@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 use mt4_hal::{
     Mt4Archive, Mt4Compiler, Mt4ComputePipeline, Mt4DepthStencilState, Mt4Device, Mt4Library,
@@ -32,6 +32,70 @@ use crate::dxgi_format::{
 };
 use crate::root_signature::RootSignatureState;
 use crate::status::{Mt4Error, Mt4Result};
+
+fn maybe_dump_shader(bytes: &[u8]) {
+    static DUMP_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let Some(dir) = DUMP_DIR.get_or_init(|| {
+        std::env::var_os("MT4_DUMP_SHADERS_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|p| {
+                let path = PathBuf::from(p);
+                let _ = std::fs::create_dir_all(&path);
+                path
+            })
+    }) else {
+        return;
+    };
+    if bytes.len() < 8 {
+        return;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let ext = if bytes.starts_with(b"BC\xc0\xde") || is_dxil_container(bytes) {
+        "dxil"
+    } else if bytes.starts_with(b"DXBC") {
+        "dxbc"
+    } else {
+        "bin"
+    };
+    let final_path = dir.join(format!("{hash:016x}.{ext}"));
+    if final_path.exists() {
+        return;
+    }
+    let tmp_path = dir.join(format!("{hash:016x}.{ext}.tmp.{}", std::process::id()));
+    if let Ok(mut f) = std::fs::File::create(&tmp_path) {
+        if f.write_all(bytes).is_ok() && f.flush().is_ok() {
+            let _ = std::fs::rename(&tmp_path, &final_path);
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+}
+
+fn is_dxil_container(bytes: &[u8]) -> bool {
+    if bytes.len() < 32 || &bytes[0..4] != b"DXBC" {
+        return false;
+    }
+    let chunk_count =
+        u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]) as usize;
+    for i in 0..chunk_count.min(64) {
+        let off_pos = 32 + i * 4;
+        let Some(slice) = bytes.get(off_pos..off_pos + 4) else {
+            break;
+        };
+        let chunk_off =
+            u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]) as usize;
+        if let Some(fcc) = bytes.get(chunk_off..chunk_off + 4) {
+            if fcc == b"DXIL" || fcc == b"ILDB" {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// Maximum number of newly compiled PSOs accumulated before rotating to a new
 /// immutable `shard_<id>.mt4archive` file.
@@ -437,6 +501,7 @@ impl PsoCache {
         cs_bytes: &[u8],
         _args: &UnixCreateComputePipelineStateArgs,
     ) -> Mt4Result<Arc<PipelineState>> {
+        maybe_dump_shader(cs_bytes);
         let translated = self.translator.translate_blob(cs_bytes, &root_sig.layout)?;
         if cs_bytes.starts_with(b"DXBC")
             && translated.msl_source.is_some()
@@ -629,6 +694,7 @@ impl PsoCache {
             None
         };
 
+        maybe_dump_shader(vs_bytes);
         let vs_tr = self.translator.translate_graphics_vs_with_so(
             vs_bytes,
             &root_sig.layout,
@@ -701,6 +767,7 @@ impl PsoCache {
         };
         let ps_tr = match ps_bytes {
             Some(b) if !b.is_empty() => {
+                maybe_dump_shader(b);
                 let p = self.translator.translate_graphics_ps(
                     b,
                     &root_sig.layout,

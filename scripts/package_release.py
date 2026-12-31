@@ -215,7 +215,7 @@ def main() -> int:
         default=os.environ.get("MT4_WINE_DIR", str(default_yaagl_wine)),
     )
     parser.add_argument("--out-dir", default=str(root / "dist"))
-    parser.add_argument("--version", default="v0.2.0")
+    parser.add_argument("--version", default="v0.3.0")
     parser.add_argument("--smoke-test", action="store_true")
     args = parser.parse_args()
 

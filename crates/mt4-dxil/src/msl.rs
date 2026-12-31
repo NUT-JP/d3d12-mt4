@@ -9,6 +9,7 @@
 use core::fmt::Write as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use crate::cfg::{self, LoopAfter, Region};
 use crate::dxil::{
     DxilCompType, DxilInterpMode, DxilProgram, DxilResource, DxilResourceClass, DxilResourceShape,
     DxilSemanticKind, DxilSigElement,
@@ -77,6 +78,9 @@ enum BindingLoc {
         offset_in_descriptors: u32,
         base_register: u32,
     },
+    DirectHeap {
+        index_vid: usize,
+    },
     StaticSampler {
         metal_slot: u32,
     },
@@ -118,6 +122,11 @@ fn build_standalone_dxil_bindings(
                 r.name, r.space
             )));
         }
+    }
+    if prog.stage == ShaderStage::Vertex && !prog.uavs.is_empty() {
+        return Err(DxilError::EmitError(
+            "writable UAV resources in non-void vertex shader are unsupported in standalone MSL mode; use mt4-bindless mode".into(),
+        ));
     }
 
     // Track createHandle calls for dynamic index checks & depth-compare usage.
@@ -248,6 +257,11 @@ fn build_standalone_dxil_bindings(
     cbs.dedup_by_key(|(k, _)| *k);
     for (RegKey(space, reg), cb_size) in cbs {
         let name = format!("cb_s{space}_b{reg}");
+        if buf_slot > 30 {
+            return Err(DxilError::EmitError(
+                "standalone MSL exceeds Metal's 31 buffer binding slots (0..=30); use mt4-bindless mode".into(),
+            ));
+        }
         let idx = buf_slot;
         buf_slot += 1;
         params.push(format!("const device uchar* {name} [[buffer({idx})]]"));
@@ -287,6 +301,11 @@ fn build_standalone_dxil_bindings(
     srv_bufs.sort();
     srv_bufs.dedup();
     for RegKey(space, reg) in srv_bufs {
+        if buf_slot > 30 {
+            return Err(DxilError::EmitError(
+                "standalone MSL exceeds Metal's 31 buffer binding slots (0..=30); use mt4-bindless mode".into(),
+            ));
+        }
         let name = format!("srv_s{space}_t{reg}");
         let idx = buf_slot;
         buf_slot += 1;
@@ -327,6 +346,11 @@ fn build_standalone_dxil_bindings(
     uav_bufs.sort();
     uav_bufs.dedup();
     for RegKey(space, reg) in uav_bufs {
+        if buf_slot > 30 {
+            return Err(DxilError::EmitError(
+                "standalone MSL exceeds Metal's 31 buffer binding slots (0..=30); use mt4-bindless mode".into(),
+            ));
+        }
         let name = format!("uav_s{space}_u{reg}");
         let idx = buf_slot;
         buf_slot += 1;
@@ -435,6 +459,7 @@ struct HandleInfo {
     space: u32,
     lower_bound: u32,
     index_vid: Option<usize>,
+    from_heap: Option<(usize, bool)>,
     shape: DxilResourceShape,
     comp_type: DxilCompType,
     struct_stride: u32,
@@ -589,6 +614,8 @@ pub fn emit_msl(
         uses_sample_id: false,
         uses_cov: false,
         uses_precise_math: false,
+        uses_res_heap: false,
+        uses_samp_heap: false,
     };
 
     let (entry_point, so_entry_point, stage_in_attributes) = em.emit_module()?;
@@ -642,6 +669,8 @@ pub fn emit_msl_standalone(
         uses_sample_id: false,
         uses_cov: false,
         uses_precise_math: false,
+        uses_res_heap: false,
+        uses_samp_heap: false,
     };
 
     let (entry_point, so_entry_point, stage_in_attributes) = em.emit_module()?;
@@ -688,6 +717,8 @@ struct Emitter<'a> {
     uses_sample_id: bool,
     uses_cov: bool,
     uses_precise_math: bool,
+    uses_res_heap: bool,
+    uses_samp_heap: bool,
 }
 
 fn lane_char(lane: u32) -> char {
@@ -807,6 +838,104 @@ fn msl_texture_type(
         }
     };
     Ok(format!("{kind}<{elem}, {access}>"))
+}
+
+fn collect_cfg_succs(body: &crate::ir::FunctionBody) -> Vec<Vec<usize>> {
+    body.blocks
+        .iter()
+        .map(|bb| {
+            let mut out = Vec::new();
+            for inst in &bb.instructions {
+                match &inst.kind {
+                    InstKind::Br { target } if !out.contains(target) => {
+                        out.push(*target);
+                    }
+                    InstKind::CondBr {
+                        true_bb, false_bb, ..
+                    } => {
+                        if !out.contains(true_bb) {
+                            out.push(*true_bb);
+                        }
+                        if !out.contains(false_bb) {
+                            out.push(*false_bb);
+                        }
+                    }
+                    InstKind::Switch {
+                        default_bb, cases, ..
+                    } => {
+                        if !out.contains(default_bb) {
+                            out.push(*default_bb);
+                        }
+                        for &(_, t) in cases {
+                            if !out.contains(&t) {
+                                out.push(t);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+fn region_entry(r: &Region) -> Option<usize> {
+    match r {
+        Region::Block { bb, .. } => Some(*bb),
+        Region::Loop { header, .. } => Some(*header),
+        Region::Dispatch { entry, .. } => Some(*entry),
+    }
+}
+
+#[derive(Clone, Debug)]
+enum EdgeAction {
+    Continue,
+    Break {
+        var: Option<String>,
+        run_flag: Option<String>,
+    },
+    Fall {
+        var: Option<String>,
+    },
+    DispatchJump {
+        var: String,
+    },
+    Inline,
+    FallbackReturn,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CfgEnv {
+    actions: HashMap<usize, EdgeAction>,
+}
+
+impl CfgEnv {
+    fn new() -> Self {
+        Self::default()
+    }
+    fn set_continue(&mut self, target: usize) {
+        self.actions.insert(target, EdgeAction::Continue);
+    }
+    fn set_break(&mut self, target: usize, var: Option<String>, run_flag: Option<String>) {
+        self.actions
+            .insert(target, EdgeAction::Break { var, run_flag });
+    }
+    fn set_fall(&mut self, target: usize, var: Option<String>) {
+        self.actions.insert(target, EdgeAction::Fall { var });
+    }
+    fn set_dispatch(&mut self, target: usize, var: String) {
+        self.actions.insert(target, EdgeAction::DispatchJump { var });
+    }
+    fn set_inline(&mut self, target: usize) {
+        self.actions.insert(target, EdgeAction::Inline);
+    }
+    fn edge_action(&self, target: usize) -> EdgeAction {
+        self.actions
+            .get(&target)
+            .cloned()
+            .unwrap_or(EdgeAction::FallbackReturn)
+    }
 }
 
 fn is_handle_or_meta_struct(ty: &LlvmType) -> bool {
@@ -1033,6 +1162,18 @@ impl<'a> Emitter<'a> {
                                         90 => self.uses_sample_id = true,
                                         91 => self.uses_cov = true,
                                         46 | 162 => self.uses_precise_math = true,
+                                        218 => {
+                                            let is_samp = args
+                                                .get(2)
+                                                .and_then(|&a| self.const_u64(a))
+                                                .unwrap_or(0)
+                                                != 0;
+                                            if is_samp {
+                                                self.uses_samp_heap = true;
+                                            } else {
+                                                self.uses_res_heap = true;
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -1611,6 +1752,12 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             }
             return;
         }
+        if self.uses_res_heap {
+            params.push("const device Mt4BufDescEntry* _mt4_res_heap [[buffer(0)]]".to_string());
+        }
+        if self.uses_samp_heap {
+            params.push("const device Mt4BufDescEntry* _mt4_samp_heap [[buffer(1)]]".to_string());
+        }
         if self.has_root_args {
             params.push("constant Mt4RootArgs* root_args [[buffer(2)]]".to_string());
         }
@@ -1893,6 +2040,12 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         self.out.push_str("}\n");
 
         let mut fn_params = Vec::new();
+        if self.uses_res_heap {
+            fn_params.push("const device Mt4BufDescEntry* _mt4_res_heap [[buffer(0)]]".to_string());
+        }
+        if self.uses_samp_heap {
+            fn_params.push("const device Mt4BufDescEntry* _mt4_samp_heap [[buffer(1)]]".to_string());
+        }
         if self.has_root_args {
             fn_params.push("constant Mt4RootArgs* root_args [[buffer(2)]]".to_string());
         }
@@ -2372,6 +2525,14 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             return Ok(());
         }
 
+        let succs = collect_cfg_succs(body);
+        if let Some(root) = cfg::structurize(&succs) {
+            let mut next_id = 0usize;
+            let env = CfgEnv::new();
+            self.emit_cfg_region(&root, &env, &mut next_id)?;
+            return Ok(());
+        }
+
         self.line("uint _bb = 0u;");
         self.line("while (true) {");
         self.indent += 1;
@@ -2390,6 +2551,696 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         self.indent -= 1;
         self.line("}");
         Ok(())
+    }
+
+    fn emit_cfg_edge(
+        &mut self,
+        from_bb: usize,
+        target: usize,
+        env: &CfgEnv,
+    ) -> Result<(), DxilError> {
+        self.emit_phi_moves(from_bb, target)?;
+        match env.edge_action(target) {
+            EdgeAction::Continue => {
+                self.line("continue;");
+            }
+            EdgeAction::Break { var, run_flag } => {
+                if let Some(v) = var {
+                    self.line(&format!("{v} = {target}u;"));
+                }
+                if let Some(rf) = run_flag {
+                    self.line(&format!("{rf} = false;"));
+                }
+                self.line("break;");
+            }
+            EdgeAction::Fall { var } => {
+                if let Some(v) = var {
+                    self.line(&format!("{v} = {target}u;"));
+                }
+            }
+            EdgeAction::DispatchJump { var } => {
+                self.line(&format!("{var} = {target}u;"));
+            }
+            EdgeAction::Inline => {}
+            EdgeAction::FallbackReturn => {
+                let r = self.ret_stmt.clone();
+                self.line(&r);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_cfg_switch_term(
+        &mut self,
+        cur_bb: usize,
+        cond: usize,
+        default_bb: usize,
+        cases: &[(usize, usize)],
+        env: &CfgEnv,
+        next_id: &mut usize,
+    ) -> Result<(), DxilError> {
+        let c = self.eval_val_as_u32(cond)?;
+        let sw_id = *next_id;
+        *next_id += 1;
+        let sw_var = format!("_sw_{sw_id}");
+        let mut uniq_targets: Vec<usize> = Vec::new();
+        for &(_, t) in cases {
+            if !uniq_targets.contains(&t) {
+                uniq_targets.push(t);
+            }
+        }
+        if !uniq_targets.contains(&default_bb) {
+            uniq_targets.push(default_bb);
+        }
+        let needs_outer_dispatch = uniq_targets
+            .iter()
+            .any(|&t| matches!(env.edge_action(t), EdgeAction::Continue | EdgeAction::Break { .. }));
+        if needs_outer_dispatch {
+            self.line(&format!("uint {sw_var} = {default_bb}u;"));
+        }
+        self.line(&format!("switch ({c}) {{"));
+        for &(case_vid, target_bb) in cases {
+            let cv = self.const_u64(case_vid).unwrap_or(0) as u32;
+            self.line(&format!("case {cv}u: {{"));
+            self.indent += 1;
+            self.emit_phi_moves(cur_bb, target_bb)?;
+            if needs_outer_dispatch {
+                self.line(&format!("{sw_var} = {target_bb}u; break;"));
+            } else {
+                match env.edge_action(target_bb) {
+                    EdgeAction::Fall { var: Some(v) } => {
+                        self.line(&format!("{v} = {target_bb}u; break;"));
+                    }
+                    EdgeAction::DispatchJump { var } => {
+                        self.line(&format!("{var} = {target_bb}u; break;"));
+                    }
+                    EdgeAction::FallbackReturn => {
+                        let r = self.ret_stmt.clone();
+                        self.line(&r);
+                    }
+                    _ => {
+                        self.line("break;");
+                    }
+                }
+            }
+            self.indent -= 1;
+            self.line("}");
+        }
+        self.line("default: {");
+        self.indent += 1;
+        self.emit_phi_moves(cur_bb, default_bb)?;
+        if needs_outer_dispatch {
+            self.line(&format!("{sw_var} = {default_bb}u; break;"));
+        } else {
+            match env.edge_action(default_bb) {
+                EdgeAction::Fall { var: Some(v) } => {
+                    self.line(&format!("{v} = {default_bb}u; break;"));
+                }
+                EdgeAction::DispatchJump { var } => {
+                    self.line(&format!("{var} = {default_bb}u; break;"));
+                }
+                EdgeAction::FallbackReturn => {
+                    let r = self.ret_stmt.clone();
+                    self.line(&r);
+                }
+                _ => {
+                    self.line("break;");
+                }
+            }
+        }
+        self.indent -= 1;
+        self.line("}");
+        self.line("}");
+        if needs_outer_dispatch {
+            let mut first = true;
+            for &t in &uniq_targets {
+                let kw = if first { "if" } else { "else if" };
+                first = false;
+                self.line(&format!("{kw} ({sw_var} == {t}u) {{"));
+                self.indent += 1;
+                // Phi moves already ran inside switch cases; emit control transfer only.
+                match env.edge_action(t) {
+                    EdgeAction::Continue => self.line("continue;"),
+                    EdgeAction::Break { var, run_flag } => {
+                        if let Some(v) = var {
+                            self.line(&format!("{v} = {t}u;"));
+                        }
+                        if let Some(rf) = run_flag {
+                            self.line(&format!("{rf} = false;"));
+                        }
+                        self.line("break;");
+                    }
+                    EdgeAction::Fall { var: Some(v) } => self.line(&format!("{v} = {t}u;")),
+                    EdgeAction::DispatchJump { var } => self.line(&format!("{var} = {t}u;")),
+                    EdgeAction::FallbackReturn => {
+                        let r = self.ret_stmt.clone();
+                        self.line(&r);
+                    }
+                    EdgeAction::Fall { var: None } | EdgeAction::Inline => {}
+                }
+                self.indent -= 1;
+                self.line("}");
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_cfg_non_term(&mut self, bb_idx: usize) -> Result<Option<Inst>, DxilError> {
+        let insts = self.prog.entry_body().blocks[bb_idx].instructions.clone();
+        let mut term = None;
+        for inst in insts {
+            if matches!(
+                inst.kind,
+                InstKind::Br { .. }
+                    | InstKind::CondBr { .. }
+                    | InstKind::Switch { .. }
+                    | InstKind::Ret { .. }
+                    | InstKind::Unreachable
+            ) {
+                term = Some(inst);
+                break;
+            }
+            self.emit_inst(bb_idx, &inst)?;
+        }
+        Ok(term)
+    }
+
+    fn emit_cfg_after(
+        &mut self,
+        after: &LoopAfter,
+        exit_var: Option<&str>,
+        outer_env: &CfgEnv,
+        next_id: &mut usize,
+    ) -> Result<(), DxilError> {
+        match after {
+            LoopAfter::None => Ok(()),
+            LoopAfter::Single { target, region } => {
+                if let Some(r) = region {
+                    self.emit_cfg_region(r, outer_env, next_id)
+                } else {
+                    // Forward jump without re-running phi moves (already ran inside loop/dispatch).
+                    self.emit_cfg_jump_only(*target, outer_env)
+                }
+            }
+            LoopAfter::Switch {
+                arms,
+                shared,
+                shared_entries,
+            } => {
+                let ev = exit_var.unwrap_or("_ex_0");
+                let shared_var = if shared_entries.len() > 1 {
+                    let sid = *next_id;
+                    *next_id += 1;
+                    let sv = format!("_sh_{sid}");
+                    self.line(&format!("uint {sv} = 0u;"));
+                    Some(sv)
+                } else {
+                    None
+                };
+                let mut arm_env = outer_env.clone();
+                for &se in shared_entries {
+                    arm_env.set_fall(se, shared_var.clone());
+                }
+                // Track outer jumps to execute *after* switch (since `break`/`continue`
+                // inside `switch (ev)` would be captured by the switch or target the wrong stmt).
+                let has_outer_jumps = arms.iter().any(|&(ex, ref r)| {
+                    r.is_none()
+                        && !shared_entries.contains(&ex)
+                        && matches!(
+                            outer_env.edge_action(ex),
+                            EdgeAction::Continue | EdgeAction::Break { .. }
+                        )
+                });
+                self.line(&format!("switch ({ev}) {{"));
+                for (ex, region) in arms {
+                    self.line(&format!("case {ex}u: {{"));
+                    self.indent += 1;
+                    if let Some(r) = region {
+                        self.emit_cfg_region(r, &arm_env, next_id)?;
+                    } else if shared_entries.contains(ex) {
+                        if let Some(ref sv) = shared_var {
+                            self.line(&format!("{sv} = {ex}u;"));
+                        }
+                    } else if !has_outer_jumps {
+                        self.emit_cfg_jump_only(*ex, outer_env)?;
+                    }
+                    self.line("break;");
+                    self.indent -= 1;
+                    self.line("}");
+                }
+                self.line("}");
+                if has_outer_jumps {
+                    let mut first = true;
+                    for (ex, region) in arms {
+                        if region.is_none()
+                            && !shared_entries.contains(ex)
+                            && matches!(
+                                outer_env.edge_action(*ex),
+                                EdgeAction::Continue | EdgeAction::Break { .. }
+                            )
+                        {
+                            let kw = if first { "if" } else { "else if" };
+                            first = false;
+                            self.line(&format!("{kw} ({ev} == {ex}u) {{"));
+                            self.indent += 1;
+                            self.emit_cfg_jump_only(*ex, outer_env)?;
+                            self.indent -= 1;
+                            self.line("}");
+                        }
+                    }
+                }
+                if let Some(sr) = shared {
+                    if let Some(sv) = shared_var {
+                        self.emit_cfg_dispatch_with_var(sr, &sv, outer_env, next_id)?;
+                    } else {
+                        self.emit_cfg_region(sr, outer_env, next_id)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn emit_cfg_jump_only(&mut self, target: usize, env: &CfgEnv) -> Result<(), DxilError> {
+        match env.edge_action(target) {
+            EdgeAction::Continue => self.line("continue;"),
+            EdgeAction::Break { var, run_flag } => {
+                if let Some(v) = var {
+                    self.line(&format!("{v} = {target}u;"));
+                }
+                if let Some(rf) = run_flag {
+                    self.line(&format!("{rf} = false;"));
+                }
+                self.line("break;");
+            }
+            EdgeAction::Fall { var: Some(v) } => self.line(&format!("{v} = {target}u;")),
+            EdgeAction::DispatchJump { var } => self.line(&format!("{var} = {target}u;")),
+            EdgeAction::FallbackReturn => {
+                let r = self.ret_stmt.clone();
+                self.line(&r);
+            }
+            EdgeAction::Fall { var: None } | EdgeAction::Inline => {}
+        }
+        Ok(())
+    }
+
+    fn emit_cfg_dispatch_with_var(
+        &mut self,
+        region: &Region,
+        state_var: &str,
+        outer_env: &CfgEnv,
+        next_id: &mut usize,
+    ) -> Result<(), DxilError> {
+        let Region::Dispatch {
+            blocks,
+            exits,
+            after,
+            ..
+        } = region
+        else {
+            return self.emit_cfg_region(region, outer_env, next_id);
+        };
+        let did = *next_id;
+        *next_id += 1;
+        let run_flag = format!("_run_{did}");
+        let exit_var = if exits.len() > 1 {
+            let ev = format!("_dex_{did}");
+            self.line(&format!("uint {ev} = 0u;"));
+            Some(ev)
+        } else {
+            None
+        };
+        let mut inner_env = CfgEnv::new();
+        for &b in blocks {
+            inner_env.set_dispatch(b, state_var.to_string());
+        }
+        for &ex in exits {
+            inner_env.set_break(ex, exit_var.clone(), Some(run_flag.clone()));
+        }
+        self.line(&format!("bool {run_flag} = true;"));
+        self.line(&format!("while ({run_flag}) {{"));
+        self.indent += 1;
+        self.line(&format!("switch ({state_var}) {{"));
+        for &b in blocks {
+            self.line(&format!("case {b}u: {{"));
+            self.indent += 1;
+            if let Some(term) = self.emit_cfg_non_term(b)? {
+                match term.kind {
+                    InstKind::Br { target } => {
+                        self.emit_phi_moves(b, target)?;
+                        match inner_env.edge_action(target) {
+                            EdgeAction::DispatchJump { var } => {
+                                self.line(&format!("{var} = {target}u; break;"));
+                            }
+                            EdgeAction::Break { var, run_flag } => {
+                                if let Some(v) = var {
+                                    self.line(&format!("{v} = {target}u;"));
+                                }
+                                if let Some(rf) = run_flag {
+                                    self.line(&format!("{rf} = false;"));
+                                }
+                                self.line("break;");
+                            }
+                            _ => {
+                                let r = self.ret_stmt.clone();
+                                self.line(&r);
+                            }
+                        }
+                    }
+                    InstKind::CondBr {
+                        cond,
+                        true_bb,
+                        false_bb,
+                    } => {
+                        let c = self.eval_val(cond)?;
+                        self.line(&format!("if ({c}) {{"));
+                        self.indent += 1;
+                        self.emit_phi_moves(b, true_bb)?;
+                        self.emit_dispatch_arm(true_bb, &inner_env)?;
+                        self.indent -= 1;
+                        self.line("} else {");
+                        self.indent += 1;
+                        self.emit_phi_moves(b, false_bb)?;
+                        self.emit_dispatch_arm(false_bb, &inner_env)?;
+                        self.indent -= 1;
+                        self.line("}");
+                        self.line("break;");
+                    }
+                    InstKind::Switch {
+                        cond,
+                        default_bb,
+                        cases,
+                    } => {
+                        self.emit_cfg_switch_term(b, cond, default_bb, &cases, &inner_env, next_id)?;
+                        self.line("break;");
+                    }
+                    InstKind::Ret { .. } | InstKind::Unreachable => {
+                        let r = self.ret_stmt.clone();
+                        self.line(&r);
+                    }
+                    _ => {}
+                }
+            }
+            self.indent -= 1;
+            self.line("}");
+        }
+        self.line(&format!("default: {{ {run_flag} = false; break; }}"));
+        self.line("}");
+        self.indent -= 1;
+        self.line("}");
+        self.emit_cfg_after(after, exit_var.as_deref(), outer_env, next_id)
+    }
+
+    fn emit_dispatch_arm(&mut self, target: usize, env: &CfgEnv) -> Result<(), DxilError> {
+        match env.edge_action(target) {
+            EdgeAction::DispatchJump { var } => {
+                self.line(&format!("{var} = {target}u;"));
+            }
+            EdgeAction::Break { var, run_flag } => {
+                if let Some(v) = var {
+                    self.line(&format!("{v} = {target}u;"));
+                }
+                if let Some(rf) = run_flag {
+                    self.line(&format!("{rf} = false;"));
+                }
+            }
+            _ => {
+                let r = self.ret_stmt.clone();
+                self.line(&r);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_cfg_region(
+        &mut self,
+        region: &Region,
+        env: &CfgEnv,
+        next_id: &mut usize,
+    ) -> Result<(), DxilError> {
+        let mut cur = region;
+        loop {
+            match cur {
+                Region::Loop {
+                    header,
+                    body,
+                    exits,
+                    after,
+                } => {
+                    let lid = *next_id;
+                    *next_id += 1;
+                    let exit_var = if exits.len() > 1 {
+                        let ev = format!("_ex_{lid}");
+                        self.line(&format!("uint {ev} = 0u;"));
+                        Some(ev)
+                    } else {
+                        None
+                    };
+                    let mut loop_env = CfgEnv::new();
+                    loop_env.set_continue(*header);
+                    for &ex in exits {
+                        loop_env.set_break(ex, exit_var.clone(), None);
+                    }
+                    self.line("while (true) {");
+                    self.indent += 1;
+                    self.emit_cfg_region(body, &loop_env, next_id)?;
+                    self.indent -= 1;
+                    self.line("}");
+                    return self.emit_cfg_after(after, exit_var.as_deref(), env, next_id);
+                }
+                Region::Dispatch { entry, .. } => {
+                    let sid = *next_id;
+                    *next_id += 1;
+                    let state_var = format!("_s_{sid}");
+                    self.line(&format!("uint {state_var} = {entry}u;"));
+                    return self.emit_cfg_dispatch_with_var(cur, &state_var, env, next_id);
+                }
+                Region::Block { bb, branch, next } => {
+                    let Some(term) = self.emit_cfg_non_term(*bb)? else {
+                        if let Some(n) = next {
+                            cur = n;
+                            continue;
+                        }
+                        return Ok(());
+                    };
+                    if let Some(bp) = branch {
+                        // Structured 2-way CondBr branch with pre-split arm regions and optional merge.
+                        if let InstKind::CondBr {
+                            cond,
+                            true_bb,
+                            false_bb,
+                        } = term.kind
+                        {
+                            let c = self.eval_val(cond)?;
+                            let merge_var = if bp.merge_entries.len() > 1 {
+                                let mid = *next_id;
+                                *next_id += 1;
+                                let mv = format!("_m_{mid}");
+                                self.line(&format!("uint {mv} = 0u;"));
+                                Some(mv)
+                            } else {
+                                None
+                            };
+                            let mut arm_env = env.clone();
+                            for &me in &bp.merge_entries {
+                                arm_env.set_fall(me, merge_var.clone());
+                            }
+                            self.line(&format!("if ({c}) {{"));
+                            self.indent += 1;
+                            if let Some(tr) = &bp.true_region {
+                                self.emit_phi_moves(*bb, true_bb)?;
+                                self.emit_cfg_region(tr, &arm_env, next_id)?;
+                            } else {
+                                self.emit_cfg_edge(*bb, true_bb, &arm_env)?;
+                            }
+                            self.indent -= 1;
+                            self.line("} else {");
+                            self.indent += 1;
+                            if let Some(fr) = &bp.false_region {
+                                self.emit_phi_moves(*bb, false_bb)?;
+                                self.emit_cfg_region(fr, &arm_env, next_id)?;
+                            } else {
+                                self.emit_cfg_edge(*bb, false_bb, &arm_env)?;
+                            }
+                            self.indent -= 1;
+                            self.line("}");
+                            if let Some(mr) = &bp.merge_region {
+                                if let Some(mv) = merge_var {
+                                    return self.emit_cfg_dispatch_with_var(mr, &mv, env, next_id);
+                                }
+                                cur = mr;
+                                continue;
+                            }
+                            return Ok(());
+                        }
+                    }
+
+                    // Check if `next` is a `Dispatch` triggered directly by this block's terminator.
+                    if let Some(n) = next.as_deref() {
+                        if let Region::Dispatch { blocks, .. } = n {
+                            let sid = *next_id;
+                            *next_id += 1;
+                            let state_var = format!("_s_{sid}");
+                            self.line(&format!("uint {state_var} = 0u;"));
+                            let mut term_env = env.clone();
+                            for &b in blocks {
+                                term_env.set_dispatch(b, state_var.clone());
+                            }
+                            match term.kind {
+                                InstKind::Br { target } => {
+                                    self.emit_cfg_edge(*bb, target, &term_env)?;
+                                }
+                                InstKind::CondBr {
+                                    cond,
+                                    true_bb,
+                                    false_bb,
+                                } => {
+                                    let c = self.eval_val(cond)?;
+                                    let t_in = blocks.contains(&true_bb);
+                                    let f_in = blocks.contains(&false_bb);
+                                    if t_in && f_in {
+                                        self.line(&format!("if ({c}) {{"));
+                                        self.indent += 1;
+                                        self.emit_cfg_edge(*bb, true_bb, &term_env)?;
+                                        self.indent -= 1;
+                                        self.line("} else {");
+                                        self.indent += 1;
+                                        self.emit_cfg_edge(*bb, false_bb, &term_env)?;
+                                        self.indent -= 1;
+                                        self.line("}");
+                                    } else if !t_in && f_in {
+                                        self.line(&format!("if ({c}) {{"));
+                                        self.indent += 1;
+                                        self.emit_cfg_edge(*bb, true_bb, env)?;
+                                        self.indent -= 1;
+                                        self.line("}");
+                                        self.emit_cfg_edge(*bb, false_bb, &term_env)?;
+                                    } else if t_in && !f_in {
+                                        self.line(&format!("if (!({c})) {{"));
+                                        self.indent += 1;
+                                        self.emit_cfg_edge(*bb, false_bb, env)?;
+                                        self.indent -= 1;
+                                        self.line("}");
+                                        self.emit_cfg_edge(*bb, true_bb, &term_env)?;
+                                    } else {
+                                        self.line(&format!("if ({c}) {{"));
+                                        self.indent += 1;
+                                        self.emit_cfg_edge(*bb, true_bb, env)?;
+                                        self.indent -= 1;
+                                        self.line("} else {");
+                                        self.indent += 1;
+                                        self.emit_cfg_edge(*bb, false_bb, env)?;
+                                        self.indent -= 1;
+                                        self.line("}");
+                                    }
+                                }
+                                InstKind::Switch {
+                                    cond,
+                                    default_bb,
+                                    cases,
+                                } => {
+                                    self.emit_cfg_switch_term(
+                                        *bb,
+                                        cond,
+                                        default_bb,
+                                        &cases,
+                                        &term_env,
+                                        next_id,
+                                    )?;
+                                }
+                                InstKind::Ret { .. } | InstKind::Unreachable => {
+                                    let r = self.ret_stmt.clone();
+                                    self.line(&r);
+                                }
+                                _ => {}
+                            }
+                            return self.emit_cfg_dispatch_with_var(n, &state_var, env, next_id);
+                        }
+                    }
+
+                    // Normal single-inline continuation (`Br`, single-exit `CondBr`, `Ret`, `Switch`).
+                    match term.kind {
+                        InstKind::Br { target } => {
+                            if let Some(n) = next {
+                                self.emit_phi_moves(*bb, target)?;
+                                cur = n;
+                                continue;
+                            }
+                            return self.emit_cfg_edge(*bb, target, env);
+                        }
+                        InstKind::CondBr {
+                            cond,
+                            true_bb,
+                            false_bb,
+                        } => {
+                            let c = self.eval_val(cond)?;
+                            if let Some(n) = next {
+                                let inline_tgt = region_entry(n);
+                                if true_bb == false_bb && inline_tgt == Some(true_bb) {
+                                    self.emit_phi_moves(*bb, true_bb)?;
+                                    cur = n;
+                                    continue;
+                                } else if inline_tgt == Some(false_bb) {
+                                    self.line(&format!("if ({c}) {{"));
+                                    self.indent += 1;
+                                    self.emit_cfg_edge(*bb, true_bb, env)?;
+                                    self.indent -= 1;
+                                    self.line("}");
+                                    self.emit_phi_moves(*bb, false_bb)?;
+                                    cur = n;
+                                    continue;
+                                } else if inline_tgt == Some(true_bb) {
+                                    self.line(&format!("if (!({c})) {{"));
+                                    self.indent += 1;
+                                    self.emit_cfg_edge(*bb, false_bb, env)?;
+                                    self.indent -= 1;
+                                    self.line("}");
+                                    self.emit_phi_moves(*bb, true_bb)?;
+                                    cur = n;
+                                    continue;
+                                }
+                            }
+                            self.line(&format!("if ({c}) {{"));
+                            self.indent += 1;
+                            self.emit_cfg_edge(*bb, true_bb, env)?;
+                            self.indent -= 1;
+                            self.line("} else {");
+                            self.indent += 1;
+                            self.emit_cfg_edge(*bb, false_bb, env)?;
+                            self.indent -= 1;
+                            self.line("}");
+                            return Ok(());
+                        }
+                        InstKind::Switch {
+                            cond,
+                            default_bb,
+                            cases,
+                        } => {
+                            if let Some(n) = next {
+                                if let Some(inline_tgt) = region_entry(n) {
+                                    let mut sw_env = env.clone();
+                                    sw_env.set_inline(inline_tgt);
+                                    self.emit_cfg_switch_term(
+                                        *bb, cond, default_bb, &cases, &sw_env, next_id,
+                                    )?;
+                                    cur = n;
+                                    continue;
+                                }
+                            }
+                            return self.emit_cfg_switch_term(
+                                *bb, cond, default_bb, &cases, env, next_id,
+                            );
+                        }
+                        InstKind::Ret { .. } | InstKind::Unreachable => {
+                            let r = self.ret_stmt.clone();
+                            self.line(&r);
+                            return Ok(());
+                        }
+                        _ => return Ok(()),
+                    }
+                }
+            }
+        }
     }
 
     fn emit_tgsm_decl(
@@ -2754,7 +3605,8 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 Ok(())
             }
             InstKind::Fence => {
-                self.line("threadgroup_barrier(mem_flags::mem_device_and_threadgroup);");
+                self.line("threadgroup_barrier(mem_flags::mem_device);");
+                self.line("threadgroup_barrier(mem_flags::mem_threadgroup);");
                 Ok(())
             }
             InstKind::Call { callee, args } => self.emit_call(inst, *callee, args),
@@ -3081,11 +3933,45 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                         space,
                         lower_bound: lower,
                         index_vid,
+                        from_heap: None,
                         shape: DxilResourceShape::RawBuffer,
                         comp_type: DxilCompType::U32,
                         struct_stride: 0,
                         cb_size_bytes: 0,
                     }
+                };
+                if let Some(v) = vid {
+                    self.handles.insert(v, info);
+                }
+                Ok(())
+            }
+            // CreateHandleFromHeap(op, index, samplerHeap, nonUniform) (SM6.6)
+            218 => {
+                if self.binding_model == MslBindingModel::Standalone {
+                    return Err(DxilError::UnsupportedOp(
+                        "SM6.6 direct heap indexing (createHandleFromHeap) requires mt4-bindless MSL mode".into(),
+                    ));
+                }
+                let index_vid = args.get(1).copied().unwrap_or(0);
+                let is_sampler = args.get(2).and_then(|&a| self.const_u64(a)).unwrap_or(0) != 0;
+                let info = HandleInfo {
+                    class: if is_sampler {
+                        DxilResourceClass::Sampler
+                    } else {
+                        DxilResourceClass::Srv
+                    },
+                    space: 0,
+                    lower_bound: 0,
+                    index_vid: Some(index_vid),
+                    from_heap: Some((index_vid, is_sampler)),
+                    shape: if is_sampler {
+                        DxilResourceShape::Invalid
+                    } else {
+                        DxilResourceShape::RawBuffer
+                    },
+                    comp_type: DxilCompType::U32,
+                    struct_stride: 0,
+                    cb_size_bytes: 0,
                 };
                 if let Some(v) = vid {
                     self.handles.insert(v, info);
@@ -3102,9 +3988,15 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                     if shape_u != 0 {
                         info.shape = DxilResourceShape::from_u32(shape_u);
                     }
-                    let is_uav = (w0 & (1 << 12)) != 0;
-                    if is_uav && info.class == DxilResourceClass::Srv {
-                        info.class = DxilResourceClass::Uav;
+                    if info.shape == DxilResourceShape::CBuffer {
+                        info.class = DxilResourceClass::Cbv;
+                    } else if info.shape == DxilResourceShape::Sampler {
+                        info.class = DxilResourceClass::Sampler;
+                    } else {
+                        let is_uav = (w0 & (1 << 12)) != 0;
+                        if is_uav && info.class == DxilResourceClass::Srv {
+                            info.class = DxilResourceClass::Uav;
+                        }
                     }
                     match info.shape {
                         DxilResourceShape::StructuredBuffer => {
@@ -3213,14 +4105,16 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 let uav_g = (mode & 2) != 0;
                 let uav_tg = (mode & 4) != 0;
                 let tgsm = (mode & 8) != 0;
-                let flags = match (uav_g || uav_tg, tgsm) {
-                    (true, true) => "mem_flags::mem_device_and_threadgroup",
-                    (true, false) => "mem_flags::mem_device",
-                    (false, true) => "mem_flags::mem_threadgroup",
-                    (false, false) => "mem_flags::mem_none",
-                };
                 if sync_tg || uav_g || uav_tg || tgsm {
-                    self.line(&format!("threadgroup_barrier({flags});"));
+                    match (uav_g || uav_tg, tgsm) {
+                        (true, true) => {
+                            self.line("threadgroup_barrier(mem_flags::mem_device);");
+                            self.line("threadgroup_barrier(mem_flags::mem_threadgroup);");
+                        }
+                        (true, false) => self.line("threadgroup_barrier(mem_flags::mem_device);"),
+                        (false, true) => self.line("threadgroup_barrier(mem_flags::mem_threadgroup);"),
+                        (false, false) => self.line("threadgroup_barrier(mem_flags::mem_none);"),
+                    }
                 }
                 Ok(())
             }
@@ -3814,6 +4708,14 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
             .get(&vid)
             .cloned()
             .ok_or_else(|| DxilError::EmitError(format!("untracked DXIL resource handle v{vid}")))?;
+        if let Some((index_vid, _is_sampler)) = info.from_heap {
+            return Ok((
+                info,
+                BindingLoc::DirectHeap {
+                    index_vid,
+                },
+            ));
+        }
         let lookup_reg = info
             .index_vid
             .and_then(|iv| self.const_u64(iv))
@@ -3885,6 +4787,13 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 self.line("uint _blen = uint(_de.metadata & 0xFFFFFFFFul);");
                 self.line("bool _bounded = true;");
             }
+            BindingLoc::DirectHeap { index_vid, .. } => {
+                let ie = self.eval_val_as_u32(index_vid)?;
+                self.line(&format!("const device Mt4BufDescEntry& _de = _mt4_res_heap[{ie}];"));
+                self.line("uint64_t _va = _de.gpu_va;");
+                self.line("uint _blen = uint(_de.metadata & 0xFFFFFFFFul);");
+                self.line("bool _bounded = true;");
+            }
             _ => {
                 return Err(DxilError::EmitError(
                     "buffer resource bound to non-buffer root param".into(),
@@ -3917,6 +4826,15 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                     ),
                 ))
             }
+            BindingLoc::DirectHeap { index_vid, .. } => {
+                let ie = self.eval_val_as_u32(index_vid)?;
+                Ok((
+                    info,
+                    format!(
+                        "reinterpret_cast<const device Mt4TexDescEntry<{tex_ty}>*>(_mt4_res_heap)[{ie}].tex"
+                    ),
+                ))
+            }
             BindingLoc::StandaloneTexture { param_name } => Ok((info, param_name)),
             _ => Err(DxilError::EmitError(
                 "texture resource must be bound in descriptor table".into(),
@@ -3936,6 +4854,10 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 Ok(format!(
                     "reinterpret_cast<const device Mt4BufDescEntry*>(root_args->p{param_idx})[{slot}].tex_id"
                 ))
+            }
+            BindingLoc::DirectHeap { index_vid, .. } => {
+                let ie = self.eval_val_as_u32(index_vid)?;
+                Ok(format!("_mt4_res_heap[{ie}].tex_id"))
             }
             BindingLoc::StandaloneTexture { param_name } => {
                 Ok(format!("(is_null_texture({param_name}) ? 0ul : 1ul)"))
@@ -3958,6 +4880,10 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 Ok(format!(
                     "reinterpret_cast<const device Mt4BufDescEntry*>(root_args->p{param_idx})[{slot}].metadata"
                 ))
+            }
+            BindingLoc::DirectHeap { index_vid, .. } => {
+                let ie = self.eval_val_as_u32(index_vid)?;
+                Ok(format!("_mt4_res_heap[{ie}].metadata"))
             }
             BindingLoc::StandaloneTexture { .. } => Ok("0ul".into()),
             _ => Err(DxilError::EmitError(
@@ -3983,6 +4909,12 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 let slot = self.slot_expr_for_handle(&info, offset_in_descriptors, base_register)?;
                 Ok(format!(
                     "reinterpret_cast<const device Mt4SamplerEntry*>(root_args->p{param_idx})[{slot}].samp"
+                ))
+            }
+            BindingLoc::DirectHeap { index_vid, .. } => {
+                let ie = self.eval_val_as_u32(index_vid)?;
+                Ok(format!(
+                    "reinterpret_cast<const device Mt4SamplerEntry*>(_mt4_samp_heap)[{ie}].samp"
                 ))
             }
             _ => Err(DxilError::EmitError("invalid sampler binding".into())),
@@ -4033,6 +4965,15 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                     let slot = self.slot_expr_for_handle(&info, offset_in_descriptors, base_register)?;
                     self.line(&format!(
                         "const device Mt4BufDescEntry& _de = reinterpret_cast<const device Mt4BufDescEntry*>(root_args->p{param_idx})[{slot}];"
+                    ));
+                    self.line(&format!(
+                        "uint4 _cb = mt4_load_cb_u4(_de.gpu_va, uint(_de.metadata & 0xFFFFFFFFul), {idx_expr}, true);"
+                    ));
+                }
+                BindingLoc::DirectHeap { index_vid, .. } => {
+                    let ie = self.eval_val_as_u32(index_vid)?;
+                    self.line(&format!(
+                        "const device Mt4BufDescEntry& _de = _mt4_res_heap[{ie}];"
                     ));
                     self.line(&format!(
                         "uint4 _cb = mt4_load_cb_u4(_de.gpu_va, uint(_de.metadata & 0xFFFFFFFFul), {idx_expr}, true);"
@@ -4127,6 +5068,38 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                     let slot = self.slot_expr_for_handle(&info, offset_in_descriptors, base_register)?;
                     self.line(&format!(
                         "const device Mt4BufDescEntry& _de = reinterpret_cast<const device Mt4BufDescEntry*>(root_args->p{param_idx})[{slot}];"
+                    ));
+                    self.line("uint64_t _va = _de.gpu_va;");
+                    self.line("uint _blen = uint(_de.metadata & 0xFFFFFFFFul);");
+                    self.line("bool _bounded = true;");
+                    if elem_bytes == 8 {
+                        self.line(&format!(
+                            "uint _w0 = mt4_load_buf_u32(_va, _blen, uint64_t({idx_expr}), _bounded);"
+                        ));
+                        self.line(&format!(
+                            "uint _w1 = mt4_load_buf_u32(_va, _blen, uint64_t({idx_expr}) + 4ul, _bounded);"
+                        ));
+                        self.line(&format!(
+                            "v{vid} = uint64_t(_w0) | (uint64_t(_w1) << 32ul);"
+                        ));
+                    } else if elem_bytes < 4 {
+                        self.line(&format!(
+                            "uint _w0 = mt4_load_buf_bytes(_va, _blen, uint64_t({idx_expr}), {elem_bytes}u, _bounded);"
+                        ));
+                        let conv = self.cast_u32_to_ty("_w0", inst.ty)?;
+                        self.line(&format!("v{vid} = {conv};"));
+                    } else {
+                        self.line(&format!(
+                            "uint _w0 = mt4_load_buf_u32(_va, _blen, uint64_t({idx_expr}), _bounded);"
+                        ));
+                        let conv = self.cast_u32_to_ty("_w0", inst.ty)?;
+                        self.line(&format!("v{vid} = {conv};"));
+                    }
+                }
+                BindingLoc::DirectHeap { index_vid, .. } => {
+                    let ie = self.eval_val_as_u32(index_vid)?;
+                    self.line(&format!(
+                        "const device Mt4BufDescEntry& _de = _mt4_res_heap[{ie}];"
                     ));
                     self.line("uint64_t _va = _de.gpu_va;");
                     self.line("uint _blen = uint(_de.metadata & 0xFFFFFFFFul);");
@@ -4499,7 +5472,19 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
         self.line("{");
         self.indent += 1;
         self.line("uint _cnt = 0u;");
-        if let BindingLoc::TableEntry {
+        if let BindingLoc::DirectHeap { index_vid, .. } = binding {
+            let ie = self.eval_val_as_u32(index_vid)?;
+            self.line(&format!("uint64_t _cva = _mt4_res_heap[{ie}].tex_id;"));
+            self.line("if (_cva != 0ul) {");
+            self.indent += 1;
+            if inc_raw >= 0 {
+                self.line("_cnt = atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(_cva), 1u, memory_order_relaxed);");
+            } else {
+                self.line("_cnt = atomic_fetch_sub_explicit(reinterpret_cast<device atomic_uint*>(_cva), 1u, memory_order_relaxed) - 1u;");
+            }
+            self.indent -= 1;
+            self.line("}");
+        } else if let BindingLoc::TableEntry {
             param_idx,
             offset_in_descriptors,
             base_register,
@@ -4967,6 +5952,12 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                         "auto _tex = reinterpret_cast<const device Mt4TexDescEntry<{tex_ty}>*>(root_args->p{param_idx})[{slot}].tex;"
                     ));
                 }
+                BindingLoc::DirectHeap { index_vid, .. } => {
+                    let ie = self.eval_val_as_u32(index_vid)?;
+                    self.line(&format!(
+                        "auto _tex = reinterpret_cast<const device Mt4TexDescEntry<{tex_ty}>*>(_mt4_res_heap)[{ie}].tex;"
+                    ));
+                }
                 BindingLoc::StandaloneTexture { param_name } => {
                     self.line(&format!("auto _tex = {param_name};"));
                 }
@@ -5092,6 +6083,12 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                         "auto _tex = reinterpret_cast<const device Mt4TexDescEntry<{tex_ty}>*>(root_args->p{param_idx})[{slot}].tex;"
                     ));
                 }
+                BindingLoc::DirectHeap { index_vid, .. } => {
+                    let ie = self.eval_val_as_u32(index_vid)?;
+                    self.line(&format!(
+                        "auto _tex = reinterpret_cast<const device Mt4TexDescEntry<{tex_ty}>*>(_mt4_res_heap)[{ie}].tex;"
+                    ));
+                }
                 BindingLoc::StandaloneTexture { param_name } => {
                     self.line(&format!("auto _tex = {param_name};"));
                 }
@@ -5165,6 +6162,7 @@ fn handle_from_resource(res: &DxilResource, index_vid: Option<usize>) -> HandleI
         space: res.space,
         lower_bound: res.lower_bound,
         index_vid,
+        from_heap: None,
         shape: res.shape,
         comp_type: res.comp_type,
         struct_stride: res.struct_stride,

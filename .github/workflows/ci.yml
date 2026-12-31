@@ -49,17 +49,20 @@ jobs:
           /tmp/z3-venv/bin/pip install --quiet z3-solver
           /tmp/z3-venv/bin/python verification/mt4_ir_z3.py
 
-      - name: Build and verify WASM shader playground
+      - name: Build and verify WASM shader playground and npm package
         run: |
           cargo build -p mt4-playground-wasm --target wasm32-unknown-unknown --release
           node scripts/verify_playground_wasm.mjs
+          cp target/wasm32-unknown-unknown/release/mt4_playground_wasm.wasm playground/mt4_playground_wasm.wasm
+          cp target/wasm32-unknown-unknown/release/mt4_playground_wasm.wasm npm/mt4-shader-wasm/mt4_playground_wasm.wasm
+          node scripts/verify_npm_package.mjs
 
       - name: Verify standalone crate packaging manifests and helper scripts
         run: |
           for crate in mt4-wire mt4-ir mt4-dxbc mt4-dxil; do
             cargo package -p "$crate" --list --allow-dirty > /dev/null
           done
-          python3 -m py_compile scripts/run_vkd3d_tests.py scripts/run_via_terminal.py scripts/package_release.py
+          python3 -m py_compile scripts/run_vkd3d_tests.py scripts/run_via_terminal.py scripts/package_release.py scripts/verify_shader_corpus.py
 
   verify-metal4-gpu:
     name: Metal 4 hardware verification (macOS 26+ Apple Silicon)

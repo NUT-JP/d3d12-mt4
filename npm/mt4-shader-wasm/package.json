@@ -1,0 +1,50 @@
+{
+  "name": "mt4-shader-wasm",
+  "version": "0.3.0",
+  "description": "Zero-dependency, zero-LLVM pure-Rust DXBC (SM4/5) and DXIL (SM6.0-6.6) to WebGPU (WGSL) and Metal (MSL 3.1+/4) shader compiler, reflector, and disassembler compiled to WebAssembly.",
+  "type": "module",
+  "main": "./index.mjs",
+  "module": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs",
+      "default": "./index.mjs"
+    },
+    "./mt4_playground_wasm.wasm": "./mt4_playground_wasm.wasm"
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts",
+    "mt4_playground_wasm.wasm",
+    "README.md"
+  ],
+  "keywords": [
+    "dxbc",
+    "dxil",
+    "hlsl",
+    "wgsl",
+    "webgpu",
+    "msl",
+    "metal",
+    "shader",
+    "compiler",
+    "wasm",
+    "webassembly",
+    "directx"
+  ],
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/NUT-JP/d3d12-mt4.git",
+    "directory": "npm/mt4-shader-wasm"
+  },
+  "homepage": "https://nut-jp.github.io/d3d12-mt4/",
+  "bugs": {
+    "url": "https://github.com/NUT-JP/d3d12-mt4/issues"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

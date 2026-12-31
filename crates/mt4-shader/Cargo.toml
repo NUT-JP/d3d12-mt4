@@ -6,18 +6,18 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Unified Direct3D shader translation layer dispatching pure-Rust DXBC/DXIL to MSL 4 with optional dynamic Apple Metal Shader Converter fallback"
+description = "Unified Direct3D shader translation layer dispatching pure-Rust DXBC/DXIL to MSL 4 / WGSL with optional dynamic Apple Metal Shader Converter fallback"
 readme = "README.md"
-keywords = ["dxbc", "dxil", "msl", "metal", "shader"]
+keywords = ["dxbc", "dxil", "wgsl", "msl", "webgpu"]
 categories = ["graphics", "compilers", "rendering"]
 build = "build.rs"
 
 [dependencies]
-mt4-dxbc = { version = "0.2.0", path = "../mt4-dxbc" }
-mt4-dxil = { version = "0.2.0", path = "../mt4-dxil" }
+mt4-dxbc = { version = "0.3.0", path = "../mt4-dxbc" }
+mt4-dxil = { version = "0.3.0", path = "../mt4-dxil" }
 
 [dev-dependencies]
-mt4-hal = { version = "0.2.0", path = "../mt4-hal" }
+mt4-hal = { version = "0.3.0", path = "../mt4-hal" }
 
 [package.metadata.docs.rs]
 targets = ["x86_64-unknown-linux-gnu"]

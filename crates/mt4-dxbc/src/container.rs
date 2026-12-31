@@ -10,6 +10,9 @@ pub enum ShaderStage {
     Hull,
     Domain,
     Compute,
+    Library,
+    Mesh,
+    Amplification,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -269,6 +272,7 @@ impl DxbcContainer {
         let mut outputs = Vec::new();
         let mut shader_bytes: Option<&[u8]> = None;
         let mut saw_dxil = false;
+        let mut saw_non_shader_meta = false;
 
         for i in 0..chunk_count {
             let chunk_off = read_u32(bytes, 32 + i * 4)? as usize;
@@ -298,6 +302,7 @@ impl DxbcContainer {
                 b"OSG1" => outputs = parse_signature_chunk(payload, true, true)?,
                 b"SHEX" | b"SHDR" => shader_bytes = Some(payload),
                 b"DXIL" | b"ILDB" => saw_dxil = true,
+                b"RTS0" | b"RDEF" | b"STAT" | b"SFI0" | b"PRIV" => saw_non_shader_meta = true,
                 _ => {}
             }
         }
@@ -305,6 +310,11 @@ impl DxbcContainer {
         let Some(sb) = shader_bytes else {
             if saw_dxil {
                 return Err(DxbcError::DxilNotSupported);
+            }
+            if saw_non_shader_meta {
+                return Err(DxbcError::InvalidContainer(
+                    "DXBC container has no shader bytecode chunk (root-signature or reflection-only blob)".into(),
+                ));
             }
             return Err(DxbcError::InvalidContainer(
                 "DXBC container missing SHDR/SHEX bytecode chunk".into(),

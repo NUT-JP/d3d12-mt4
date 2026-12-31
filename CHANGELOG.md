@@ -2,10 +2,26 @@
 
 All notable changes to `d3d12-mt4` are documented in this file.
 
-## [Unreleased]
+## [0.3.0] - 2026-12-31
 
 ### Added
 
+- **Structured DXIL CFG region decomposition (`crates/mt4-dxil/src/cfg.rs`, `msl.rs`)**:
+  - Replaced the flat whole-function `while (true) { switch (_bb) { ... } }` state machine with natural-loop + structured `if`/`else`/`switch` region lowering and a scoped `bool _run` `Dispatch` fallback for irreducible, multi-entry, or multi-merge subgraphs.
+  - Eliminates Apple `MTLCompilerService` XPC crashes (`XPC_ERROR_CONNECTION_INTERRUPTED`, 4.8 GB RAM spike) on 85 KB / 868-block Godot 4.8 `Forward+` clustered PBR SM6.6 uber-shaders, reducing default `-O2` Metal 4 compilation from timeout/crash to ~4 s per shader.
+- **Unmodified Godot Engine 4.8-stable `3d/platformer` (`Forward+`, `1280x720`) bring-up on Apple Metal 4**:
+  - Captures `docs/images/godot4_platformer_d3d12.png` directly from the Metal 4 SwapChain (`4x MSAA`, `8192x8192` directional shadows, Jolt Physics, `223` real SM6.6 DXIL shaders, `0` exact-black pixels, `0` `[mt4-core]` errors).
+  - Measured `119.34 FPS` avg (`mean 8.379 ms`, `p50 8.335 ms`, `p95 9.282 ms`, `p99 13.461 ms`, `min 3.159 ms`, `max 14.005 ms`) warm steady-state across 181 frames after 60 warmup frames on Apple M5 Max (`thermal=Nominal`, persistent `MTL4Archive` PSO cache).
+  - Added opt-in SwapChain frame-time telemetry (`MT4_FRAME_STATS_PATH`, `MT4_FRAME_STATS_WARMUP` with `Drop` flush in `mt4-core/src/swapchain.rs`) and atomic shader dumping (`MT4_DUMP_SHADERS_DIR` in `mt4-core/src/pso_cache.rs`).
+- **Real-shader corpus validation (`corpus_validate`, `scripts/verify_shader_corpus.py`)**:
+  - Batch-scans external PE binaries and shader directories in memory (zero third-party shaders copied into repo), validates WGSL via `naga 31.0.1` (`ValidationFlags::all()`, `Capabilities::all()`), and compiles MSL 3.1/4 via parallel `xcrun -sdk macosx metal -Werror`.
+  - Verified **0 `naga` validation failures and 0 `xcrun metal` compile failures** across every emitted shader in **1,182 real shaders**: `vkd3d-proton` + repo fixtures (`642` DXBC: `602` WGSL / `609` MSL 3.1 / `641` MSL 4; `317` DXIL: `210` WGSL + `13` W3C `subgroups` / `239` MSL 3.1 / `277` MSL 4) and Godot 4.8 `Forward+` (`223` SM6.6 DXIL: `152` WGSL + `1` W3C `subgroups` / `189` MSL 3.1 / **`223/223` (100.0%) MSL 4**).
+- **SM6.6 direct descriptor-heap indexing (`mt4-dxil`, `mt4-core`)**:
+  - Lowered `dx.op.createHandleFromHeap` (opcode `218`) + `AnnotateHandle` (`216`) in `Mt4Bindless` via `BindingLoc::DirectHeap`, wired active CBV/SRV/UAV and Sampler heaps into `[[buffer(0)]]`/`[[buffer(1)]]` on `ArgState`, and returned explicit errors directing `Standalone`/WGSL callers to `mt4-bindless`.
+- **WGSL wave/quad intrinsics, read-write storage textures, and DXBC SM5 ops (`mt4-dxbc`, `mt4-dxil`)**:
+  - Added W3C WGSL `enable subgroups;` wave/quad intrinsics (`110..=123, 135, 136`), `WgslBindingKind::StorageTextureReadWrite`, DXBC `LdUavTyped`, `ResInfo`, `BufInfo`, `SwapC`, `Gather4`/`Gather4C`/`Gather4Po`/`Gather4PoC`, `F16ToF32`, and `F32ToF16`, plus fixes for duplicate `in_loc`/`out_loc` bindings, `roundEven` → `round`, `v_sample_id` shadowing, `Switch` missing `default`, `TGSM` clamping, `Sint` texture atomics, and deprecated `mem_device_and_threadgroup` barriers.
+- **Zero-dependency `npm/mt4-shader-wasm` package**:
+  - Added ESM + TypeScript definitions (`index.mjs`, `index.d.ts`, `package.json`, `README.md`), `./scripts/sync_wasm.sh`, and `scripts/verify_npm_package.mjs` (~1.5 MiB WASM, works in browsers, Node.js 18+, Deno, Bun, and Cloudflare Workers).
 - **Pure-Rust, zero-dependency WGSL shader backend (`mt4-dxbc`, `mt4-dxil`)**:
   - Added `translate_dxbc_to_wgsl` / `emit_wgsl` (`crates/mt4-dxbc/src/wgsl.rs`) and `translate_dxil_to_wgsl` / `emit_wgsl` (`crates/mt4-dxil/src/wgsl.rs`) sharing `WgslBinding` and `WgslBindingKind` under `#![forbid(unsafe_code)]`, with zero LLVM and zero runtime dependencies (`naga` `31` is `[dev-dependencies]` only).
   - Covers Compute/Vertex/Pixel stages, structured control-flow lowering (zero `continue` inside WGSL `switch` cases for multi-block DXIL CFG), atomic UAV and TGSM buffers, depth comparison textures and samplers, uniformity-safe texture sampling, `@interpolate(flat)` integer stage I/O, and SM6.6 `pack4x8` / `unpack4x8`.

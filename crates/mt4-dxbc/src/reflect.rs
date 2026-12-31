@@ -295,6 +295,9 @@ fn stage_prefix(stage: ShaderStage) -> &'static str {
         ShaderStage::Hull => "hs",
         ShaderStage::Domain => "ds",
         ShaderStage::Compute => "cs",
+        ShaderStage::Library => "lib",
+        ShaderStage::Mesh => "ms",
+        ShaderStage::Amplification => "as",
     }
 }
 

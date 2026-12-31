@@ -1,6 +1,7 @@
 /target
 /dist/
 /playground/*.wasm
+/npm/mt4-shader-wasm/*.wasm
 **/*.rs.bk
 pe/build/
 *.dll

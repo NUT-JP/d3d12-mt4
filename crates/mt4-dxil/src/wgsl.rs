@@ -188,13 +188,15 @@ fn wgsl_texture_type(
 fn wgsl_storage_tex_type(
     shape: DxilResourceShape,
     comp: DxilCompType,
+    read_write: bool,
 ) -> Result<String, DxilError> {
     let f = wgsl_storage_tex_fmt(comp);
+    let access = if read_write { "read_write" } else { "write" };
     Ok(match shape {
-        DxilResourceShape::Texture1D => format!("texture_storage_1d<{f}, write>"),
-        DxilResourceShape::Texture2D => format!("texture_storage_2d<{f}, write>"),
-        DxilResourceShape::Texture2DArray => format!("texture_storage_2d_array<{f}, write>"),
-        DxilResourceShape::Texture3D => format!("texture_storage_3d<{f}, write>"),
+        DxilResourceShape::Texture1D => format!("texture_storage_1d<{f}, {access}>"),
+        DxilResourceShape::Texture2D => format!("texture_storage_2d<{f}, {access}>"),
+        DxilResourceShape::Texture2DArray => format!("texture_storage_2d_array<{f}, {access}>"),
+        DxilResourceShape::Texture3D => format!("texture_storage_3d<{f}, {access}>"),
         other => {
             return Err(DxilError::EmitError(format!(
                 "unsupported WGSL storage texture shape {other:?}"
@@ -316,6 +318,7 @@ pub fn emit_wgsl(prog: &DxilProgram<'_>) -> Result<WgslDxilTranslation, DxilErro
     // Pre-scan handles, atomics, depth compare textures/samplers, and system inputs.
     let mut prescan_handles: HashMap<usize, HandleInfo> = HashMap::new();
     let mut atomic_uavs: BTreeSet<RegKey> = BTreeSet::new();
+    let mut rw_uav_textures: BTreeSet<RegKey> = BTreeSet::new();
     let mut depth_srvs: BTreeSet<RegKey> = BTreeSet::new();
     let mut non_depth_srvs: BTreeSet<RegKey> = BTreeSet::new();
     let mut cmp_samplers: BTreeSet<RegKey> = BTreeSet::new();
@@ -327,6 +330,9 @@ pub fn emit_wgsl(prog: &DxilProgram<'_>) -> Result<WgslDxilTranslation, DxilErro
     let mut uses_gidx = false;
     let mut uses_sample_id = false;
     let mut uses_cov = false;
+    let mut uses_subgroups = false;
+    let mut uses_subgroup_id = false;
+    let mut uses_subgroup_size = false;
 
     let mut ptr_to_global: HashMap<usize, usize> = HashMap::new();
     for g in &prog.module.globals {
@@ -487,9 +493,7 @@ pub fn emit_wgsl(prog: &DxilProgram<'_>) -> Result<WgslDxilTranslation, DxilErro
                                         }
                                     }
                                     if op == 66 && info.class == DxilResourceClass::Uav && !is_buffer_shape(info.shape) {
-                                        return Err(DxilError::EmitError(
-                                            "WGSL write-only storage textures do not support textureLoad".into(),
-                                        ));
+                                        rw_uav_textures.insert(RegKey(info.space, info.reg));
                                     }
                                 }
                             }
@@ -514,6 +518,22 @@ pub fn emit_wgsl(prog: &DxilProgram<'_>) -> Result<WgslDxilTranslation, DxilErro
                         94 => uses_tgid = true,
                         95 => uses_gtid = true,
                         96 => uses_gidx = true,
+                        110 | 111 => {
+                            uses_subgroups = true;
+                            uses_subgroup_id = true;
+                        }
+                        112 => {
+                            uses_subgroups = true;
+                            uses_subgroup_size = true;
+                        }
+                        113..=123 | 135 | 136 => {
+                            uses_subgroups = true;
+                        }
+                        218 => {
+                            return Err(DxilError::UnsupportedOp(
+                                "SM6.6 direct heap indexing (createHandleFromHeap) requires mt4-bindless MSL mode".into(),
+                            ));
+                        }
                         _ => {}
                     }
                 }
@@ -640,6 +660,8 @@ pub fn emit_wgsl(prog: &DxilProgram<'_>) -> Result<WgslDxilTranslation, DxilErro
         let is_atomic_buf = is_buf && atomic_uavs.contains(&RegKey(r.space, r.lower_bound));
         let wgsl_kind = if is_buf {
             WgslBindingKind::StorageBufferReadWrite
+        } else if rw_uav_textures.contains(&RegKey(r.space, r.lower_bound)) {
+            WgslBindingKind::StorageTextureReadWrite
         } else {
             WgslBindingKind::StorageTextureWrite
         };
@@ -735,6 +757,9 @@ pub fn emit_wgsl(prog: &DxilProgram<'_>) -> Result<WgslDxilTranslation, DxilErro
         uses_gidx,
         uses_sample_id,
         uses_cov,
+        uses_subgroups,
+        uses_subgroup_id,
+        uses_subgroup_size,
     };
 
     em.emit_module()?;
@@ -774,6 +799,9 @@ struct WgslEmitter<'a> {
     uses_gidx: bool,
     uses_sample_id: bool,
     uses_cov: bool,
+    uses_subgroups: bool,
+    uses_subgroup_id: bool,
+    uses_subgroup_size: bool,
 }
 
 impl<'a> WgslEmitter<'a> {
@@ -1139,8 +1167,16 @@ impl<'a> WgslEmitter<'a> {
     }
 
     fn emit_module(&mut self) -> Result<(), DxilError> {
+        if self.uses_subgroups && self.prog.stage == ShaderStage::Vertex {
+            return Err(DxilError::UnsupportedOp(
+                "WGSL subgroups builtins are not supported in vertex stage".into(),
+            ));
+        }
         self.out
             .push_str("// Generated by mt4-dxil (clean-room pure-Rust DXIL -> WGSL backend)\n\n");
+        if self.uses_subgroups {
+            self.out.push_str("enable subgroups;\n\n");
+        }
 
         // Emit @group(0) @binding(N) declarations sorted by binding index.
         let mut entries: Vec<ResEntry> = self.res_map.values().cloned().collect();
@@ -1199,7 +1235,15 @@ impl<'a> WgslEmitter<'a> {
                     );
                 }
                 WgslBindingKind::StorageTextureWrite => {
-                    let tty = wgsl_storage_tex_type(e.shape, e.comp_type)?;
+                    let tty = wgsl_storage_tex_type(e.shape, e.comp_type, false)?;
+                    let _ = writeln!(
+                        self.out,
+                        "@group(0) @binding({}) var {}: {};\n",
+                        e.binding, e.name, tty
+                    );
+                }
+                WgslBindingKind::StorageTextureReadWrite => {
+                    let tty = wgsl_storage_tex_type(e.shape, e.comp_type, true)?;
                     let _ = writeln!(
                         self.out,
                         "@group(0) @binding({}) var {}: {};\n",
@@ -1316,6 +1360,12 @@ impl<'a> WgslEmitter<'a> {
         }
         if self.uses_gidx {
             params.push("@builtin(local_invocation_index) v_gidx: u32");
+        }
+        if self.uses_subgroup_id {
+            params.push("@builtin(subgroup_invocation_id) v_sg_id: u32");
+        }
+        if self.uses_subgroup_size {
+            params.push("@builtin(subgroup_size) v_sg_size: u32");
         }
         let _ = writeln!(self.out, "@compute @workgroup_size({x}, {y}, {z})");
         let _ = writeln!(self.out, "fn {}({}) {{", self.entry_point, params.join(", "));
@@ -1541,6 +1591,12 @@ impl<'a> WgslEmitter<'a> {
         if self.uses_cov {
             params.push("@builtin(sample_mask) v_cov: u32");
         }
+        if self.uses_subgroup_id {
+            params.push("@builtin(subgroup_invocation_id) v_sg_id: u32");
+        }
+        if self.uses_subgroup_size {
+            params.push("@builtin(subgroup_size) v_sg_size: u32");
+        }
         let ret = if has_outputs { " -> Mt4PsOut" } else { "" };
         let _ = writeln!(
             self.out,
@@ -1586,6 +1642,9 @@ impl<'a> WgslEmitter<'a> {
                     self.line(&format!("var _in_{}: vec4<u32> = vec4<u32>(0u);", el.sig_id));
                 }
             }
+        }
+        if self.uses_sample_id && has_si {
+            self.line("let v_sample_id: u32 = in.sv_si;");
         }
         self.emit_entry_body()?;
         if has_outputs {
@@ -2558,6 +2617,10 @@ impl<'a> WgslEmitter<'a> {
                 }
                 Ok(())
             }
+            110..=123 | 135 | 136 => self.emit_wave_op(inst, op, args),
+            218 => Err(DxilError::UnsupportedOp(
+                "SM6.6 direct heap indexing (createHandleFromHeap) requires mt4-bindless MSL mode".into(),
+            )),
             138 => {
                 if let Some(v) = vid {
                     self.line(&format!("v{v} = 0u;"));
@@ -2766,7 +2829,7 @@ impl<'a> WgslEmitter<'a> {
             23 => format!("log2({})", a1()?),
             24 => format!("sqrt({})", a1()?),
             25 => format!("inverseSqrt({})", a1()?),
-            26 => format!("roundEven({})", a1()?),
+            26 => format!("round({})", a1()?),
             27 => format!("floor({})", a1()?),
             28 => format!("ceil({})", a1()?),
             29 => format!("trunc({})", a1()?),
@@ -3116,13 +3179,13 @@ impl<'a> WgslEmitter<'a> {
             DxilResourceShape::Texture1D => f0,
             DxilResourceShape::Texture2D => format!("vec2<f32>({f0}, {f1})"),
             DxilResourceShape::Texture2DArray => {
-                format!("vec2<f32>({f0}, {f1}), i32(max(0.0, roundEven({f2})))")
+                format!("vec2<f32>({f0}, {f1}), i32(max(0.0, round({f2})))")
             }
             DxilResourceShape::Texture3D | DxilResourceShape::TextureCube => {
                 format!("vec3<f32>({f0}, {f1}, {f2})")
             }
             DxilResourceShape::TextureCubeArray => {
-                format!("vec3<f32>({f0}, {f1}, {f2}), i32(max(0.0, roundEven({f3})))")
+                format!("vec3<f32>({f0}, {f1}, {f2}), i32(max(0.0, round({f3})))")
             }
             other => {
                 return Err(DxilError::UnsupportedOp(format!(
@@ -3189,6 +3252,123 @@ impl<'a> WgslEmitter<'a> {
         Ok(())
     }
 
+    fn emit_wave_op(&mut self, inst: &Inst, op: u32, args: &[usize]) -> Result<(), DxilError> {
+        let Some(vid) = inst.value_id else {
+            return Ok(());
+        };
+        let is_fp = matches!(
+            self.prog.module.type_of(inst.ty),
+            Some(LlvmType::Float | LlvmType::Half | LlvmType::Double)
+        );
+        match op {
+            110 => self.line(&format!("v{vid} = (v_sg_id == 0u);")),
+            111 => self.line(&format!("v{vid} = v_sg_id;")),
+            112 => self.line(&format!("v{vid} = v_sg_size;")),
+            113 => {
+                let c = self.eval_val(*args.get(1).unwrap_or(&0))?;
+                self.line(&format!("v{vid} = subgroupAny({c});"));
+            }
+            114 => {
+                let c = self.eval_val(*args.get(1).unwrap_or(&0))?;
+                self.line(&format!("v{vid} = subgroupAll({c});"));
+            }
+            115 => {
+                let v = self.eval_val(*args.get(1).unwrap_or(&0))?;
+                self.line(&format!("v{vid} = subgroupAll(({v}) == subgroupBroadcastFirst({v}));"));
+            }
+            116 => {
+                let c = self.eval_val(*args.get(1).unwrap_or(&0))?;
+                if matches!(self.prog.module.type_of(inst.ty), Some(LlvmType::Struct { .. })) {
+                    self.line(&format!(
+                        "{{ let _bm = subgroupBallot({c}); v{vid}.f0 = _bm.x; v{vid}.f1 = _bm.y; v{vid}.f2 = _bm.z; v{vid}.f3 = _bm.w; }}"
+                    ));
+                } else {
+                    self.line(&format!("v{vid} = subgroupBallot({c});"));
+                }
+            }
+            117 => {
+                let v = self.eval_val(*args.get(1).unwrap_or(&0))?;
+                let lane_vid = *args.get(2).unwrap_or(&0);
+                if let Some(c) = self.const_u64(lane_vid) {
+                    self.line(&format!("v{vid} = subgroupBroadcast({v}, {c}u);"));
+                } else {
+                    let lane = self.eval_u32(lane_vid)?;
+                    self.line(&format!("v{vid} = subgroupShuffle({v}, {lane});"));
+                }
+            }
+            118 => {
+                let v = self.eval_val(*args.get(1).unwrap_or(&0))?;
+                self.line(&format!("v{vid} = subgroupBroadcastFirst({v});"));
+            }
+            119 => {
+                let v = self.eval_val(*args.get(1).unwrap_or(&0))?;
+                let wop = args.get(2).and_then(|&a| self.const_u64(a)).unwrap_or(0);
+                let signed = args.get(3).and_then(|&a| self.const_u64(a)).unwrap_or(0) == 0;
+                let func = match wop {
+                    0 => "subgroupAdd",
+                    1 => "subgroupMul",
+                    2 => "subgroupMin",
+                    3 => "subgroupMax",
+                    _ => return Err(DxilError::UnsupportedOp(format!("WGSL WaveActiveOp kind {wop}"))),
+                };
+                if !is_fp && signed {
+                    self.line(&format!("v{vid} = bitcast<u32>({func}(bitcast<i32>({v})));"));
+                } else {
+                    self.line(&format!("v{vid} = {func}({v});"));
+                }
+            }
+            120 => {
+                let v = self.eval_val(*args.get(1).unwrap_or(&0))?;
+                let bop = args.get(2).and_then(|&a| self.const_u64(a)).unwrap_or(0);
+                let func = match bop {
+                    0 => "subgroupAnd",
+                    1 => "subgroupOr",
+                    2 => "subgroupXor",
+                    _ => return Err(DxilError::UnsupportedOp(format!("WGSL WaveActiveBit kind {bop}"))),
+                };
+                self.line(&format!("v{vid} = {func}({v});"));
+            }
+            121 => {
+                let v = self.eval_val(*args.get(1).unwrap_or(&0))?;
+                let pop = args.get(2).and_then(|&a| self.const_u64(a)).unwrap_or(0);
+                let func = match pop {
+                    0 => "subgroupExclusiveAdd",
+                    1 => "subgroupExclusiveMul",
+                    _ => return Err(DxilError::UnsupportedOp(format!("WGSL WavePrefixOp kind {pop}"))),
+                };
+                self.line(&format!("v{vid} = {func}({v});"));
+            }
+            122 => {
+                let v = self.eval_val(*args.get(1).unwrap_or(&0))?;
+                let lane = self.eval_u32(*args.get(2).unwrap_or(&0))?;
+                self.line(&format!("v{vid} = quadBroadcast({v}, {lane});"));
+            }
+            123 => {
+                let v = self.eval_val(*args.get(1).unwrap_or(&0))?;
+                let qop = args.get(2).and_then(|&a| self.const_u64(a)).unwrap_or(0);
+                let func = match qop {
+                    0 => "quadSwapX",
+                    1 => "quadSwapY",
+                    2 => "quadSwapDiagonal",
+                    _ => return Err(DxilError::UnsupportedOp(format!("WGSL QuadOp kind {qop}"))),
+                };
+                self.line(&format!("v{vid} = {func}({v});"));
+            }
+            135 => {
+                let c = self.eval_val(*args.get(1).unwrap_or(&0))?;
+                self.line(&format!(
+                    "{{ let _bm = subgroupBallot({c}); v{vid} = countOneBits(_bm.x) + countOneBits(_bm.y) + countOneBits(_bm.z) + countOneBits(_bm.w); }}"
+                ));
+            }
+            136 => {
+                let c = self.eval_val(*args.get(1).unwrap_or(&0))?;
+                self.line(&format!("v{vid} = subgroupExclusiveAdd(select(0u, 1u, {c}));"));
+            }
+            other => return Err(DxilError::UnsupportedOp(format!("WGSL dx.op wave {other}"))),
+        }
+        Ok(())
+    }
+
     fn emit_texture_load(&mut self, inst: &Inst, args: &[usize]) -> Result<(), DxilError> {
         let vid = inst.value_id.unwrap_or(0);
         let handle_vid = *args.get(1).unwrap_or(&0);
@@ -3197,21 +3377,35 @@ impl<'a> WgslEmitter<'a> {
         let c1 = self.eval_i32(*args.get(4).unwrap_or(&0))?;
         let c2 = self.eval_i32(*args.get(5).unwrap_or(&0))?;
         let (info, tex) = self.resolve_handle(handle_vid)?;
-        if info.class == DxilResourceClass::Uav {
-            return Err(DxilError::EmitError(
-                "WGSL write-only storage textures do not support textureLoad".into(),
-            ));
-        }
+        let is_uav = info.class == DxilResourceClass::Uav;
         let call = match info.shape {
-            DxilResourceShape::Texture1D => format!("textureLoad({}, {c0}, {mip})", tex.name),
+            DxilResourceShape::Texture1D => {
+                if is_uav {
+                    format!("textureLoad({}, {c0})", tex.name)
+                } else {
+                    format!("textureLoad({}, {c0}, {mip})", tex.name)
+                }
+            }
             DxilResourceShape::Texture2D | DxilResourceShape::Texture2DMS => {
-                format!("textureLoad({}, vec2<i32>({c0}, {c1}), {mip})", tex.name)
+                if is_uav {
+                    format!("textureLoad({}, vec2<i32>({c0}, {c1}))", tex.name)
+                } else {
+                    format!("textureLoad({}, vec2<i32>({c0}, {c1}), {mip})", tex.name)
+                }
             }
             DxilResourceShape::Texture2DArray => {
-                format!("textureLoad({}, vec2<i32>({c0}, {c1}), {c2}, {mip})", tex.name)
+                if is_uav {
+                    format!("textureLoad({}, vec2<i32>({c0}, {c1}), {c2})", tex.name)
+                } else {
+                    format!("textureLoad({}, vec2<i32>({c0}, {c1}), {c2}, {mip})", tex.name)
+                }
             }
             DxilResourceShape::Texture3D => {
-                format!("textureLoad({}, vec3<i32>({c0}, {c1}, {c2}), {mip})", tex.name)
+                if is_uav {
+                    format!("textureLoad({}, vec3<i32>({c0}, {c1}, {c2}))", tex.name)
+                } else {
+                    format!("textureLoad({}, vec3<i32>({c0}, {c1}, {c2}), {mip})", tex.name)
+                }
             }
             other => {
                 return Err(DxilError::UnsupportedOp(format!(
@@ -3302,16 +3496,36 @@ impl<'a> WgslEmitter<'a> {
                 self.line(&format!("let {tmp} = vec4<u32>({len_expr}, 0u, 0u, 0u);"));
             }
             DxilResourceShape::Texture2D => {
-                self.line(&format!(
-                    "let {tmp} = vec4<u32>(textureDimensions({}), 0u, textureNumLevels({}));",
-                    entry.name, entry.name
-                ));
+                if matches!(
+                    entry.wgsl_kind,
+                    WgslBindingKind::StorageTextureWrite | WgslBindingKind::StorageTextureReadWrite
+                ) {
+                    self.line(&format!(
+                        "let {tmp} = vec4<u32>(textureDimensions({}), 0u, 1u);",
+                        entry.name
+                    ));
+                } else {
+                    self.line(&format!(
+                        "let {tmp} = vec4<u32>(textureDimensions({}), 0u, textureNumLevels({}));",
+                        entry.name, entry.name
+                    ));
+                }
             }
             DxilResourceShape::Texture3D => {
-                self.line(&format!(
-                    "let {tmp} = vec4<u32>(textureDimensions({}), textureNumLevels({}));",
-                    entry.name, entry.name
-                ));
+                if matches!(
+                    entry.wgsl_kind,
+                    WgslBindingKind::StorageTextureWrite | WgslBindingKind::StorageTextureReadWrite
+                ) {
+                    self.line(&format!(
+                        "let {tmp} = vec4<u32>(textureDimensions({}), 1u);",
+                        entry.name
+                    ));
+                } else {
+                    self.line(&format!(
+                        "let {tmp} = vec4<u32>(textureDimensions({}), textureNumLevels({}));",
+                        entry.name, entry.name
+                    ));
+                }
             }
             _ => {
                 self.line(&format!("let {tmp} = vec4<u32>(0u);"));

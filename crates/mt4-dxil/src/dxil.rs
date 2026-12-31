@@ -308,6 +308,9 @@ fn stage_from_program_kind(kind: u32) -> Option<ShaderStage> {
         3 => Some(ShaderStage::Hull),
         4 => Some(ShaderStage::Domain),
         5 => Some(ShaderStage::Compute),
+        6..=12 => Some(ShaderStage::Library),
+        13 => Some(ShaderStage::Mesh),
+        14 => Some(ShaderStage::Amplification),
         _ => None,
     }
 }
@@ -320,6 +323,9 @@ fn stage_from_model_str(s: &str) -> Option<ShaderStage> {
         "hs" => Some(ShaderStage::Hull),
         "ds" => Some(ShaderStage::Domain),
         "cs" => Some(ShaderStage::Compute),
+        "lib" => Some(ShaderStage::Library),
+        "ms" => Some(ShaderStage::Mesh),
+        "as" => Some(ShaderStage::Amplification),
         _ => None,
     }
 }

@@ -1,8 +1,9 @@
 # mt4-dxil
 
-Clean-room, zero-LLVM, `#![forbid(unsafe_code)]`, pure-Rust library and CLI for DirectX Intermediate Language (DXIL, LLVM 3.7 bitcode, Shader Model 6.0 through 6.6) reflection, SSA IR formatting, and translation to Apple Metal Shading Language (MSL 3.1+ and MSL 4) and WebGPU Shading Language (WGSL). Builds on macOS, Linux, Windows, and `wasm32-unknown-unknown`.
+Clean-room, zero-LLVM, `#![forbid(unsafe_code)]`, pure-Rust library and CLI for DirectX Intermediate Language (DXIL, LLVM 3.7 bitcode, Shader Model 6.0 through 6.6) reflection, SSA IR formatting, and translation to WebGPU Shading Language (WGSL) and Apple Metal Shading Language (MSL 3.1+ and MSL 4). Builds on macOS, Linux, Windows, and `wasm32-unknown-unknown`.
 
 Live browser playground: <https://nut-jp.github.io/d3d12-mt4/>
+JavaScript/WASM package: `npm install mt4-shader-wasm`
 
 ## Modules
 

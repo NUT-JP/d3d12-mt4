@@ -1219,3 +1219,240 @@ fn translates_synthetic_dxil_multiblock_cs_vs_ps_to_valid_wgsl() {
         assert_wgsl_valid("dxil_ps_sample_shadow", &tr.wgsl_source);
     }
 }
+
+#[test]
+fn dxil_wgsl_subgroups_and_uav_texture_load() {
+    use mt4_dxil::dxil::{DxilCompType, DxilProgram, DxilResource, DxilResourceClass, DxilResourceShape};
+    use mt4_dxil::ir::{BasicBlock, ConstVal, FunctionBody, FunctionDecl, Inst, InstKind, LlvmModule, LlvmType};
+    use std::collections::HashMap;
+
+    let mut types = Vec::new();
+    let void_ty = types.len();
+    types.push(LlvmType::Void);
+    let i32_ty = types.len();
+    types.push(LlvmType::Int(32));
+    let i1_ty = types.len();
+    types.push(LlvmType::Int(1));
+    let i8_ty = types.len();
+    types.push(LlvmType::Int(8));
+    let handle_ty = types.len();
+    types.push(LlvmType::Struct {
+        name: Some("dx.types.Handle".into()),
+        fields: vec![i8_ty],
+    });
+    let res_ret_ty = types.len();
+    types.push(LlvmType::Struct {
+        name: Some("dx.types.ResRet.i32".into()),
+        fields: vec![i32_ty, i32_ty, i32_ty, i32_ty, i32_ty],
+    });
+    let fn_ty = types.len();
+    types.push(LlvmType::Function {
+        ret: void_ty,
+        params: vec![],
+        is_vararg: false,
+    });
+
+    let mut global_consts = HashMap::new();
+    global_consts.insert(1, ConstVal::Int(i32_ty, 57)); // createHandle
+    global_consts.insert(2, ConstVal::Int(i32_ty, 66)); // textureLoad
+    global_consts.insert(3, ConstVal::Int(i32_ty, 67)); // textureStore
+    global_consts.insert(4, ConstVal::Int(i32_ty, 111)); // waveGetLaneIndex
+    global_consts.insert(5, ConstVal::Int(i32_ty, 119)); // waveActiveOp
+    global_consts.insert(6, ConstVal::Int(i8_ty, 1)); // UAV class
+    global_consts.insert(7, ConstVal::Int(i32_ty, 0)); // reg 0 / coord / sum
+    global_consts.insert(8, ConstVal::Int(i1_ty, 0)); // non-uniform false
+    global_consts.insert(9, ConstVal::Int(i32_ty, 1)); // unsigned=1
+
+    let functions = vec![
+        FunctionDecl { value_id: 20, name: "dx.op.createHandle".into(), fn_ty, is_proto: true },
+        FunctionDecl { value_id: 21, name: "dx.op.textureLoad.i32".into(), fn_ty, is_proto: true },
+        FunctionDecl { value_id: 22, name: "dx.op.textureStore.i32".into(), fn_ty, is_proto: true },
+        FunctionDecl { value_id: 23, name: "dx.op.waveGetLaneIndex.i32".into(), fn_ty, is_proto: true },
+        FunctionDecl { value_id: 24, name: "dx.op.waveActiveOp.i32".into(), fn_ty, is_proto: true },
+    ];
+
+    let mut value_types = HashMap::new();
+    value_types.insert(30, handle_ty);
+    value_types.insert(31, res_ret_ty);
+    value_types.insert(32, i32_ty);
+    value_types.insert(33, i32_ty);
+    value_types.insert(34, i32_ty);
+
+    let m = LlvmModule {
+        types,
+        globals: vec![],
+        functions,
+        global_consts,
+        value_types: HashMap::new(),
+        value_names: HashMap::new(),
+        metadata: vec![],
+        named_metadata: HashMap::new(),
+        bodies: vec![FunctionBody {
+            decl_idx: 0,
+            param_value_ids: vec![],
+            local_consts: HashMap::new(),
+            value_types,
+            blocks: vec![BasicBlock {
+                instructions: vec![
+                    Inst { value_id: Some(30), ty: handle_ty, kind: InstKind::Call { callee: 20, args: vec![1, 6, 7, 7, 8] } },
+                    Inst { value_id: Some(31), ty: res_ret_ty, kind: InstKind::Call { callee: 21, args: vec![2, 30, 7, 7, 7, 7] } },
+                    Inst { value_id: Some(32), ty: i32_ty, kind: InstKind::ExtractVal { agg: 31, indices: vec![0] } },
+                    Inst { value_id: Some(33), ty: i32_ty, kind: InstKind::Call { callee: 23, args: vec![4] } },
+                    Inst { value_id: Some(34), ty: i32_ty, kind: InstKind::Call { callee: 24, args: vec![5, 33, 7, 9] } },
+                    Inst { value_id: None, ty: void_ty, kind: InstKind::Call { callee: 22, args: vec![3, 30, 7, 7, 7, 34, 32, 7, 7] } },
+                    Inst { value_id: None, ty: void_ty, kind: InstKind::Ret { val: None } },
+                ],
+            }],
+        }],
+        num_module_values: 100,
+    };
+
+    let prog = DxilProgram {
+        module: &m,
+        stage: ShaderStage::Compute,
+        shader_model: (6, 0),
+        entry_name: "main".into(),
+        entry_body_idx: 0,
+        threads_per_threadgroup: [32, 1, 1],
+        inputs: vec![],
+        outputs: vec![],
+        cbvs: vec![],
+        srvs: vec![],
+        uavs: vec![DxilResource {
+            class: DxilResourceClass::Uav,
+            record_id: 0,
+            name: "u0".into(),
+            space: 0,
+            lower_bound: 0,
+            range_size: 1,
+            shape: DxilResourceShape::Texture2D,
+            comp_type: DxilCompType::U32,
+            struct_stride: 0,
+            cb_size_bytes: 0,
+            sample_count: 0,
+            globally_coherent: false,
+            has_counter: false,
+            is_comparison_sampler: false,
+        }],
+        samplers: vec![],
+    };
+
+    let tr = mt4_dxil::emit_wgsl(&prog).expect("emit DXIL subgroups + RW storage tex WGSL");
+    assert!(tr.wgsl_source.contains("enable subgroups;"));
+    assert!(tr.wgsl_source.contains("texture_storage_2d<rgba32uint, read_write>"));
+    assert!(tr.wgsl_source.contains("subgroupAdd("));
+    assert!(tr.wgsl_source.contains("@builtin(subgroup_invocation_id)"));
+    assert!(tr.wgsl_source.contains("textureLoad(u0, vec2<i32>("));
+}
+
+#[test]
+fn dxil_sm66_create_handle_from_heap_bindless_and_standalone_err() {
+    use mt4_dxil::dxil::DxilProgram;
+    use mt4_dxil::ir::{BasicBlock, ConstVal, FunctionBody, FunctionDecl, Inst, InstKind, LlvmModule, LlvmType};
+    use std::collections::HashMap;
+
+    let mut types = Vec::new();
+    let void_ty = types.len();
+    types.push(LlvmType::Void);
+    let i32_ty = types.len();
+    types.push(LlvmType::Int(32));
+    let i1_ty = types.len();
+    types.push(LlvmType::Int(1));
+    let i8_ty = types.len();
+    types.push(LlvmType::Int(8));
+    let handle_ty = types.len();
+    types.push(LlvmType::Struct {
+        name: Some("dx.types.Handle".into()),
+        fields: vec![i8_ty],
+    });
+    let props_ty = types.len();
+    types.push(LlvmType::Struct {
+        name: Some("dx.types.ResourceProperties".into()),
+        fields: vec![i32_ty, i32_ty],
+    });
+    let fn_ty = types.len();
+    types.push(LlvmType::Function {
+        ret: void_ty,
+        params: vec![],
+        is_vararg: false,
+    });
+
+    let mut global_consts = HashMap::new();
+    global_consts.insert(1, ConstVal::Int(i32_ty, 218)); // createHandleFromHeap
+    global_consts.insert(2, ConstVal::Int(i32_ty, 216)); // annotateHandle
+    global_consts.insert(3, ConstVal::Int(i32_ty, 140)); // rawBufferStore
+    global_consts.insert(4, ConstVal::Int(i32_ty, 3)); // heap index 3
+    global_consts.insert(5, ConstVal::Int(i1_ty, 0)); // resource heap (not sampler)
+    global_consts.insert(6, ConstVal::Int(i32_ty, 11 | (1 << 12))); // RawBuffer | UAV
+    global_consts.insert(7, ConstVal::Int(i32_ty, 0));
+    global_consts.insert(8, ConstVal::Aggregate(props_ty, vec![6, 7]));
+    global_consts.insert(9, ConstVal::Int(i32_ty, 0));
+    global_consts.insert(10, ConstVal::Int(i32_ty, 42));
+    global_consts.insert(11, ConstVal::Int(i8_ty, 1));
+    global_consts.insert(12, ConstVal::Int(i32_ty, 4));
+
+    let functions = vec![
+        FunctionDecl { value_id: 20, name: "dx.op.createHandleFromHeap".into(), fn_ty, is_proto: true },
+        FunctionDecl { value_id: 21, name: "dx.op.annotateHandle".into(), fn_ty, is_proto: true },
+        FunctionDecl { value_id: 22, name: "dx.op.rawBufferStore.i32".into(), fn_ty, is_proto: true },
+    ];
+
+    let mut value_types = HashMap::new();
+    value_types.insert(30, handle_ty);
+    value_types.insert(31, handle_ty);
+
+    let m = LlvmModule {
+        types,
+        globals: vec![],
+        functions,
+        global_consts,
+        value_types: HashMap::new(),
+        value_names: HashMap::new(),
+        metadata: vec![],
+        named_metadata: HashMap::new(),
+        bodies: vec![FunctionBody {
+            decl_idx: 0,
+            param_value_ids: vec![],
+            local_consts: HashMap::new(),
+            value_types,
+            blocks: vec![BasicBlock {
+                instructions: vec![
+                    Inst { value_id: Some(30), ty: handle_ty, kind: InstKind::Call { callee: 20, args: vec![1, 4, 5, 5] } },
+                    Inst { value_id: Some(31), ty: handle_ty, kind: InstKind::Call { callee: 21, args: vec![2, 30, 8] } },
+                    Inst { value_id: None, ty: void_ty, kind: InstKind::Call { callee: 22, args: vec![3, 31, 9, 9, 10, 9, 9, 9, 11, 12] } },
+                    Inst { value_id: None, ty: void_ty, kind: InstKind::Ret { val: None } },
+                ],
+            }],
+        }],
+        num_module_values: 100,
+    };
+
+    let prog = DxilProgram {
+        module: &m,
+        stage: ShaderStage::Compute,
+        shader_model: (6, 6),
+        entry_name: "main".into(),
+        entry_body_idx: 0,
+        threads_per_threadgroup: [1, 1, 1],
+        inputs: vec![],
+        outputs: vec![],
+        cbvs: vec![],
+        srvs: vec![],
+        uavs: vec![],
+        samplers: vec![],
+    };
+
+    let tr = mt4_dxil::msl::emit_msl(&prog, &RootBindingPlan::default(), None, None)
+        .expect("bindless SM6.6 createHandleFromHeap MSL");
+    assert!(tr.msl_source.contains("_mt4_res_heap [[buffer(0)]]"));
+    assert!(
+        tr.msl_source.contains("_mt4_res_heap[") && tr.msl_source.contains("3"),
+        "missing direct heap lookup in:\n{}",
+        tr.msl_source
+    );
+
+    let err = mt4_dxil::msl::emit_msl_standalone(&prog, None).unwrap_err();
+    assert!(err.to_string().contains("mt4-bindless"));
+    let werr = mt4_dxil::emit_wgsl(&prog).unwrap_err();
+    assert!(werr.to_string().contains("mt4-bindless"));
+}

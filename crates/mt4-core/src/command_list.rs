@@ -268,6 +268,8 @@ struct ArgState {
     textures: Vec<(u32, u64)>,
     samplers: Vec<(u32, u64)>,
     static_samplers: Vec<BoundStaticSampler>,
+    res_heap_va: Option<u64>,
+    samp_heap_va: Option<u64>,
     is_ir_pso: bool,
     dirty: bool,
 }
@@ -281,6 +283,8 @@ impl Default for ArgState {
             textures: Vec::new(),
             samplers: Vec::new(),
             static_samplers: Vec::new(),
+            res_heap_va: None,
+            samp_heap_va: None,
             is_ir_pso: false,
             dirty: false,
         }
@@ -288,6 +292,39 @@ impl Default for ArgState {
 }
 
 impl ArgState {
+    fn apply_descriptor_heaps(&mut self, device: &DeviceState, handles: &[u64]) {
+        for &raw in handles {
+            if raw == 0 {
+                continue;
+            }
+            let h = Handle::<mt4_wire::DescriptorHeapTag>::from_raw(raw);
+            if let Some(heap) = device.tables.descriptor_heaps.get(h) {
+                if !heap.is_shader_visible() {
+                    continue;
+                }
+                let va = heap.gpu_address();
+                if va == 0 {
+                    continue;
+                }
+                match heap.heap_type {
+                    crate::descriptor_heap::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV
+                        if self.res_heap_va != Some(va) =>
+                    {
+                        self.res_heap_va = Some(va);
+                        self.dirty = true;
+                    }
+                    crate::descriptor_heap::D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
+                        if self.samp_heap_va != Some(va) =>
+                    {
+                        self.samp_heap_va = Some(va);
+                        self.dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn set_ir_pso(&mut self, is_ir: bool) {
         if self.is_ir_pso != is_ir {
             self.is_ir_pso = is_ir;
@@ -618,6 +655,12 @@ impl ArgState {
 
         let table = scratch.next_arg_table(device)?;
         if self.is_ir_pso {
+            if let Some(va) = self.res_heap_va {
+                table.set_address(va, 0);
+            }
+            if let Some(va) = self.samp_heap_va {
+                table.set_address(va, 1);
+            }
             if let Some(top_va) = ir_top_ab {
                 // `libmetalirconverter` reads IRRootSignature from [[buffer(2)]].
                 table.set_address(top_va, 2);
@@ -1831,7 +1874,9 @@ fn encode_compute_pass(
                         args.apply_root_signature(rs);
                     }
                 }
-                ComputeCmd::SetDescriptorHeaps(_) => {}
+                ComputeCmd::SetDescriptorHeaps(heaps) => {
+                    args.apply_descriptor_heaps(device, heaps);
+                }
                 ComputeCmd::SetRoot32BitConstants {
                     root_param,
                     dest_offset,
@@ -2280,6 +2325,7 @@ fn apply_compute_snapshot(
     cur_rs: &mut Option<Arc<RootSignatureState>>,
     snap: &ComputeStateSnapshot,
 ) -> Mt4Result<()> {
+    args.apply_descriptor_heaps(device, &snap.descriptor_heaps);
     if let Some(h) = snap.root_signature {
         *cur_rs = device
             .tables
@@ -3569,6 +3615,7 @@ fn encode_render_pass(
             if let Some(rs) = pre_rs.as_ref() {
                 pre_args.apply_root_signature(rs);
             }
+            pre_args.apply_descriptor_heaps(device, &rp.initial_state.descriptor_heaps);
             let mut pre_pso: Option<Arc<PipelineState>> = rp.initial_state.pipeline.and_then(|h| {
                 pre_args.set_ir_pso(device.is_ir_pipeline(h));
                 device
@@ -4275,7 +4322,9 @@ fn encode_render_pass(
                     args.apply_root_signature(rs);
                 }
             }
-            RenderCmd::SetDescriptorHeaps(_) => {}
+            RenderCmd::SetDescriptorHeaps(heaps) => {
+                args.apply_descriptor_heaps(device, heaps);
+            }
             RenderCmd::SetRoot32BitConstants {
                 root_param,
                 dest_offset,
@@ -4838,6 +4887,7 @@ fn apply_graphics_snapshot(
     state: &mut GraphicsPassEncodeState,
     snap: &GraphicsStateSnapshot,
 ) -> Mt4Result<()> {
+    state.args.apply_descriptor_heaps(device, &snap.descriptor_heaps);
     if let Some(h) = snap.root_signature {
         state.cur_rs = device
             .tables

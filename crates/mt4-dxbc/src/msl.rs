@@ -483,6 +483,12 @@ fn build_standalone_dxbc_bindings(prog: &Sm5Program) -> Result<StandaloneBinding
         }
     }
 
+    if prog.stage == ShaderStage::Vertex && !prog.uavs.is_empty() {
+        return Err(DxbcError::EmitError(
+            "writable UAV resources in non-void vertex shader are unsupported in standalone MSL mode; use mt4-bindless mode".into(),
+        ));
+    }
+
     if let Some(key) = srv_uses_cmp.intersection(&srv_uses_non_cmp).next() {
         return Err(DxbcError::EmitError(format!(
             "SRV t{} (space {}) used for both depth-compare and non-compare ops in standalone MSL mode",
@@ -506,6 +512,11 @@ fn build_standalone_dxbc_bindings(prog: &Sm5Program) -> Result<StandaloneBinding
     cbs.sort_by_key(|(k, _)| *k);
     cbs.dedup_by_key(|(k, _)| *k);
     for (RegKey(space, reg), size_vec4s) in cbs {
+        if buf_slot > 30 {
+            return Err(DxbcError::EmitError(
+                "standalone MSL exceeds Metal's 31 buffer binding slots (0..=30); use mt4-bindless mode".into(),
+            ));
+        }
         let name = format!("cb_s{space}_b{reg}");
         let idx = buf_slot;
         buf_slot += 1;
@@ -545,6 +556,11 @@ fn build_standalone_dxbc_bindings(prog: &Sm5Program) -> Result<StandaloneBinding
     srv_bufs.sort();
     srv_bufs.dedup();
     for RegKey(space, reg) in srv_bufs {
+        if buf_slot > 30 {
+            return Err(DxbcError::EmitError(
+                "standalone MSL exceeds Metal's 31 buffer binding slots (0..=30); use mt4-bindless mode".into(),
+            ));
+        }
         let name = format!("srv_s{space}_t{reg}");
         let idx = buf_slot;
         buf_slot += 1;
@@ -584,6 +600,11 @@ fn build_standalone_dxbc_bindings(prog: &Sm5Program) -> Result<StandaloneBinding
     uav_bufs.sort();
     uav_bufs.dedup();
     for RegKey(space, reg) in uav_bufs {
+        if buf_slot > 30 {
+            return Err(DxbcError::EmitError(
+                "standalone MSL exceeds Metal's 31 buffer binding slots (0..=30); use mt4-bindless mode".into(),
+            ));
+        }
         let name = format!("uav_s{space}_u{reg}");
         let idx = buf_slot;
         buf_slot += 1;
@@ -4704,7 +4725,10 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                     ),
                     _ => unreachable!(),
                 };
-                let v4_expr = if is_signed {
+                let tex_is_signed = is_signed
+                    || (self.binding_model == MslBindingModel::Standalone
+                        && decl.return_type == ReturnType::Sint);
+                let v4_expr = if tex_is_signed {
                     "int4(as_type<int>(_aval), 0, 0, 0)"
                 } else {
                     "uint4(_aval, 0u, 0u, 0u)"
@@ -4712,11 +4736,19 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                 self.line(&format!("if ({bounds_cond}) {{"));
                 self.indent += 1;
                 if is_cmp {
-                    self.line("uint4 _exp4 = uint4(_acmp, 0u, 0u, 0u);");
-                    self.line(&format!(
-                        "_tex.atomic_compare_exchange_weak({coord_arg}, &_exp4, uint4(_aval, 0u, 0u, 0u));"
-                    ));
-                    self.line("_old = _exp4.x;");
+                    if tex_is_signed {
+                        self.line("int4 _exp4 = int4(as_type<int>(_acmp), 0, 0, 0);");
+                        self.line(&format!(
+                            "_tex.atomic_compare_exchange_weak({coord_arg}, &_exp4, int4(as_type<int>(_aval), 0, 0, 0));"
+                        ));
+                        self.line("_old = as_type<uint>(_exp4.x);");
+                    } else {
+                        self.line("uint4 _exp4 = uint4(_acmp, 0u, 0u, 0u);");
+                        self.line(&format!(
+                            "_tex.atomic_compare_exchange_weak({coord_arg}, &_exp4, uint4(_aval, 0u, 0u, 0u));"
+                        ));
+                        self.line("_old = _exp4.x;");
+                    }
                 } else {
                     let fn_name = match opcode {
                         Opcode::AtomicIAdd | Opcode::ImmAtomicIAdd => "atomic_fetch_add",
@@ -4738,7 +4770,7 @@ static inline uint4 mt4_pack_texel(int4 v) { return as_type<uint4>(v); }
                             )));
                         }
                     };
-                    if is_signed {
+                    if tex_is_signed {
                         self.line(&format!(
                             "_old = as_type<uint>(_tex.{fn_name}({coord_arg}, {v4_expr}).x);"
                         ));

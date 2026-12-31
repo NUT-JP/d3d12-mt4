@@ -7,13 +7,16 @@
 [![docs.rs](https://img.shields.io/docsrs/mt4-dxil?label=docs.rs)](https://docs.rs/mt4-dxil)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-Clean-room Rust Direct3D 12 to Apple Metal 4 translation pipeline for Apple Silicon (macOS 26+ and Wine 12 ARM64EC), plus standalone pure-Rust DXBC/DXIL inspection, disassembly/IR, Metal 3.1+/4 (MSL), and WebGPU (WGSL) shader compilers (macOS, Linux, Windows, and WebAssembly).
+Two complementary open-source projects in one clean-room Rust workspace:
 
-**[Try the Live WebAssembly & WebGPU Shader Playground →](https://nut-jp.github.io/d3d12-mt4/)** — drop any `.dxbc`, `.dxil`, or `.cso` shader in your browser to inspect SM4/5 disassembly or DXIL SSA IR, reflection bindings, emitted Metal Shading Language or WebGPU WGSL, and validate/run compute shaders live via WebGPU with zero server uploads and zero LLVM.
+1. **Standalone pure-Rust, zero-LLVM DXBC (SM4.0–5.1) & DXIL (SM6.0–6.6) → WebGPU (WGSL) & Metal 3.1+/4 (MSL) shader compilers** (`mt4-dxbc`, `mt4-dxil`, `npm/mt4-shader-wasm`, and the browser playground) — `#![forbid(unsafe_code)]`, portable across macOS, Linux, Windows, Node.js, Deno, Bun, Cloudflare Workers, and browsers with zero native dependencies.
+2. **Direct3D 12 to Apple Metal 4 translation runtime** (`mt4-hal`, `mt4-ir`, `mt4-core`, `mt4-wine`, `pe/`) — running unmodified Windows x86_64 D3D12 3D games and engines on Apple Silicon (macOS 26+ and Wine 12 ARM64EC) with zero LLVM, zero Apple shader binaries, and zero Rosetta 2.
 
-![Unmodified Microsoft D3D12Multithreading (SquidRoom, SM6.0 DXIL) rendered on Apple Metal 4 via d3d12-mt4](docs/images/d3d12_multithreading.png)
+**[Try the Live WebAssembly & WebGPU Shader Playground →](https://nut-jp.github.io/d3d12-mt4/)** — drop any `.dxbc`, `.dxil`, or `.cso` shader in your browser to inspect SM4/5 disassembly or DXIL SSA IR, reflection bindings, emitted WebGPU WGSL or Metal Shading Language, and validate/run compute shaders live via WebGPU with zero server uploads and zero LLVM.
 
-*Unmodified Microsoft DirectX-Graphics-Samples `D3D12Multithreading` (`SquidRoom`, SM6.0 DXIL compiled with `dxc.exe`, 3 parallel worker command-list threads, BC1 diffuse and normal maps, 2x2 PCF shadow mapping, and Enhanced Barriers) translated by pure-Rust `mt4-dxil` and `d3d12-mt4` onto Apple Metal 4 with zero Apple shader binaries and zero LLVM.*
+![Unmodified Godot Engine 4.8-stable 3D Platformer (Forward+, 223 SM6.6 DXIL shaders, 4x MSAA, 8K shadows) rendered on Apple Metal 4 via d3d12-mt4](docs/images/godot4_platformer_d3d12.png)
+
+*Unmodified Godot Engine 4.8-stable `3d/platformer` (`--rendering-driver d3d12 --rendering-method forward_plus`, `1280x720`, 4x MSAA, 8192×8192 directional shadows, Jolt Physics, 223 real SM6.6 DXIL shaders) translated by pure-Rust `mt4-dxil` and `d3d12-mt4` onto Apple Metal 4 (119.34 FPS warm steady-state, p50 8.335 ms on Apple M5 Max, zero LLVM, zero Apple binaries, zero Rosetta 2).*
 
 ## Verified unmodified external Direct3D 12 apps
 
@@ -21,6 +24,7 @@ All screenshots below come directly from the Metal 4 SwapChain backbuffer of unm
 
 | Unmodified Windows D3D12 app | Shader pipeline and exercised features | Captured Metal 4 frame |
 |---|---|---|
+| Godot Engine 4.8-stable `3d/platformer` (`Forward+`, `--rendering-driver d3d12`, `1280x720`) | Pure-Rust `mt4-dxil` (223 SM6.6 DXIL shaders with structured CFG lowering), clustered PBR lighting, 4x MSAA, 8192×8192 directional shadows, Jolt Physics, persistent `MTL4Archive` PSO cache (`119.34 FPS` avg / `p50 8.335 ms` / `p95 9.282 ms` / `p99 13.461 ms` warm steady-state on Apple M5 Max, 0 `[mt4-core]` errors) | ![Godot 4.8 Forward+ 3D Platformer on Metal 4](docs/images/godot4_platformer_d3d12.png) |
 | Godot Engine 4.8-stable (`Forward Mobile`, `--rendering-driver d3d12`) | Pure-Rust `mt4-dxil` (74+ SM6.6 DXIL compute/vertex/pixel shaders: `SceneForwardMobileShaderRD`, `SkyShaderRD`, `ShadowFrustumShaderRD`, `TonemapMobileShaderRD`, `CanvasShaderRD`), procedural sky, directional and omni PBR lighting with shadows, ACES tonemapping, `IDXGIOutput6` display query | ![Godot 4.8 D3D12 on Metal 4](docs/images/godot4_d3d12.png) |
 | Microsoft `D3D12Multithreading` (`SquidRoom`) | Pure-Rust `mt4-dxil` (SM6.0 DXIL), 3 parallel worker threads (`ID3D12GraphicsCommandList8`), Enhanced Barriers (`CreateCommittedResource3`), BC1 normal maps, 2x2 PCF shadows | ![D3D12Multithreading on Metal 4](docs/images/d3d12_multithreading.png) |
 | Microsoft `D3D12DynamicIndexing` (`occcity`) | Pure-Rust `mt4-dxil` (SM6.0 DXIL), unbounded `Texture2D[]` dynamic indexing, `D3D12_COMMAND_LIST_TYPE_BUNDLE` (`ExecuteBundle`), BC1 textures, `D32_FLOAT` depth | ![D3D12DynamicIndexing on Metal 4](docs/images/d3d12_dynamic_indexing.png) |
@@ -46,7 +50,8 @@ Apple `clang -fobjc-arc` compiles every Objective-C Metal 4 selector against the
 | `crates/mt4-ir` | `#![forbid(unsafe_code)]` POD stream decoder, pass segmenter, TBDR `LoadAction::Clear` and `StoreAction::DontCare` optimizer, cross-domain queue barrier splitter, and legacy plus Enhanced Barrier to Metal 4 stage barrier resolver |
 | `crates/mt4-dxbc` | Clean-room, zero-LLVM, `#![forbid(unsafe_code)]`, zero-dependency DXBC SM4.0, SM5.0, and SM5.1 to MSL 3.1+/4 and WebGPU WGSL translator (bindless and standalone direct-binding modes), reflection API, SM4/5 disassembler, StreamOutput kernel generator, and `dxbc2msl` CLI |
 | `crates/mt4-dxil` | Clean-room, zero-LLVM, `#![forbid(unsafe_code)]` DXIL (LLVM 3.7 bitcode, SM6.0 through SM6.6) to MSL 3.1+/4 and WebGPU WGSL compiler (bindless and standalone direct-binding modes), reflection API, SSA IR formatter, StreamOutput kernels, and `dxil2msl` CLI |
-| `crates/mt4-playground-wasm` | Zero-dependency WebAssembly bridge (`wasm32-unknown-unknown`) powering the browser Shader Playground (`playground/`) with MSL/WGSL output and live WebGPU validation/compute execution |
+| `crates/mt4-playground-wasm` | Zero-dependency WebAssembly bridge (`wasm32-unknown-unknown`) powering the browser Shader Playground (`playground/`) and `npm/mt4-shader-wasm` with MSL/WGSL output and live WebGPU validation/compute execution |
+| `npm/mt4-shader-wasm` | Zero-dependency ESM + TypeScript wrapper around `mt4_playground_wasm.wasm` for browsers, Node.js 18+, Deno, Bun, and Cloudflare Workers (`translateToWgsl`, `translateToMsl`, `createShaderCompiler`) |
 | `crates/mt4-shader` | `ShaderTranslator` trait, `DirectMslTranslator`, `DxbcMslTranslator`, `DxilMslTranslator`, `CompositeTranslator`, and an optional dynamic C-ABI loader (`MetalIrConverterTranslator`) for user-supplied Apple `libmetalirconverter.dylib` |
 | `crates/mt4-core` | D3D12 device, queues, allocators, parallel `Close()` command list compiler, bindless 24-byte `IrDescriptorTableEntry` heaps, 64-parameter root signatures, dynamic vertex strides, dual-source blending, compute-lowered StreamOutput (`SOSetTargets`), epoch-batched residency and deferred retirement, single-flight sharded PSO cache, heaps and placed resources, query heaps, sparse MRT support, and GPU-driven `ExecuteIndirect` and `SetPredication` |
 | `crates/mt4-wine` | Native `cdylib` (`d3d12mt4.so`) exposing the Wine unixlib entry point and `winemac.so` `CAMetalLayer` presentation bridge |
@@ -63,15 +68,28 @@ Apple `clang -fobjc-arc` compiles every Objective-C Metal 4 selector against the
 
 Measured on Apple M5 Max (18-core CPU, macOS 27.3.1, `rustc 1.95.0`):
 
-- **Workspace tests (`MTL_DEBUG_LAYER=1 cargo test --workspace`)**: 108 of 108 passed (105 unit and integration tests including `naga` WGSL validation and 5,000 `XorShift64` fuzz cases, plus 3 doctests), 0 failed, 0 ignored, and 0 Metal API Validation faults with zero Apple binaries configured.
+- **Workspace tests (`MTL_DEBUG_LAYER=1 cargo test --workspace`)**: 113 of 113 passed (110 unit and integration tests including `naga` WGSL validation, structured DXIL CFG tests, and 5,000 `XorShift64` fuzz cases, plus 3 doctests), 0 failed, 0 ignored, and 0 Metal API Validation faults with zero Apple binaries configured.
 - **Static analysis and rustdoc (`cargo clippy --workspace --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace`)**: 0 warnings across all 10 crates, binaries, tests, and examples.
 - **Standalone Metal 4 render example (`MTL_DEBUG_LAYER=1 cargo run -p mt4-hal --example triangle_render`)**: Passes pixel readback and PPM output verification under Metal API Validation.
 - **Formal verification (`python3 verification/mt4_ir_z3.py && cargo test -p mt4-ir --test formal_oracle`)**: 16 of 16 unbounded Z3 SMT theorems proven (68 D3D12 constants synced against `crates/mt4-ir/src/barrier.rs`) and 3 of 3 bounded operational oracle suites passed.
 - **Zero LLVM check (`cargo tree --workspace | grep -i llvm`)**: Empty output.
-- **Live 3D Direct3D 12 SwapChain apps**: Unmodified **Godot Engine 4.8-stable** (`--rendering-driver d3d12`, `Forward Mobile`, 74+ SM6.6 DXIL shaders, 0 D3D12 errors; `Forward+` initializes and compiles its clustered shaders with 0 MSL/D3D12 errors), unmodified Microsoft `D3D12Multithreading` (SM6.0 DXIL), unmodified Microsoft `D3D12DynamicIndexing` (SM6.0 DXIL + `ExecuteBundle`), unmodified `ocornut/imgui` `example_win32_directx12` (SM4/5 DXBC + waitable SwapChain), and built-in `pe/samples/d3d12_cube.c` (with `ResizeBuffers` 640x480 to 800x600) all render and pass frame verification on Apple Metal 4.
-- **External `vkd3d-proton` `d3d12.exe` conformance (pure Rust `mt4-dxbc` and `mt4-dxil`, `irconv=no`, zero Apple binaries, zero LLVM, zero Rosetta 2, `--jobs 4 --timeout 35`)**:
-  - **Core suite (53 tests, `--suite core`)**: 50 PASS, 0 FAIL, 3 SKIP, 0 CRASH, 0 TIMEOUT (50 of 50 runnable tests pass, or 100.0%, in 12.5 s). Passes include compute-lowered StreamOutput (`SOSetTargets` in `test_execute_indirect_state`), GPU-driven `SetPredication` (`test_execute_indirect_state_predication`: 1,572 of 1,572), `ExecuteIndirect` (direct, indirect count clamping, multi-dispatch, indirect root constants, indirect root descriptors, and indirect VBO offsets), all non-skipped Enhanced Barrier tests, sparse MRT, RTV/DSV/UAV clears, and compute CBV and `RWBuffer` workloads. The 3 skips require unadvertised tiers (`ExecuteIndirect` Tier 1.1 and `ID3D12Device12` castable formats).
-  - **Full non-stress suite (587 tests, `--suite all`)**: 309 PASS, 133 FAIL, 141 SKIP, 4 CRASH, 0 TIMEOUT (89.0 s; `test_map_resource` and `test_copy_texture` pass and `TIMEOUT` dropped from `2` to `0`). This total includes 42 pure-Rust DXIL and SM6 passes, covering `test_shader_instructions_dxil`, `test_atomic_instructions_dxil`, `test_bindless_cbv_dxil`, `test_bindless_srv_dxil`, `test_bindless_uav_dxil`, `test_bindless_uav_counter_dxil`, `test_bindless_samplers_dxil`, `test_dual_source_blending_dxil`, `test_face_culling_dxil`, `test_instance_id_dxil`, `test_shader_sm64_packed`, `test_shader_sm66_wave_size`, `test_fp16_rounding_behavior_sm62`, `test_derivative_hoisting_dxil`, `test_memory_model_uav_coherence_thread_group_dxil`, and `test_render_a8_dxil`. All 4 `CRASH` entries are upstream `vkd3d-proton` guest test bugs (3 tests omit `return;` after `skip(); destroy_test_context();`, and `test_clear_unordered_access_view_buffer` reads `BUFFER_SIZE / format_size` `uint32_t` values past a `BUFFER_SIZE`-byte readback buffer on 8-bit and 16-bit formats); `d3d12-mt4` has 0 crashes.
+- **Live 3D Direct3D 12 SwapChain apps**: Unmodified **Godot Engine 4.8-stable** `3d/platformer` (`--rendering-driver d3d12 --rendering-method forward_plus`, `1280x720`, 4x MSAA, 8K directional shadows, 223 SM6.6 DXIL shaders, `119.34 FPS` avg / `p50 8.335 ms` / `p95 9.282 ms` / `p99 13.461 ms` warm steady-state on Apple M5 Max, 181 measured frames after 60 warmup, thermal nominal, 0 `[mt4-core]` errors, 0 exact-black pixels), **Godot Engine 4.8-stable** `Forward Mobile` (74+ SM6.6 DXIL shaders, 0 D3D12 errors), unmodified Microsoft `D3D12Multithreading` (SM6.0 DXIL), unmodified Microsoft `D3D12DynamicIndexing` (SM6.0 DXIL + `ExecuteBundle`), unmodified `ocornut/imgui` `example_win32_directx12` (SM4/5 DXBC + waitable SwapChain), and built-in `pe/samples/d3d12_cube.c` (with `ResizeBuffers` 640x480 to 800x600) all render and pass frame verification on Apple Metal 4.
+
+### Real-world shader corpus validation
+
+Validated via `python3 scripts/verify_shader_corpus.py --verify-metal` (`naga 31.0.1` `ValidationFlags::all()` + `Capabilities::all()`, and batched `xcrun -sdk macosx metal -Werror`) without copying third-party shaders into the repository:
+
+| Corpus | Format | VS/PS/CS | WGSL (`naga` valid) | MSL 3.1 standalone `xcrun metal` | MSL 4 bindless `xcrun metal` | Validation / compile fails |
+|---|---|---:|---:|---:|---:|---:|
+| `vkd3d-proton` `d3d12.exe` + repo fixtures (1,167 unique containers) | DXBC (SM4/5) | 642 | 602/642 (93.8%) | 609/642 (94.9%) | 641/642 (99.8%) | **0** `naga`, **0** `xcrun metal` |
+| `vkd3d-proton` `d3d12.exe` + repo fixtures | DXIL (SM6.0–6.6) | 317 | 210/317 (66.2%, +13 W3C `subgroups`) | 239/317 (75.4%) | 277/317 (87.4%) | **0** `naga`, **0** `xcrun metal` |
+| Godot 4.8-stable `3d/platformer` (`Forward+`, dumped live) | DXIL (SM6.6) | 223 | 152/223 (68.2%, +1 W3C `subgroups`) | 189/223 (84.8%) | 223/223 (100.0%) | **0** `naga`, **0** `xcrun metal` |
+
+Remaining non-emitted shaders explicitly return typed errors for features outside the target's baseline (e.g., unbounded descriptor arrays, sampler feedback, RT acceleration structures, 64-bit scalars in baseline WGSL, or SM6.6 `createHandleFromHeap` outside `mt4-bindless`). Across **1,182 real shaders**, **every emitted WGSL and MSL shader passes `naga` and `xcrun metal -Werror` with zero errors**.
+
+- **External `vkd3d-proton` `d3d12.exe` conformance (pure Rust `mt4-dxbc` and `mt4-dxil`, `irconv=no`, zero Apple binaries, zero LLVM, zero Rosetta 2, `--jobs 4`)**:
+  - **Core suite (53 tests, `--suite core`)**: 50 PASS, 0 FAIL, 3 SKIP, 0 CRASH, 0 TIMEOUT (50 of 50 runnable tests pass, or 100.0%, in 18.2 s). Passes include compute-lowered StreamOutput (`SOSetTargets` in `test_execute_indirect_state`), GPU-driven `SetPredication` (`test_execute_indirect_state_predication`: 1,572 of 1,572), `ExecuteIndirect` (direct, indirect count clamping, multi-dispatch, indirect root constants, indirect root descriptors, and indirect VBO offsets), all non-skipped Enhanced Barrier tests, sparse MRT, RTV/DSV/UAV clears, and compute CBV and `RWBuffer` workloads. The 3 skips require unadvertised tiers (`ExecuteIndirect` Tier 1.1 and `ID3D12Device12` castable formats).
+  - **Full non-stress suite (587 tests, `--suite all`)**: 308 PASS, 133 FAIL, 141 SKIP, 3 CRASH, 2 TIMEOUT (103.9 s at default `--timeout 15`; `test_typed_buffers_many_objects_{dxbc,dxil}` also timed out at `--timeout 35`, while `test_clear_unordered_access_view_buffer` stopped crashing and now fails cleanly). This total includes pure-Rust DXIL and SM6 passes covering `test_shader_instructions_dxil`, `test_atomic_instructions_dxil`, `test_bindless_cbv_dxil`, `test_bindless_srv_dxil`, `test_bindless_uav_dxil`, `test_bindless_uav_counter_dxil`, `test_bindless_samplers_dxil`, `test_dual_source_blending_dxil`, `test_face_culling_dxil`, `test_instance_id_dxil`, `test_shader_sm64_packed`, `test_shader_sm66_wave_size`, `test_fp16_rounding_behavior_sm62`, `test_derivative_hoisting_dxil`, `test_memory_model_uav_coherence_thread_group_dxil`, and `test_render_a8_dxil`. All 3 `CRASH` entries are upstream `vkd3d-proton` guest test bugs (omitting `return;` after `skip(); destroy_test_context();`); `d3d12-mt4` has 0 crashes.
 
 ### Metal 4 vs Metal 3 benchmark (`mt4-bench`)
 
@@ -87,10 +105,10 @@ Interleaved warm steady-state runs (`--runs 7 --warmup 2`, Apple M5 Max, 18 CPUs
 
 ### Install prebuilt Wine 12 ARM64EC binaries (GitHub Releases)
 
-Download `d3d12-mt4-v0.2.0-macos-arm64-wine12-arm64ec.tar.gz` (and `SHA256SUMS.txt`) from the [v0.2.0 release](https://github.com/NUT-JP/d3d12-mt4/releases/tag/v0.2.0), unpack it, and install without `llvm-mingw` or Rust:
+Download `d3d12-mt4-v0.3.0-macos-arm64-wine12-arm64ec.tar.gz` (and `SHA256SUMS.txt`) from the [v0.3.0 release](https://github.com/NUT-JP/d3d12-mt4/releases/tag/v0.3.0), unpack it, and install without `llvm-mingw` or Rust:
 
 ```bash
-tar -xzf d3d12-mt4-v0.2.0-macos-arm64-wine12-arm64ec.tar.gz
+tar -xzf d3d12-mt4-v0.3.0-macos-arm64-wine12-arm64ec.tar.gz
 ./install_wine.sh install --wine-dir /path/to/wine [--prefix /path/to/wineprefix]
 # Or for a Yaagl app support dir (auto-syncs DIR/wineprefix/drive_c/windows/system32):
 ./install_wine.sh install --yaagl-dir "/path/to/Yaagl ZZZ OS"
@@ -132,6 +150,18 @@ let ir = mt4_dxil::format_dxil_ir(dxil_bytes)?;
 let out = mt4_dxil::translate_dxil_standalone(dxil_bytes)?;
 // out.translation.msl_source compiles directly with `xcrun metal -std=metal3.1`
 // out.bindings maps every D3D register/space to its direct Metal slot index
+```
+
+JavaScript / TypeScript / WebAssembly API (`npm/mt4-shader-wasm`, zero dependencies, ~1.5 MiB WASM — works in browsers, Node.js 18+, Deno, Bun, and Cloudflare Workers):
+
+```js
+import { translateToWgsl, translateToMsl, createShaderCompiler } from "./npm/mt4-shader-wasm/index.mjs";
+
+const wgsl = await translateToWgsl(dxilOrDxbcBytes);
+// wgsl.wgsl_source, wgsl.entry_point, wgsl.bindings (@group/@binding metadata)
+
+const compiler = await createShaderCompiler();
+const msl = compiler.translateToMsl(dxilOrDxbcBytes, { bindingModel: "standalone" });
 ```
 
 Published crates and API docs:

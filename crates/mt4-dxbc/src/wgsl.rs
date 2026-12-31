@@ -20,6 +20,7 @@ pub enum WgslBindingKind {
     Texture,
     DepthTexture,
     StorageTextureWrite,
+    StorageTextureReadWrite,
     Sampler,
     ComparisonSampler,
 }
@@ -69,7 +70,7 @@ struct ResEntry {
 enum CfBlock {
     If { seen_else: bool },
     Loop,
-    Switch { in_case: bool },
+    Switch { in_case: bool, has_default: bool },
 }
 
 fn need_ops(ops: &[Operand], n: usize) -> Result<(), DxbcError> {
@@ -92,11 +93,23 @@ pub fn emit_wgsl(
     let mut atomic_uavs = BTreeSet::new();
     let mut atomic_tgsms = BTreeSet::new();
     let mut counter_uavs = BTreeSet::new();
+    let mut rw_uav_textures = BTreeSet::new();
     let mut depth_srvs = BTreeSet::new();
     let mut cmp_samplers = BTreeSet::new();
 
     for inst in &prog.instructions {
         match inst.opcode {
+            Opcode::LdUavTyped => {
+                if let Some(uav) = inst
+                    .operands
+                    .iter()
+                    .find(|o| o.kind == OperandType::UnorderedAccessView)
+                {
+                    if let Some(id) = uav.indices.first().and_then(|i| i.as_imm()) {
+                        rw_uav_textures.insert(id);
+                    }
+                }
+            }
             Opcode::ImmAtomicAlloc | Opcode::ImmAtomicConsume => {
                 for op in &inst.operands {
                     if op.kind == OperandType::UnorderedAccessView {
@@ -283,6 +296,8 @@ pub fn emit_wgsl(
         let is_atomic_buf = is_buf && atomic_uavs.contains(&uav.id);
         let wgsl_kind = if is_buf {
             WgslBindingKind::StorageBufferReadWrite
+        } else if rw_uav_textures.contains(&uav.id) {
+            WgslBindingKind::StorageTextureReadWrite
         } else {
             WgslBindingKind::StorageTextureWrite
         };
@@ -484,13 +499,14 @@ fn wgsl_texture_type(dim: ResourceDim, ret: ReturnType, is_depth: bool) -> Resul
     })
 }
 
-fn wgsl_storage_tex_type(dim: ResourceDim, ret: ReturnType) -> Result<String, DxbcError> {
+fn wgsl_storage_tex_type(dim: ResourceDim, ret: ReturnType, read_write: bool) -> Result<String, DxbcError> {
     let f = wgsl_storage_tex_fmt(ret);
+    let access = if read_write { "read_write" } else { "write" };
     Ok(match dim {
-        ResourceDim::Texture1D => format!("texture_storage_1d<{f}, write>"),
-        ResourceDim::Texture2D => format!("texture_storage_2d<{f}, write>"),
-        ResourceDim::Texture2DArray => format!("texture_storage_2d_array<{f}, write>"),
-        ResourceDim::Texture3D => format!("texture_storage_3d<{f}, write>"),
+        ResourceDim::Texture1D => format!("texture_storage_1d<{f}, {access}>"),
+        ResourceDim::Texture2D => format!("texture_storage_2d<{f}, {access}>"),
+        ResourceDim::Texture2DArray => format!("texture_storage_2d_array<{f}, {access}>"),
+        ResourceDim::Texture3D => format!("texture_storage_3d<{f}, {access}>"),
         other => {
             return Err(DxbcError::EmitError(format!(
                 "unsupported WGSL storage texture dim {other:?}"
@@ -617,7 +633,15 @@ impl<'a> WgslEmitter<'a> {
                     );
                 }
                 WgslBindingKind::StorageTextureWrite => {
-                    let tty = wgsl_storage_tex_type(e.dim, e.ret)?;
+                    let tty = wgsl_storage_tex_type(e.dim, e.ret, false)?;
+                    let _ = writeln!(
+                        self.out,
+                        "@group(0) @binding({}) var {}: {};\n",
+                        e.binding, e.name, tty
+                    );
+                }
+                WgslBindingKind::StorageTextureReadWrite => {
+                    let tty = wgsl_storage_tex_type(e.dim, e.ret, true)?;
                     let _ = writeln!(
                         self.out,
                         "@group(0) @binding({}) var {}: {};\n",
@@ -771,14 +795,21 @@ impl<'a> WgslEmitter<'a> {
         let mut in_fields = Vec::new();
         let mut out_fields = Vec::new();
         let mut user_in_loc = 0u32;
+        let mut in_bindings: Vec<(usize, u32, String, SigComponentType, u8)> = Vec::new();
 
-        for el in &self.container.inputs {
+        for (idx, el) in self.container.inputs.iter().enumerate() {
             match el.system_value {
                 SystemValue::VertexId => {
-                    in_fields.push("    @builtin(vertex_index) sv_vid: u32,".to_string());
+                    if !in_fields.iter().any(|f: &String| f.contains("sv_vid")) {
+                        in_fields.push("    @builtin(vertex_index) sv_vid: u32,".to_string());
+                    }
+                    in_bindings.push((idx, el.register, "sv_vid".to_string(), el.component_type, el.mask));
                 }
                 SystemValue::InstanceId => {
-                    in_fields.push("    @builtin(instance_index) sv_iid: u32,".to_string());
+                    if !in_fields.iter().any(|f: &String| f.contains("sv_iid")) {
+                        in_fields.push("    @builtin(instance_index) sv_iid: u32,".to_string());
+                    }
+                    in_bindings.push((idx, el.register, "sv_iid".to_string(), el.component_type, el.mask));
                 }
                 _ => {
                     let cty = comp_ty_to_wgsl(el.component_type);
@@ -790,10 +821,11 @@ impl<'a> WgslEmitter<'a> {
                     } else {
                         ""
                     };
+                    let fname = format!("in_loc{user_in_loc}");
                     in_fields.push(format!(
-                        "    @location({user_in_loc}){interp} in_{}: vec4<{cty}>,",
-                        el.register
+                        "    @location({user_in_loc}){interp} {fname}: vec4<{cty}>,"
                     ));
+                    in_bindings.push((idx, el.register, fname, el.component_type, el.mask));
                     user_in_loc += 1;
                 }
             }
@@ -801,16 +833,16 @@ impl<'a> WgslEmitter<'a> {
 
         let mut has_pos = false;
         let mut out_loc = 0u32;
+        let mut out_bindings: Vec<(u32, String, SigComponentType, u8)> = Vec::new();
         for el in &self.container.outputs {
             if el.register >= 64 {
                 continue;
             }
-            if el.system_value == SystemValue::Position {
+            if el.system_value == SystemValue::Position && !has_pos {
                 has_pos = true;
-                out_fields.push(format!(
-                    "    @builtin(position) out_{}: vec4<f32>,",
-                    el.register
-                ));
+                let fname = format!("out_pos_{}", el.register);
+                out_fields.push(format!("    @builtin(position) {fname}: vec4<f32>,"));
+                out_bindings.push((el.register, fname, el.component_type, el.mask));
             } else {
                 let cty = comp_ty_to_wgsl(el.component_type);
                 let interp = if matches!(
@@ -821,10 +853,11 @@ impl<'a> WgslEmitter<'a> {
                 } else {
                     ""
                 };
+                let fname = format!("out_loc{out_loc}");
                 out_fields.push(format!(
-                    "    @location({out_loc}){interp} out_{}: vec4<{cty}>,",
-                    el.register
+                    "    @location({out_loc}){interp} {fname}: vec4<{cty}>,"
                 ));
+                out_bindings.push((el.register, fname, el.component_type, el.mask));
                 out_loc += 1;
             }
         }
@@ -848,17 +881,13 @@ impl<'a> WgslEmitter<'a> {
         self.out.push_str("};\n\n");
 
         let mut ret_build = String::from("var _out: Mt4VsOut;\n");
-        for el in &self.container.outputs {
-            if el.register >= 64 {
-                continue;
-            }
-            let r = el.register;
-            let expr = match el.component_type {
+        for (r, fname, cty, _mask) in &out_bindings {
+            let expr = match cty {
                 SigComponentType::Uint32 => format!("o_reg{r}"),
                 SigComponentType::Sint32 => format!("bitcast<vec4<i32>>(o_reg{r})"),
                 _ => format!("bitcast<vec4<f32>>(o_reg{r})"),
             };
-            let _ = writeln!(ret_build, "    _out.out_{r} = {expr};");
+            let _ = writeln!(ret_build, "    _out.{fname} = {expr};");
         }
         if !has_pos {
             ret_build.push_str("    _out._pos = vec4<f32>(0.0, 0.0, 0.0, 1.0);\n");
@@ -875,24 +904,27 @@ impl<'a> WgslEmitter<'a> {
         self.ret_stmt = format!("{{ {ret_build} }}");
         self.emit_register_arrays();
 
-        for el in &self.container.inputs {
-            if el.register >= 64 {
+        for (_idx, reg, fname, cty, mask) in &in_bindings {
+            if (*reg as usize) >= self.max_input_reg {
                 continue;
             }
-            match el.system_value {
-                SystemValue::VertexId => {
-                    self.line(&format!("v_reg{}.x = in.sv_vid;", el.register));
-                }
-                SystemValue::InstanceId => {
-                    self.line(&format!("v_reg{}.x = in.sv_iid;", el.register));
-                }
-                _ => {
-                    let expr = if el.component_type == SigComponentType::Uint32 {
-                        format!("in.in_{}", el.register)
-                    } else {
-                        format!("bitcast<vec4<u32>>(in.in_{})", el.register)
-                    };
-                    self.line(&format!("v_reg{} = {expr};", el.register));
+            if fname == "sv_vid" || fname == "sv_iid" {
+                self.line(&format!("v_reg{reg}.x = in.{fname};"));
+            } else {
+                let expr = if *cty == SigComponentType::Uint32 {
+                    format!("in.{fname}")
+                } else {
+                    format!("bitcast<vec4<u32>>(in.{fname})")
+                };
+                if *mask == 0 || *mask == 0xF {
+                    self.line(&format!("v_reg{reg} = {expr};"));
+                } else {
+                    for c in 0..4 {
+                        if (mask & (1 << c)) != 0 {
+                            let ch = lane_ch(c);
+                            self.line(&format!("v_reg{reg}.{ch} = {expr}.{ch};"));
+                        }
+                    }
                 }
             }
         }
@@ -907,28 +939,38 @@ impl<'a> WgslEmitter<'a> {
     fn emit_pixel_entry(&mut self) -> Result<(), DxbcError> {
         let mut in_fields = Vec::new();
         let mut in_loc = 0u32;
+        let mut ps_in_bindings: Vec<(u32, String, SystemValue, SigComponentType, u8)> = Vec::new();
+        let mut has_pos_in = false;
+        let mut has_ff_in = false;
+        let mut has_si_in = false;
         for el in &self.container.inputs {
             if el.register >= 64 {
                 continue;
             }
             match el.system_value {
                 SystemValue::Position => {
-                    in_fields.push(format!(
-                        "    @builtin(position) in_{}: vec4<f32>,",
-                        el.register
-                    ));
+                    let fname = "in_sv_pos".to_string();
+                    if !has_pos_in {
+                        has_pos_in = true;
+                        in_fields.push(format!("    @builtin(position) {fname}: vec4<f32>,"));
+                    }
+                    ps_in_bindings.push((el.register, fname, el.system_value, el.component_type, el.mask));
                 }
                 SystemValue::IsFrontFace => {
-                    in_fields.push(format!(
-                        "    @builtin(front_facing) in_ff_{}: bool,",
-                        el.register
-                    ));
+                    let fname = "in_sv_ff".to_string();
+                    if !has_ff_in {
+                        has_ff_in = true;
+                        in_fields.push(format!("    @builtin(front_facing) {fname}: bool,"));
+                    }
+                    ps_in_bindings.push((el.register, fname, el.system_value, el.component_type, el.mask));
                 }
                 SystemValue::SampleIndex => {
-                    in_fields.push(format!(
-                        "    @builtin(sample_index) in_si_{}: u32,",
-                        el.register
-                    ));
+                    let fname = "in_sv_si".to_string();
+                    if !has_si_in {
+                        has_si_in = true;
+                        in_fields.push(format!("    @builtin(sample_index) {fname}: u32,"));
+                    }
+                    ps_in_bindings.push((el.register, fname, el.system_value, el.component_type, el.mask));
                 }
                 _ => {
                     let cty = comp_ty_to_wgsl(el.component_type);
@@ -940,10 +982,11 @@ impl<'a> WgslEmitter<'a> {
                     } else {
                         ""
                     };
+                    let fname = format!("in_loc{in_loc}");
                     in_fields.push(format!(
-                        "    @location({in_loc}){interp} in_{}: vec4<{cty}>,",
-                        el.register
+                        "    @location({in_loc}){interp} {fname}: vec4<{cty}>,"
                     ));
+                    ps_in_bindings.push((el.register, fname, el.system_value, el.component_type, el.mask));
                     in_loc += 1;
                 }
             }
@@ -951,14 +994,17 @@ impl<'a> WgslEmitter<'a> {
 
         let mut out_fields = Vec::new();
         let mut has_depth = false;
+        let mut seen_out_locs = BTreeSet::new();
         for el in &self.container.outputs {
             if el.system_value == SystemValue::Depth
                 || el.system_value == SystemValue::DepthGreaterEqual
                 || el.system_value == SystemValue::DepthLessEqual
             {
-                has_depth = true;
-                out_fields.push("    @builtin(frag_depth) depth: f32,".to_string());
-            } else if el.register < 8 {
+                if !has_depth {
+                    has_depth = true;
+                    out_fields.push("    @builtin(frag_depth) depth: f32,".to_string());
+                }
+            } else if el.register < 8 && seen_out_locs.insert(el.register) {
                 let cty = comp_ty_to_wgsl(el.component_type);
                 out_fields.push(format!(
                     "    @location({}) out_{}: vec4<{cty}>,",
@@ -988,6 +1034,8 @@ impl<'a> WgslEmitter<'a> {
             "return;".to_string()
         } else {
             let mut rb = String::from("var _out: Mt4PsOut;\n");
+            let mut wrote_depth = false;
+            let mut wrote_out_locs = BTreeSet::new();
             for el in &self.container.outputs {
                 if matches!(
                     el.system_value,
@@ -995,8 +1043,11 @@ impl<'a> WgslEmitter<'a> {
                         | SystemValue::DepthGreaterEqual
                         | SystemValue::DepthLessEqual
                 ) {
-                    rb.push_str("    _out.depth = o_depth;\n");
-                } else if el.register < 8 {
+                    if !wrote_depth {
+                        wrote_depth = true;
+                        rb.push_str("    _out.depth = o_depth;\n");
+                    }
+                } else if el.register < 8 && wrote_out_locs.insert(el.register) {
                     let r = el.register;
                     let expr = match el.component_type {
                         SigComponentType::Uint32 => format!("o_reg{r}"),
@@ -1029,27 +1080,32 @@ impl<'a> WgslEmitter<'a> {
         };
         self.emit_register_arrays();
 
-        for el in &self.container.inputs {
-            if el.register >= 64 {
-                continue;
-            }
-            match el.system_value {
+        for (reg, fname, sys_val, cty, mask) in &ps_in_bindings {
+            match sys_val {
                 SystemValue::IsFrontFace => {
                     self.line(&format!(
-                        "v_reg{}.x = select(0u, 0xFFFFFFFFu, in.in_ff_{});",
-                        el.register, el.register
+                        "v_reg{reg}.x = select(0u, 0xFFFFFFFFu, in.{fname});"
                     ));
                 }
                 SystemValue::SampleIndex => {
-                    self.line(&format!("v_reg{}.x = in.in_si_{};", el.register, el.register));
+                    self.line(&format!("v_reg{reg}.x = in.{fname};"));
                 }
                 _ => {
-                    let expr = if el.component_type == SigComponentType::Uint32 {
-                        format!("in.in_{}", el.register)
+                    let expr = if *cty == SigComponentType::Uint32 {
+                        format!("in.{fname}")
                     } else {
-                        format!("bitcast<vec4<u32>>(in.in_{})", el.register)
+                        format!("bitcast<vec4<u32>>(in.{fname})")
                     };
-                    self.line(&format!("v_reg{} = {expr};", el.register));
+                    if *mask == 0 || *mask == 0xF {
+                        self.line(&format!("v_reg{reg} = {expr};"));
+                    } else {
+                        for c in 0..4 {
+                            if (mask & (1 << c)) != 0 {
+                                let ch = lane_ch(c);
+                                self.line(&format!("v_reg{reg}.{ch} = {expr}.{ch};"));
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1440,7 +1496,10 @@ impl<'a> WgslEmitter<'a> {
                 self.line(&format!("switch ({c}) {{"));
                 self.indent += 1;
                 self.control_depth += 1;
-                self.cf_stack.push(CfBlock::Switch { in_case: false });
+                self.cf_stack.push(CfBlock::Switch {
+                    in_case: false,
+                    has_default: false,
+                });
             }
             Opcode::Case => {
                 need_ops(ops, 1)?;
@@ -1448,7 +1507,7 @@ impl<'a> WgslEmitter<'a> {
                     return Err(DxbcError::DecodeError("switch case selector must be immediate".into()));
                 }
                 let was_in_case = match self.cf_stack.last_mut() {
-                    Some(CfBlock::Switch { in_case }) => {
+                    Some(CfBlock::Switch { in_case, .. }) => {
                         let prev = *in_case;
                         *in_case = true;
                         prev
@@ -1465,9 +1524,13 @@ impl<'a> WgslEmitter<'a> {
             }
             Opcode::Default => {
                 let was_in_case = match self.cf_stack.last_mut() {
-                    Some(CfBlock::Switch { in_case }) => {
+                    Some(CfBlock::Switch {
+                        in_case,
+                        has_default,
+                    }) => {
                         let prev = *in_case;
                         *in_case = true;
+                        *has_default = true;
                         prev
                     }
                     _ => return Err(DxbcError::DecodeError("default outside switch".into())),
@@ -1480,13 +1543,19 @@ impl<'a> WgslEmitter<'a> {
                 self.indent += 1;
             }
             Opcode::EndSwitch => {
-                let in_case = match self.cf_stack.pop() {
-                    Some(CfBlock::Switch { in_case }) => in_case,
+                let (in_case, has_default) = match self.cf_stack.pop() {
+                    Some(CfBlock::Switch {
+                        in_case,
+                        has_default,
+                    }) => (in_case, has_default),
                     _ => return Err(DxbcError::DecodeError("unmatched endswitch".into())),
                 };
                 if in_case {
                     self.indent = self.indent.saturating_sub(1);
                     self.line("}");
+                }
+                if !has_default {
+                    self.line("default: {}");
                 }
                 self.indent = self.indent.saturating_sub(1);
                 self.control_depth = self.control_depth.saturating_sub(1);
@@ -1608,13 +1677,42 @@ impl<'a> WgslEmitter<'a> {
                             Opcode::Exp => format!("exp2({a})"),
                             Opcode::Log => format!("log2({a})"),
                             Opcode::Frc => format!("fract({a})"),
-                            Opcode::RoundNe => format!("roundEven({a})"),
+                            Opcode::RoundNe => format!("round({a})"),
                             Opcode::RoundNi => format!("floor({a})"),
                             Opcode::RoundPi => format!("ceil({a})"),
                             Opcode::RoundZ => format!("trunc({a})"),
                             _ => unreachable!(),
                         };
                         self.write_f32(&ops[0], i, &e, sat)?;
+                    }
+                }
+            }
+            Opcode::F16ToF32 => {
+                need_ops(ops, 2)?;
+                let mask = ops[0].write_mask();
+                for i in 0..4 {
+                    if (mask & (1 << i)) != 0 {
+                        let a = self.read_u32(&ops[1], i);
+                        self.write_f32(
+                            &ops[0],
+                            i,
+                            &format!("unpack2x16float(({a}) & 0xFFFFu).x"),
+                            sat,
+                        )?;
+                    }
+                }
+            }
+            Opcode::F32ToF16 => {
+                need_ops(ops, 2)?;
+                let mask = ops[0].write_mask();
+                for i in 0..4 {
+                    if (mask & (1 << i)) != 0 {
+                        let a = self.read_f32(&ops[1], i);
+                        self.write_u32(
+                            &ops[0],
+                            i,
+                            &format!("(pack2x16float(vec2<f32>({a}, 0.0)) & 0xFFFFu)"),
+                        )?;
                     }
                 }
             }
@@ -1843,12 +1941,40 @@ impl<'a> WgslEmitter<'a> {
                 let Some((name, is_atomic, _)) = self.buf_target(&ops[2]) else {
                     return Ok(());
                 };
+                let tgsm_words = if ops[2].kind == OperandType::ThreadGroupSharedMemory {
+                    ops[2]
+                        .indices
+                        .first()
+                        .and_then(|i| i.as_imm())
+                        .and_then(|idx| self.prog.tgsms.iter().find(|t| t.index == idx))
+                        .map(|t| (t.byte_size.max(4) as usize).div_ceil(4))
+                } else {
+                    None
+                };
                 let byte_off = self.read_u32(&ops[1], 0);
                 let base_w = format!("(({byte_off}) >> 2u)");
                 let mask = ops[0].write_mask();
                 for i in 0..4 {
                     if (mask & (1 << i)) != 0 {
-                        let expr = if is_atomic {
+                        let expr = if let Some(max_w) = tgsm_words {
+                            if let Some(imm) = ops[1].imm32.first().filter(|_| ops[1].kind == OperandType::Immediate32) {
+                                let wi = (*imm as usize) / 4 + i;
+                                if wi >= max_w {
+                                    "0u".to_string()
+                                } else if is_atomic {
+                                    format!("atomicLoad(&{name}[{wi}u])")
+                                } else {
+                                    format!("{name}[{wi}u]")
+                                }
+                            } else {
+                                let clamped = format!("min({base_w} + {i}u, {}u)", max_w - 1);
+                                if is_atomic {
+                                    format!("atomicLoad(&{name}[{clamped}])")
+                                } else {
+                                    format!("{name}[{clamped}]")
+                                }
+                            }
+                        } else if is_atomic {
                             format!("atomicLoad(&{name}[{base_w} + {i}u])")
                         } else {
                             format!("{name}[{base_w} + {i}u]")
@@ -1926,9 +2052,14 @@ impl<'a> WgslEmitter<'a> {
             Opcode::AtomicIAdd | Opcode::AtomicAnd | Opcode::AtomicOr | Opcode::AtomicXor
             | Opcode::AtomicUMin | Opcode::AtomicUMax => {
                 need_ops(ops, 3)?;
-                let Some((name, _, _)) = self.buf_target(&ops[0]) else {
+                let Some((name, is_atomic, _)) = self.buf_target(&ops[0]) else {
                     return Ok(());
                 };
+                if !is_atomic {
+                    return Err(DxbcError::EmitError(
+                        "WGSL backend does not support atomic operations on storage textures".into(),
+                    ));
+                }
                 let byte_off = self.read_u32(&ops[1], 0);
                 let val = self.read_u32(&ops[2], 0);
                 let w = format!("(({byte_off}) >> 2u)");
@@ -1945,9 +2076,14 @@ impl<'a> WgslEmitter<'a> {
             }
             Opcode::AtomicCmpStore => {
                 need_ops(ops, 4)?;
-                let Some((name, _, _)) = self.buf_target(&ops[0]) else {
+                let Some((name, is_atomic, _)) = self.buf_target(&ops[0]) else {
                     return Ok(());
                 };
+                if !is_atomic {
+                    return Err(DxbcError::EmitError(
+                        "WGSL backend does not support atomic operations on storage textures".into(),
+                    ));
+                }
                 let byte_off = self.read_u32(&ops[1], 0);
                 let cmp = self.read_u32(&ops[2], 0);
                 let val = self.read_u32(&ops[3], 0);
@@ -1961,9 +2097,14 @@ impl<'a> WgslEmitter<'a> {
             | Opcode::ImmAtomicXor | Opcode::ImmAtomicUMin | Opcode::ImmAtomicUMax
             | Opcode::ImmAtomicExch => {
                 need_ops(ops, 4)?;
-                let Some((name, _, _)) = self.buf_target(&ops[1]) else {
+                let Some((name, is_atomic, _)) = self.buf_target(&ops[1]) else {
                     return Ok(());
                 };
+                if !is_atomic {
+                    return Err(DxbcError::EmitError(
+                        "WGSL backend does not support atomic operations on storage textures".into(),
+                    ));
+                }
                 let byte_off = self.read_u32(&ops[2], 0);
                 let val = self.read_u32(&ops[3], 0);
                 let w = format!("(({byte_off}) >> 2u)");
@@ -1986,9 +2127,14 @@ impl<'a> WgslEmitter<'a> {
             }
             Opcode::ImmAtomicCmpExch => {
                 need_ops(ops, 5)?;
-                let Some((name, _, _)) = self.buf_target(&ops[1]) else {
+                let Some((name, is_atomic, _)) = self.buf_target(&ops[1]) else {
                     return Ok(());
                 };
+                if !is_atomic {
+                    return Err(DxbcError::EmitError(
+                        "WGSL backend does not support atomic operations on storage textures".into(),
+                    ));
+                }
                 let byte_off = self.read_u32(&ops[2], 0);
                 let cmp = self.read_u32(&ops[3], 0);
                 let val = self.read_u32(&ops[4], 0);
@@ -2012,24 +2158,50 @@ impl<'a> WgslEmitter<'a> {
                 let Some(smp) = self.res_entry(&ops[3]).cloned() else {
                     return Ok(());
                 };
-                let uv = format!(
-                    "vec2<f32>({}, {})",
-                    self.read_f32(&ops[1], 0),
-                    self.read_f32(&ops[1], 1)
-                );
+                let coord = match tex.dim {
+                    ResourceDim::Texture1D => self.read_f32(&ops[1], 0),
+                    ResourceDim::Texture2DArray => format!(
+                        "vec2<f32>({}, {}), i32(max(0.0, round({})))",
+                        self.read_f32(&ops[1], 0),
+                        self.read_f32(&ops[1], 1),
+                        self.read_f32(&ops[1], 2)
+                    ),
+                    ResourceDim::TextureCubeArray => format!(
+                        "vec3<f32>({}, {}, {}), i32(max(0.0, round({})))",
+                        self.read_f32(&ops[1], 0),
+                        self.read_f32(&ops[1], 1),
+                        self.read_f32(&ops[1], 2),
+                        self.read_f32(&ops[1], 3)
+                    ),
+                    ResourceDim::Texture3D | ResourceDim::TextureCube => format!(
+                        "vec3<f32>({}, {}, {})",
+                        self.read_f32(&ops[1], 0),
+                        self.read_f32(&ops[1], 1),
+                        self.read_f32(&ops[1], 2)
+                    ),
+                    _ => format!(
+                        "vec2<f32>({}, {})",
+                        self.read_f32(&ops[1], 0),
+                        self.read_f32(&ops[1], 1)
+                    ),
+                };
                 let call = if inst.opcode == Opcode::SampleL {
                     let lod = self.read_f32(&ops[4], 0);
-                    format!("textureSampleLevel({}, {}, {uv}, {lod})", tex.name, smp.name)
+                    format!("textureSampleLevel({}, {}, {coord}, {lod})", tex.name, smp.name)
                 } else if self.control_depth > 0 || self.prog.stage != ShaderStage::Pixel {
-                    format!("textureSampleLevel({}, {}, {uv}, 0.0)", tex.name, smp.name)
+                    format!("textureSampleLevel({}, {}, {coord}, 0.0)", tex.name, smp.name)
                 } else if inst.opcode == Opcode::SampleB {
                     let bias = self.read_f32(&ops[4], 0);
-                    format!("textureSampleBias({}, {}, {uv}, {bias})", tex.name, smp.name)
+                    format!("textureSampleBias({}, {}, {coord}, {bias})", tex.name, smp.name)
                 } else {
-                    format!("textureSample({}, {}, {uv})", tex.name, smp.name)
+                    format!("textureSample({}, {}, {coord})", tex.name, smp.name)
                 };
                 let tmp = self.next_tmp("smp");
-                self.line(&format!("let {tmp} = bitcast<vec4<u32>>({call});"));
+                if tex.wgsl_kind == WgslBindingKind::DepthTexture {
+                    self.line(&format!("let {tmp} = bitcast<vec4<u32>>(vec4<f32>({call}));"));
+                } else {
+                    self.line(&format!("let {tmp} = bitcast<vec4<u32>>({call});"));
+                }
                 let mask = ops[0].write_mask();
                 for i in 0..4 {
                     if (mask & (1 << i)) != 0 {
@@ -2050,23 +2222,44 @@ impl<'a> WgslEmitter<'a> {
                 let Some(smp) = self.res_entry(&ops[3]).cloned() else {
                     return Ok(());
                 };
-                let uv = format!(
-                    "vec2<f32>({}, {})",
-                    self.read_f32(&ops[1], 0),
-                    self.read_f32(&ops[1], 1)
-                );
+                let coord = match tex.dim {
+                    ResourceDim::Texture2DArray => format!(
+                        "vec2<f32>({}, {}), i32(max(0.0, round({})))",
+                        self.read_f32(&ops[1], 0),
+                        self.read_f32(&ops[1], 1),
+                        self.read_f32(&ops[1], 2)
+                    ),
+                    ResourceDim::TextureCubeArray => format!(
+                        "vec3<f32>({}, {}, {}), i32(max(0.0, round({})))",
+                        self.read_f32(&ops[1], 0),
+                        self.read_f32(&ops[1], 1),
+                        self.read_f32(&ops[1], 2),
+                        self.read_f32(&ops[1], 3)
+                    ),
+                    ResourceDim::TextureCube => format!(
+                        "vec3<f32>({}, {}, {})",
+                        self.read_f32(&ops[1], 0),
+                        self.read_f32(&ops[1], 1),
+                        self.read_f32(&ops[1], 2)
+                    ),
+                    _ => format!(
+                        "vec2<f32>({}, {})",
+                        self.read_f32(&ops[1], 0),
+                        self.read_f32(&ops[1], 1)
+                    ),
+                };
                 let cmp_ref = self.read_f32(&ops[4], 0);
                 let call = if inst.opcode == Opcode::SampleCLz
                     || self.control_depth > 0
                     || self.prog.stage != ShaderStage::Pixel
                 {
                     format!(
-                        "textureSampleCompareLevel({}, {}, {uv}, {cmp_ref})",
+                        "textureSampleCompareLevel({}, {}, {coord}, {cmp_ref})",
                         tex.name, smp.name
                     )
                 } else {
                     format!(
-                        "textureSampleCompare({}, {}, {uv}, {cmp_ref})",
+                        "textureSampleCompare({}, {}, {coord}, {cmp_ref})",
                         tex.name, smp.name
                     )
                 };
@@ -2082,15 +2275,47 @@ impl<'a> WgslEmitter<'a> {
                 let Some(tex) = self.res_entry(&ops[2]).cloned() else {
                     return Ok(());
                 };
+                if matches!(
+                    tex.dim,
+                    ResourceDim::Buffer | ResourceDim::RawBuffer | ResourceDim::StructuredBuffer
+                ) {
+                    let cx = self.read_u32(&ops[1], 0);
+                    let tmp = self.next_tmp("ld");
+                    if tex.wgsl_kind == WgslBindingKind::StorageBufferReadWrite && tex.is_atomic_buf {
+                        self.line(&format!(
+                            "let {tmp} = vec4<u32>(atomicLoad(&{}[{cx}]), 0u, 0u, 0u);",
+                            tex.name
+                        ));
+                    } else {
+                        self.line(&format!(
+                            "let {tmp} = vec4<u32>({}[{cx}], 0u, 0u, 0u);",
+                            tex.name
+                        ));
+                    }
+                    let mask = ops[0].write_mask();
+                    for i in 0..4 {
+                        if (mask & (1 << i)) != 0 {
+                            let c = lane_ch(ops[2].swizzle_lane(i));
+                            self.write_u32(&ops[0], i, &format!("{tmp}.{c}"))?;
+                        }
+                    }
+                    return Ok(());
+                }
                 let cx = self.read_i32(&ops[1], 0);
                 let cy = self.read_i32(&ops[1], 1);
+                let cz = self.read_i32(&ops[1], 2);
                 let lod = self.read_i32(&ops[1], 3);
                 let call = match tex.dim {
+                    ResourceDim::Texture1D => {
+                        format!("textureLoad({}, {cx}, {lod})", tex.name)
+                    }
                     ResourceDim::Texture2D => {
                         format!("textureLoad({}, vec2<i32>({cx}, {cy}), {lod})", tex.name)
                     }
+                    ResourceDim::Texture2DArray => {
+                        format!("textureLoad({}, vec2<i32>({cx}, {cy}), {cz}, {lod})", tex.name)
+                    }
                     ResourceDim::Texture3D => {
-                        let cz = self.read_i32(&ops[1], 2);
                         format!("textureLoad({}, vec3<i32>({cx}, {cy}, {cz}), {lod})", tex.name)
                     }
                     _ => {
@@ -2098,6 +2323,64 @@ impl<'a> WgslEmitter<'a> {
                     }
                 };
                 let tmp = self.next_tmp("ld");
+                if tex.wgsl_kind == WgslBindingKind::DepthTexture {
+                    self.line(&format!("let {tmp} = bitcast<vec4<u32>>(vec4<f32>({call}));"));
+                } else {
+                    self.line(&format!("let {tmp} = bitcast<vec4<u32>>({call});"));
+                }
+                let mask = ops[0].write_mask();
+                for i in 0..4 {
+                    if (mask & (1 << i)) != 0 {
+                        let c = lane_ch(ops[2].swizzle_lane(i));
+                        self.write_u32(&ops[0], i, &format!("{tmp}.{c}"))?;
+                    }
+                }
+            }
+            Opcode::LdUavTyped => {
+                need_ops(ops, 3)?;
+                let Some(tex) = self.res_entry(&ops[2]).cloned() else {
+                    return Ok(());
+                };
+                if matches!(
+                    tex.dim,
+                    ResourceDim::Buffer | ResourceDim::RawBuffer | ResourceDim::StructuredBuffer
+                ) {
+                    let cx = self.read_u32(&ops[1], 0);
+                    let tmp = self.next_tmp("uavld");
+                    if tex.is_atomic_buf {
+                        self.line(&format!(
+                            "let {tmp} = vec4<u32>(atomicLoad(&{}[{cx}]), 0u, 0u, 0u);",
+                            tex.name
+                        ));
+                    } else {
+                        self.line(&format!(
+                            "let {tmp} = vec4<u32>({}[{cx}], 0u, 0u, 0u);",
+                            tex.name
+                        ));
+                    }
+                    let mask = ops[0].write_mask();
+                    for i in 0..4 {
+                        if (mask & (1 << i)) != 0 {
+                            let c = lane_ch(ops[2].swizzle_lane(i));
+                            self.write_u32(&ops[0], i, &format!("{tmp}.{c}"))?;
+                        }
+                    }
+                    return Ok(());
+                }
+                let cx = self.read_i32(&ops[1], 0);
+                let cy = self.read_i32(&ops[1], 1);
+                let cz = self.read_i32(&ops[1], 2);
+                let call = match tex.dim {
+                    ResourceDim::Texture1D => format!("textureLoad({}, {cx})", tex.name),
+                    ResourceDim::Texture2DArray => {
+                        format!("textureLoad({}, vec2<i32>({cx}, {cy}), {cz})", tex.name)
+                    }
+                    ResourceDim::Texture3D => {
+                        format!("textureLoad({}, vec3<i32>({cx}, {cy}, {cz}))", tex.name)
+                    }
+                    _ => format!("textureLoad({}, vec2<i32>({cx}, {cy}))", tex.name),
+                };
+                let tmp = self.next_tmp("uavld");
                 self.line(&format!("let {tmp} = bitcast<vec4<u32>>({call});"));
                 let mask = ops[0].write_mask();
                 for i in 0..4 {
@@ -2107,13 +2390,220 @@ impl<'a> WgslEmitter<'a> {
                     }
                 }
             }
+            Opcode::ResInfo => {
+                need_ops(ops, 3)?;
+                let Some(tex) = self.res_entry(&ops[2]).cloned() else {
+                    return Ok(());
+                };
+                let lod = self.read_u32(&ops[1], 0);
+                let is_uav_storage = matches!(
+                    tex.wgsl_kind,
+                    WgslBindingKind::StorageTextureWrite | WgslBindingKind::StorageTextureReadWrite
+                );
+                let is_buf = matches!(
+                    tex.dim,
+                    ResourceDim::Buffer | ResourceDim::RawBuffer | ResourceDim::StructuredBuffer
+                );
+                let (w_expr, h_expr, d_expr, m_expr) = if is_buf {
+                    (
+                        format!("arrayLength(&{})", tex.name),
+                        "0u".to_string(),
+                        "0u".to_string(),
+                        "1u".to_string(),
+                    )
+                } else {
+                    let dims = if is_uav_storage {
+                        format!("textureDimensions({})", tex.name)
+                    } else {
+                        format!("textureDimensions({}, {lod})", tex.name)
+                    };
+                    let levels = if is_uav_storage {
+                        "1u".to_string()
+                    } else {
+                        format!("textureNumLevels({})", tex.name)
+                    };
+                    match tex.dim {
+                        ResourceDim::Texture1D => (dims, "1u".to_string(), "1u".to_string(), levels),
+                        ResourceDim::Texture2D | ResourceDim::TextureCube => {
+                            let dtmp = self.next_tmp("rdim");
+                            self.line(&format!("let {dtmp} = {dims};"));
+                            (
+                                format!("{dtmp}.x"),
+                                format!("{dtmp}.y"),
+                                if tex.dim == ResourceDim::TextureCube {
+                                    "6u".to_string()
+                                } else {
+                                    "1u".to_string()
+                                },
+                                levels,
+                            )
+                        }
+                        ResourceDim::Texture2DArray => {
+                            let dtmp = self.next_tmp("rdim");
+                            self.line(&format!("let {dtmp} = {dims};"));
+                            (
+                                format!("{dtmp}.x"),
+                                format!("{dtmp}.y"),
+                                format!("textureNumLayers({})", tex.name),
+                                levels,
+                            )
+                        }
+                        ResourceDim::Texture3D => {
+                            let dtmp = self.next_tmp("rdim");
+                            self.line(&format!("let {dtmp} = {dims};"));
+                            (
+                                format!("{dtmp}.x"),
+                                format!("{dtmp}.y"),
+                                format!("{dtmp}.z"),
+                                levels,
+                            )
+                        }
+                        _ => {
+                            let dtmp = self.next_tmp("rdim");
+                            self.line(&format!("let {dtmp} = {dims};"));
+                            (
+                                format!("{dtmp}.x"),
+                                format!("{dtmp}.y"),
+                                "1u".to_string(),
+                                levels,
+                            )
+                        }
+                    }
+                };
+                let is_uint_ret = (inst.controls & 0x2) != 0;
+                let vals = [w_expr, h_expr, d_expr, m_expr];
+                let mask = ops[0].write_mask();
+                for i in 0..4 {
+                    if (mask & (1 << i)) != 0 {
+                        let lane = ops[2].swizzle_lane(i);
+                        let v = &vals[lane.min(3)];
+                        if is_uint_ret {
+                            self.write_u32(&ops[0], i, v)?;
+                        } else {
+                            self.write_f32(&ops[0], i, &format!("f32({v})"), false)?;
+                        }
+                    }
+                }
+            }
+            Opcode::BufInfo => {
+                need_ops(ops, 2)?;
+                let Some(buf) = self.res_entry(&ops[1]).cloned() else {
+                    return Ok(());
+                };
+                let stride_w = (buf.byte_stride.max(4) / 4).max(1);
+                let len_expr = if stride_w > 1 {
+                    format!("(arrayLength(&{}) / {stride_w}u)", buf.name)
+                } else {
+                    format!("arrayLength(&{})", buf.name)
+                };
+                let mask = ops[0].write_mask();
+                for i in 0..4 {
+                    if (mask & (1 << i)) != 0 {
+                        self.write_u32(&ops[0], i, &len_expr)?;
+                    }
+                }
+            }
+            Opcode::SwapC => {
+                need_ops(ops, 5)?;
+                let mask = ops[0].write_mask();
+                for i in 0..4 {
+                    if (mask & (1 << i)) != 0 {
+                        let cond = self.read_u32(&ops[2], i);
+                        let a = self.read_u32(&ops[3], i);
+                        let b = self.read_u32(&ops[4], i);
+                        let ta = self.next_tmp("swpa");
+                        let tb = self.next_tmp("swpb");
+                        self.line(&format!("let {ta} = select({a}, {b}, ({cond}) != 0u);"));
+                        self.line(&format!("let {tb} = select({b}, {a}, ({cond}) != 0u);"));
+                        self.write_u32(&ops[0], i, &ta)?;
+                        self.write_u32(&ops[1], i, &tb)?;
+                    }
+                }
+            }
+            Opcode::Gather4 | Opcode::Gather4C | Opcode::Gather4Po | Opcode::Gather4PoC => {
+                let is_po = matches!(inst.opcode, Opcode::Gather4Po | Opcode::Gather4PoC);
+                let is_cmp = matches!(inst.opcode, Opcode::Gather4C | Opcode::Gather4PoC);
+                need_ops(ops, if is_po && is_cmp { 6 } else if is_po || is_cmp { 5 } else { 4 })?;
+                let tex_idx = if is_po { 3 } else { 2 };
+                let smp_idx = if is_po { 4 } else { 3 };
+                let Some(tex) = self.res_entry(&ops[tex_idx]).cloned() else {
+                    return Ok(());
+                };
+                let Some(smp) = self.res_entry(&ops[smp_idx]).cloned() else {
+                    return Ok(());
+                };
+                let uv = format!(
+                    "vec2<f32>({}, {})",
+                    self.read_f32(&ops[1], 0),
+                    self.read_f32(&ops[1], 1)
+                );
+                let comp = ops[smp_idx].swizzle_lane(0);
+                let call = if is_cmp {
+                    let cmp_ref = self.read_f32(&ops[smp_idx + 1], 0);
+                    if is_po {
+                        if ops[2].kind != OperandType::Immediate32 || ops[2].imm32.len() < 2 {
+                            return Err(DxbcError::EmitError(
+                                "WGSL textureGather offset must be a compile-time constant".into(),
+                            ));
+                        }
+                        let ox = ops[2].imm32[ops[2].swizzle_lane(0).min(3)] as i32;
+                        let oy = ops[2].imm32[ops[2].swizzle_lane(1).min(3)] as i32;
+                        format!(
+                            "textureGatherCompare({}, {}, {uv}, {cmp_ref}, vec2<i32>({ox}, {oy}))",
+                            tex.name, smp.name
+                        )
+                    } else {
+                        format!(
+                            "textureGatherCompare({}, {}, {uv}, {cmp_ref})",
+                            tex.name, smp.name
+                        )
+                    }
+                } else if is_po {
+                    if ops[2].kind != OperandType::Immediate32 || ops[2].imm32.len() < 2 {
+                        return Err(DxbcError::EmitError(
+                            "WGSL textureGather offset must be a compile-time constant".into(),
+                        ));
+                    }
+                    let ox = ops[2].imm32[ops[2].swizzle_lane(0).min(3)] as i32;
+                    let oy = ops[2].imm32[ops[2].swizzle_lane(1).min(3)] as i32;
+                    format!(
+                        "textureGather({comp}, {}, {}, {uv}, vec2<i32>({ox}, {oy}))",
+                        tex.name, smp.name
+                    )
+                } else {
+                    format!("textureGather({comp}, {}, {}, {uv})", tex.name, smp.name)
+                };
+                let tmp = self.next_tmp("g4");
+                self.line(&format!("let {tmp} = bitcast<vec4<u32>>({call});"));
+                let mask = ops[0].write_mask();
+                for i in 0..4 {
+                    if (mask & (1 << i)) != 0 {
+                        let c = lane_ch(ops[tex_idx].swizzle_lane(i));
+                        self.write_u32(&ops[0], i, &format!("{tmp}.{c}"))?;
+                    }
+                }
+            }
             Opcode::StoreUavTyped => {
                 need_ops(ops, 3)?;
                 let Some(tex) = self.res_entry(&ops[0]).cloned() else {
                     return Ok(());
                 };
+                if matches!(
+                    tex.dim,
+                    ResourceDim::Buffer | ResourceDim::RawBuffer | ResourceDim::StructuredBuffer
+                ) {
+                    let cx = self.read_u32(&ops[1], 0);
+                    let val = self.read_u32(&ops[2], 0);
+                    if tex.is_atomic_buf {
+                        self.line(&format!("atomicStore(&{}[{cx}], {val});", tex.name));
+                    } else {
+                        self.line(&format!("{}[{cx}] = {val};", tex.name));
+                    }
+                    return Ok(());
+                }
                 let cx = self.read_i32(&ops[1], 0);
                 let cy = self.read_i32(&ops[1], 1);
+                let cz = self.read_i32(&ops[1], 2);
                 let v = match tex.ret {
                     ReturnType::Uint => format!(
                         "vec4<u32>({}, {}, {}, {})",
@@ -2137,10 +2627,17 @@ impl<'a> WgslEmitter<'a> {
                         self.read_f32(&ops[2], 3)
                     ),
                 };
-                self.line(&format!(
-                    "textureStore({}, vec2<i32>({cx}, {cy}), {v});",
-                    tex.name
-                ));
+                let stmt = match tex.dim {
+                    ResourceDim::Texture1D => format!("textureStore({}, {cx}, {v});", tex.name),
+                    ResourceDim::Texture2DArray => {
+                        format!("textureStore({}, vec2<i32>({cx}, {cy}), {cz}, {v});", tex.name)
+                    }
+                    ResourceDim::Texture3D => {
+                        format!("textureStore({}, vec3<i32>({cx}, {cy}, {cz}), {v});", tex.name)
+                    }
+                    _ => format!("textureStore({}, vec2<i32>({cx}, {cy}), {v});", tex.name),
+                };
+                self.line(&stmt);
             }
             other => {
                 return Err(DxbcError::EmitError(format!(

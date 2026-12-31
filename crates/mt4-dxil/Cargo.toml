@@ -6,13 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Clean-room, zero-LLVM, pure-Rust DXIL (LLVM 3.7 bitcode, SM6.0-6.6) to Apple Metal Shading Language (MSL 4) translator"
+description = "Clean-room, zero-LLVM, pure-Rust DXIL (LLVM 3.7 bitcode, SM6.0-6.6) to WebGPU (WGSL) and Apple Metal (MSL 3.1+/4) shader translator, reflector, and IR formatter"
 readme = "README.md"
-keywords = ["dxil", "hlsl", "msl", "metal", "shader"]
+keywords = ["dxil", "hlsl", "wgsl", "msl", "webgpu"]
 categories = ["graphics", "compilers", "rendering"]
 
 [dependencies]
-mt4-dxbc = { version = "0.2.0", path = "../mt4-dxbc" }
+mt4-dxbc = { version = "0.3.0", path = "../mt4-dxbc" }
 
 [dev-dependencies]
 naga = { version = "31", default-features = false, features = ["wgsl-in"] }

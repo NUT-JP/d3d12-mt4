@@ -1096,3 +1096,102 @@ fn translates_sm5_bitfield_and_alu_ops_to_valid_wgsl() {
     let tr = mt4_dxbc::translate_dxbc_to_wgsl(&blob).expect("translate bitfield/ALU CS to WGSL");
     assert_wgsl_valid("dxbc_cs_bitfield_alu", &tr.wgsl_source);
 }
+
+#[test]
+fn wgsl_cs_resinfo_bufinfo_swapc_f16_and_uav_ld_valid() {
+    let op = |code: u32, len: u32| code | (len << 24);
+    let op0d = |kind: u32, num: u32, sel: u32, idx_dim: u32| {
+        num | (sel << 2) | (kind << 12) | (idx_dim << 20)
+    };
+    let op1d = |kind: u32, reg: u32, sel_mode: u32, mask_or_lane: u32| {
+        let header = if sel_mode == 0 {
+            2 | (mask_or_lane << 4) | (kind << 12) | (1 << 20)
+        } else if sel_mode == 1 {
+            2 | (1 << 2) | (mask_or_lane << 4) | (kind << 12) | (1 << 20)
+        } else {
+            2 | (2 << 2) | (mask_or_lane << 4) | (kind << 12) | (1 << 20)
+        };
+        [header, reg]
+    };
+
+    let mut cs = vec![
+        0x0005_0050, // cs_5_0
+        0,
+        // dcl_thread_group 8, 1, 1
+        op(155, 4),
+        8,
+        1,
+        1,
+        // dcl_temps 2
+        op(104, 2),
+        2,
+        // dcl_resource_texture2d t0 (float)
+        op(88, 4) | (3 << 11),
+    ];
+    cs.extend_from_slice(&op1d(7, 0, 0, 0));
+    cs.push(0x5555);
+    // dcl_resource_structured t1, 16
+    cs.push(op(161, 4));
+    cs.extend_from_slice(&op1d(7, 1, 0, 0));
+    cs.push(16);
+    // dcl_uav_typed_texture2d u0 (uint)
+    cs.push(op(156, 4) | (3 << 11));
+    cs.extend_from_slice(&op1d(30, 0, 0, 0));
+    cs.push(0x4444);
+    // resinfo_uint r0.xyzw, l(0), t0.xyzw
+    cs.push(op(61, 7) | (2 << 11));
+    cs.extend_from_slice(&op1d(0, 0, 0, 0xF));
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(0);
+    cs.extend_from_slice(&op1d(7, 0, 1, 0xE4));
+    // bufinfo r1.x, t1.xxxx
+    cs.push(op(121, 5));
+    cs.extend_from_slice(&op1d(0, 1, 0, 1));
+    cs.extend_from_slice(&op1d(7, 1, 1, 0));
+    // ld_uav_typed r1.xyzw, l(0,0,0,0), u0.xyzw
+    cs.push(op(163, 10));
+    cs.extend_from_slice(&op1d(0, 1, 0, 0xF));
+    cs.push(op0d(4, 2, 0, 0));
+    cs.push(0);
+    cs.push(0);
+    cs.push(0);
+    cs.push(0);
+    cs.extend_from_slice(&op1d(30, 0, 1, 0xE4));
+    // f16tof32 r0.x, r1.x
+    cs.push(op(131, 5));
+    cs.extend_from_slice(&op1d(0, 0, 0, 1));
+    cs.extend_from_slice(&op1d(0, 1, 2, 0));
+    // f32tof16 r0.y, r0.x
+    cs.push(op(130, 5));
+    cs.extend_from_slice(&op1d(0, 0, 0, 2));
+    cs.extend_from_slice(&op1d(0, 0, 2, 0));
+    // swapc r0.x, r0.y, r0.z, r0.w, r1.x
+    cs.push(op(142, 11));
+    cs.extend_from_slice(&op1d(0, 0, 0, 1));
+    cs.extend_from_slice(&op1d(0, 0, 0, 2));
+    cs.extend_from_slice(&op1d(0, 0, 2, 2));
+    cs.extend_from_slice(&op1d(0, 0, 2, 3));
+    cs.extend_from_slice(&op1d(0, 1, 2, 0));
+    // store_uav_typed u0.xyzw, l(0,0,0,0), r0.xyzw
+    cs.push(op(164, 10));
+    cs.extend_from_slice(&op1d(30, 0, 0, 0xF));
+    cs.push(op0d(4, 2, 0, 0));
+    cs.push(0);
+    cs.push(0);
+    cs.push(0);
+    cs.push(0);
+    cs.extend_from_slice(&op1d(0, 0, 1, 0xE4));
+    cs.push(op(62, 1));
+    cs[1] = cs.len() as u32;
+
+    let blob = wrap_dxbc(&[(
+        b"SHEX",
+        &cs.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+    )]);
+    let tr = mt4_dxbc::translate_dxbc_to_wgsl(&blob).expect("translate resinfo/bufinfo/swapc/uav_ld WGSL");
+    assert!(tr.wgsl_source.contains("texture_storage_2d<rgba32uint, read_write>"));
+    assert!(tr.wgsl_source.contains("arrayLength(&t1)"));
+    assert!(tr.wgsl_source.contains("unpack2x16float"));
+    assert!(tr.wgsl_source.contains("pack2x16float"));
+    assert_wgsl_valid("dxbc_cs_resinfo_bufinfo_swapc_f16_uav_ld", &tr.wgsl_source);
+}

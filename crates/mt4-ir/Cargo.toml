@@ -12,4 +12,4 @@ keywords = ["d3d12", "metal", "metal4", "graphics", "ir"]
 categories = ["graphics", "rendering"]
 
 [dependencies]
-mt4-wire = { version = "0.2.0", path = "../mt4-wire" }
+mt4-wire = { version = "0.3.0", path = "../mt4-wire" }

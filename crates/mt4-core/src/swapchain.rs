@@ -3,6 +3,7 @@
 use core::ffi::c_void;
 use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use mt4_hal::{
     Mt4Allocation, Mt4CommandAllocator, Mt4CommandBuffer, Mt4Device, Mt4MetalLayer, Mt4Origin,
@@ -65,6 +66,87 @@ struct PresentSlot {
     last_epoch: u64,
 }
 
+struct FrameStatsState {
+    out_path: String,
+    warmup: u64,
+    total_presents: u64,
+    last_present: Option<Instant>,
+    samples_ms: Vec<f64>,
+}
+
+impl FrameStatsState {
+    fn from_env() -> Option<Self> {
+        let out_path = std::env::var("MT4_FRAME_STATS_PATH").ok()?;
+        if out_path.is_empty() {
+            return None;
+        }
+        let warmup = std::env::var("MT4_FRAME_STATS_WARMUP")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(30);
+        Some(Self {
+            out_path,
+            warmup,
+            total_presents: 0,
+            last_present: None,
+            samples_ms: Vec::new(),
+        })
+    }
+
+    fn record_present(&mut self) {
+        let now = Instant::now();
+        self.total_presents += 1;
+        if let Some(prev) = self.last_present.replace(now) {
+            if self.total_presents > self.warmup {
+                self.samples_ms.push(now.duration_since(prev).as_secs_f64() * 1000.0);
+                if self.samples_ms.len().is_multiple_of(30) {
+                    self.flush();
+                }
+            }
+        }
+    }
+
+    fn flush(&self) {
+        if self.samples_ms.is_empty() {
+            return;
+        }
+        let mut sorted = self.samples_ms.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+        let n = sorted.len();
+        let sum: f64 = sorted.iter().sum();
+        let mean = sum / (n as f64);
+        let avg_fps = if mean > 0.0 { 1000.0 / mean } else { 0.0 };
+        let pct = |q: f64| -> f64 {
+            let idx = ((n - 1) as f64 * q).round() as usize;
+            sorted[idx.min(n - 1)]
+        };
+        let json = format!(
+            "{{\"frames\":{n},\"warmup_frames\":{},\"avg_fps\":{avg_fps:.2},\"mean_ms\":{mean:.3},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},\"min_ms\":{:.3},\"max_ms\":{:.3}}}\n",
+            self.warmup,
+            pct(0.50),
+            pct(0.95),
+            pct(0.99),
+            sorted[0],
+            sorted[n - 1],
+        );
+        let tmp = format!("{}.tmp", self.out_path);
+        if let Ok(mut f) = std::fs::File::create(&tmp) {
+            if f.write_all(json.as_bytes()).is_ok() && f.flush().is_ok() {
+                drop(f);
+                let _ = std::fs::rename(&tmp, &self.out_path);
+            } else {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
+    }
+}
+
+impl Drop for FrameStatsState {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 struct SwapChainInner {
     width: u32,
     height: u32,
@@ -75,6 +157,7 @@ struct SwapChainInner {
     present_count: u64,
     backbuffer_handles: Vec<Handle<ResourceTag>>,
     slots: Vec<PresentSlot>,
+    frame_stats: Option<FrameStatsState>,
 }
 
 fn capture_config() -> Option<&'static (u64, String)> {
@@ -146,6 +229,7 @@ impl SwapChainState {
                 present_count: 0,
                 backbuffer_handles,
                 slots,
+                frame_stats: FrameStatsState::from_env(),
             }),
         })
     }
@@ -248,6 +332,9 @@ impl SwapChainState {
         }
 
         guard.current_index = (guard.current_index + 1) % buffer_count;
+        if let Some(stats) = &mut guard.frame_stats {
+            stats.record_present();
+        }
         drop(guard);
         if (frame_no == 2 || frame_no.is_multiple_of(32))
             && self.queue.device.pso_cache.pending_in_shard() > 0
@@ -423,6 +510,9 @@ impl SwapChainState {
 impl Drop for SwapChainState {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.inner.lock() {
+            if let Some(stats) = &guard.frame_stats {
+                stats.flush();
+            }
             let trackers = self.queue.device.queue_trackers();
             for h in guard.backbuffer_handles.drain(..) {
                 if let Some(res) = self.queue.device.tables.resources.remove(h) {

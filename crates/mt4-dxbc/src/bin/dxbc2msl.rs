@@ -7,12 +7,13 @@ use std::process;
 
 use mt4_dxbc::{
     disassemble_dxbc, infer_root_binding_plan, translate_dxbc_standalone, translate_dxbc_to_msl,
-    DxbcContainer, MslBindingModel, Sm5Program, StandaloneMslBinding,
+    translate_dxbc_to_wgsl, DxbcContainer, MslBindingModel, Sm5Program, StandaloneMslBinding,
+    WgslBinding,
 };
 
 fn usage() {
     eprintln!(
-        "dxbc2msl - clean-room DXBC (SM4.0/5.0/5.1) to Metal Shading Language translator\n\
+        "dxbc2msl - clean-room DXBC (SM4.0/5.0/5.1) to Metal/WGSL shader translator\n\
          \n\
          USAGE:\n\
            dxbc2msl <input.dxbc> [OPTIONS]\n\
@@ -20,8 +21,9 @@ fn usage() {
          OPTIONS:\n\
            --inspect                 Print container signatures, resource bindings, and SM5 stats\n\
            --disasm                  Print human-readable SM4/5 disassembly\n\
+           --target <TARGET>         Output shading language: msl (default) or wgsl\n\
            --standalone              Emit direct Metal 3.1+/4 bindings (alias for --binding-model standalone)\n\
-           --binding-model <MODEL>   Target ABI: mt4 (default) or standalone\n\
+           --binding-model <MODEL>   Target ABI for MSL: mt4 (default) or standalone\n\
            --json                    Emit structured JSON output\n\
            -o, --output FILE         Write output to FILE instead of stdout\n\
            -h, --help                Show this help message"
@@ -154,12 +156,36 @@ fn format_bindings_json(bindings: &[StandaloneMslBinding]) -> String {
     out
 }
 
+fn format_wgsl_bindings_json(bindings: &[WgslBinding]) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::from("[");
+    for (i, b) in bindings.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"kind\":{},\"register\":{},\"space\":{},\"wgsl_group\":{},\"wgsl_binding\":{},\"wgsl_kind\":{},\"wgsl_name\":{}}}",
+            json_escape(&format!("{:?}", b.kind)),
+            b.shader_register,
+            b.register_space,
+            b.wgsl_group,
+            b.wgsl_binding,
+            json_escape(&format!("{:?}", b.wgsl_kind)),
+            json_escape(&b.wgsl_name),
+        );
+    }
+    out.push(']');
+    out
+}
+
 fn run() -> Result<(), String> {
     let mut input_path: Option<String> = None;
     let mut output_path: Option<String> = None;
     let mut inspect = false;
     let mut disasm = false;
     let mut as_json = false;
+    let mut target_wgsl = false;
     let mut binding_model = MslBindingModel::Mt4Bindless;
 
     let mut args = env::args().skip(1);
@@ -173,6 +199,20 @@ fn run() -> Result<(), String> {
             "--disasm" => disasm = true,
             "--json" => as_json = true,
             "--standalone" => binding_model = MslBindingModel::Standalone,
+            "--target" => {
+                let val = args
+                    .next()
+                    .ok_or("missing value after --target (expected msl or wgsl)")?;
+                target_wgsl = match val.as_str() {
+                    "msl" => false,
+                    "wgsl" => true,
+                    other => {
+                        return Err(format!(
+                            "unknown target '{other}' (expected msl or wgsl)"
+                        ));
+                    }
+                };
+            }
             "--binding-model" => {
                 let val = args
                     .next()
@@ -234,6 +274,33 @@ fn run() -> Result<(), String> {
             j
         } else {
             asm
+        }
+    } else if target_wgsl {
+        let tr = translate_dxbc_to_wgsl(&bytes).map_err(|e| e.to_string())?;
+        if as_json {
+            use core::fmt::Write as _;
+            let mut j = String::new();
+            let _ = writeln!(j, "{{");
+            let _ = writeln!(j, "  \"target\": \"wgsl\",");
+            let _ = writeln!(j, "  \"stage\": {},", json_escape(&format!("{:?}", tr.stage)));
+            let _ = writeln!(j, "  \"entry_point\": {},", json_escape(&tr.entry_point));
+            let _ = writeln!(
+                j,
+                "  \"threads_per_threadgroup\": [{}, {}, {}],",
+                tr.threads_per_threadgroup[0],
+                tr.threads_per_threadgroup[1],
+                tr.threads_per_threadgroup[2]
+            );
+            let _ = writeln!(
+                j,
+                "  \"bindings\": {},",
+                format_wgsl_bindings_json(&tr.bindings)
+            );
+            let _ = writeln!(j, "  \"wgsl_source\": {}", json_escape(&tr.wgsl_source));
+            let _ = writeln!(j, "}}");
+            j
+        } else {
+            tr.wgsl_source
         }
     } else {
         match binding_model {

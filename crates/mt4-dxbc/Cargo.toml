@@ -12,3 +12,6 @@ keywords = ["dxbc", "hlsl", "msl", "metal", "shader"]
 categories = ["graphics", "compilers", "rendering"]
 
 [dependencies]
+
+[dev-dependencies]
+naga = { version = "31", default-features = false, features = ["wgsl-in"] }

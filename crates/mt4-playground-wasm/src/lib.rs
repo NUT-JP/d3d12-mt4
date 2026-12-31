@@ -8,14 +8,14 @@ use std::sync::Mutex;
 
 use mt4_dxbc::{
     disassemble_dxbc, infer_root_binding_plan as infer_dxbc_plan, reflect_dxbc,
-    translate_dxbc_standalone, translate_dxbc_to_msl, DxbcContainer, Sm5Program,
-    StandaloneMslBinding,
+    translate_dxbc_standalone, translate_dxbc_to_msl, translate_dxbc_to_wgsl, DxbcContainer,
+    Sm5Program, StandaloneMslBinding, WgslBinding,
 };
 use mt4_dxil::dxil::{DxilContainer, DxilProgram};
 use mt4_dxil::ir::LlvmModule;
 use mt4_dxil::{
     format_dxil_ir, infer_root_binding_plan as infer_dxil_plan, reflect_dxil,
-    translate_dxil_standalone, translate_dxil_to_msl,
+    translate_dxil_standalone, translate_dxil_to_msl, translate_dxil_to_wgsl,
 };
 
 struct Scratch {
@@ -97,6 +97,52 @@ fn write_bindings_json(out: &mut String, bindings: &[StandaloneMslBinding]) {
     out.push(']');
 }
 
+fn write_wgsl_bindings_json(out: &mut String, bindings: &[WgslBinding]) {
+    out.push('[');
+    for (i, b) in bindings.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(
+            out,
+            "{{\"kind\":{},\"register\":{},\"space\":{},\"wgsl_group\":{},\"wgsl_binding\":{},\"wgsl_kind\":{},\"wgsl_name\":{}}}",
+            json_escape(&format!("{:?}", b.kind)),
+            b.shader_register,
+            b.register_space,
+            b.wgsl_group,
+            b.wgsl_binding,
+            json_escape(&format!("{:?}", b.wgsl_kind)),
+            json_escape(&b.wgsl_name),
+        );
+    }
+    out.push(']');
+}
+
+fn write_wgsl_fields(
+    out: &mut String,
+    wgsl_res: Result<(String, String, Vec<WgslBinding>), String>,
+) {
+    match wgsl_res {
+        Ok((src, entry, bindings)) => {
+            let _ = write!(
+                out,
+                ",\"wgsl_source\":{},\"wgsl_entry_point\":{},\"wgsl_bindings\":",
+                json_escape(&src),
+                json_escape(&entry),
+            );
+            write_wgsl_bindings_json(out, &bindings);
+            out.push_str(",\"wgsl_error\":\"\"");
+        }
+        Err(err) => {
+            let _ = write!(
+                out,
+                ",\"wgsl_source\":\"\",\"wgsl_entry_point\":\"\",\"wgsl_bindings\":[],\"wgsl_error\":{}",
+                json_escape(&err),
+            );
+        }
+    }
+}
+
 fn translate_dxil_json(bytes: &[u8], binding_mode: u32) -> Result<String, String> {
     let refl = reflect_dxil(bytes).map_err(|e| e.to_string())?;
     let ir = format_dxil_ir(bytes).map_err(|e| e.to_string())?;
@@ -171,6 +217,10 @@ fn translate_dxil_json(bytes: &[u8], binding_mode: u32) -> Result<String, String
     }
     out.push_str("],\"bindings\":");
     write_bindings_json(&mut out, &bindings);
+    let wgsl_res = translate_dxil_to_wgsl(bytes)
+        .map(|w| (w.wgsl_source, w.entry_point, w.bindings))
+        .map_err(|e| e.to_string());
+    write_wgsl_fields(&mut out, wgsl_res);
     let _ = write!(
         out,
         ",\"stats\":{{\"basic_blocks\":{},\"instructions\":{},\"cbvs\":{},\"srvs\":{},\"uavs\":{},\"samplers\":{}}}}}",
@@ -257,6 +307,10 @@ fn translate_dxbc_json(bytes: &[u8], binding_mode: u32) -> Result<String, String
     }
     out.push_str("],\"bindings\":");
     write_bindings_json(&mut out, &bindings);
+    let wgsl_res = translate_dxbc_to_wgsl(bytes)
+        .map(|w| (w.wgsl_source, w.entry_point, w.bindings))
+        .map_err(|e| e.to_string());
+    write_wgsl_fields(&mut out, wgsl_res);
     let _ = write!(
         out,
         ",\"stats\":{{\"temps\":{},\"instructions\":{},\"cbvs\":{},\"srvs\":{},\"uavs\":{},\"samplers\":{}}}}}",
@@ -343,6 +397,38 @@ mod tests {
                 assert!(json.contains("\"msl_source\":\""));
                 assert!(json.contains("\"ir_source\":\""));
             }
+        }
+    }
+
+    #[test]
+    fn all_presets_translate_to_valid_naga_wgsl() {
+        for preset_id in 0..=3 {
+            let (label, bytes) = presets::preset_bytes(preset_id).expect("preset exists");
+            let wgsl = if is_dxil_blob(&bytes) {
+                translate_dxil_to_wgsl(&bytes)
+                    .unwrap_or_else(|e| panic!("preset {preset_id} ({label}) dxil wgsl: {e}"))
+                    .wgsl_source
+            } else {
+                translate_dxbc_to_wgsl(&bytes)
+                    .unwrap_or_else(|e| panic!("preset {preset_id} ({label}) dxbc wgsl: {e}"))
+                    .wgsl_source
+            };
+            let module = naga::front::wgsl::parse_str(&wgsl).unwrap_or_else(|err| {
+                panic!(
+                    "preset {preset_id} ({label}) naga parse failed:\n{}\n--- WGSL ---\n{wgsl}",
+                    err.emit_to_string(&wgsl)
+                )
+            });
+            let mut validator = naga::valid::Validator::new(
+                naga::valid::ValidationFlags::all(),
+                naga::valid::Capabilities::all(),
+            );
+            validator.validate(&module).unwrap_or_else(|err| {
+                panic!(
+                    "preset {preset_id} ({label}) naga validation failed:\n{}\n--- WGSL ---\n{wgsl}",
+                    err.emit_to_string(&wgsl)
+                )
+            });
         }
     }
 

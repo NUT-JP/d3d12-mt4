@@ -2,6 +2,30 @@
 
 All notable changes to `d3d12-mt4` are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Pure-Rust, zero-dependency WGSL shader backend (`mt4-dxbc`, `mt4-dxil`)**:
+  - Added `translate_dxbc_to_wgsl` / `emit_wgsl` (`crates/mt4-dxbc/src/wgsl.rs`) and `translate_dxil_to_wgsl` / `emit_wgsl` (`crates/mt4-dxil/src/wgsl.rs`) sharing `WgslBinding` and `WgslBindingKind` under `#![forbid(unsafe_code)]`, with zero LLVM and zero runtime dependencies (`naga` `31` is `[dev-dependencies]` only).
+  - Covers Compute/Vertex/Pixel stages, structured control-flow lowering (zero `continue` inside WGSL `switch` cases for multi-block DXIL CFG), atomic UAV and TGSM buffers, depth comparison textures and samplers, uniformity-safe texture sampling, `@interpolate(flat)` integer stage I/O, and SM6.6 `pack4x8` / `unpack4x8`.
+  - Extended `dxbc2msl` and `dxil2msl` CLIs with `--target <msl|wgsl>` (default `msl`) supporting plain WGSL and `--json` binding metadata.
+  - Added `naga` validation suites (`ValidationFlags::all()`, `Capabilities::all()`) across all 4 playground presets, SM5 branching/atomics/TGSM/VS/PS/bitfield shaders, real SM6.0 `cs_u0.dxil`, and synthetic multi-block DXIL CS/VS/PS shaders.
+- **Live WebGPU Validator & Compute Runner (`mt4-playground-wasm`, `playground/`)**:
+  - Added `wgsl_source`, `wgsl_entry_point`, `wgsl_bindings`, and `wgsl_error` fields to the WASM JSON bridge and extended `scripts/verify_playground_wasm.mjs`.
+  - Added a Metal 4 (MSL) vs WebGPU (WGSL) target toggle and a zero-CDN browser WebGPU panel (`device.createShaderModule` + `getCompilationInfo()` diagnostics plus explicit `GPUBindGroupLayout` compute dispatch with editable `cb0[0]` inputs and `u0[0..15]` readback).
+- **True Metal `MTLHeap` allocation sizing (`mt4-wire` ABI v2, `mt4-core`, `mt4-wine`, `pe/d3d12`)**: Added `Mt4UnixOp::GetResourceAllocationInfo` querying Metal `heapBufferSizeAndAlignWithLength:` and `heapTextureSizeAndAlignWithDescriptor:`, eliminating Godot 4.8 `4x4` placed render-target aliasing artifacts (`0` exact `(0,0,0)` pixels across `1280x720`).
+- **Persistent deduplicated Wine `MTL4Archive` PSO cache (`mt4-core`, `mt4-wine`)**: Persists Wine PSO archives at `$HOME/Library/Caches/d3d12-mt4/pso-v2` (disable via `MT4_PSO_CACHE_DIR=0|off`), tracks flushed keys in `shard_keys.bin` with an unattached `lookup_compiler` (0 duplicate warm shards), and holds the shard read lock across `MTL4Compiler` calls.
+- **Deterministic `XorShift64` no-panic fuzz tests (`mt4-dxbc`, `mt4-dxil`)**: Added 5,000 seeded fuzz cases (2,500 per crate) exercising container parsing, reflection, disassembly/IR, MSL (bindless & standalone), and WGSL translation.
+
+### Fixed
+
+- **DXIL SM6.6 translation fixes from Unity `GfxDeviceD3D12` startup probing (`crates/mt4-dxil`)**: Added 32-bit wrapping forward relative value references (`ir.rs`), skipped pointer-containing DXC resource wrapper metadata structs, handled pointer `Cast`/`Select`/`ConstVal::Gep`, and implemented SM6.6 `dx.op.unpack4x8` (`219`) and `dx.op.pack4x8` (`220`).
+- **D3D12 conformance and fuzz hardening (`pe/d3d12`, `mt4-core`, `mt4-dxbc`, `pe/tests/d3d12_smoke.c`)**:
+  - `ID3D12Resource::Map` now preserves `*ppData` unmodified on failure `HRESULT`s (matching `vkd3d-proton` `test_map_resource`; updated `d3d12_smoke.c` F1.5 accordingly).
+  - Fixed `D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH` from `0x100` to `0x200` with `CUSTOM` + `WRITE_BACK` + `L0` validation, added Root Signature v1.2 (56-byte static samplers) and register-overlap validation, separated private `temp_buffers` from shared `scratch_buffers` in `EncoderScratch` (`test_copy_texture` now passes), ensured `CommandListState::close` releases its allocator on error, added `ppv == NULL` root-signature validation, copied `DS`/`HS`/`GS` subobjects in pipeline streams, and bounded SM5 `dcl_temps` / `dcl_indexableTemp` / `dcl_tgsm_*` declarations caught by the new fuzz suite.
+  - Raised `vkd3d-proton` `--suite all` pass count to `309` PASS (`TIMEOUT` reduced `2 -> 0`, elapsed `133.1s -> 89.0s`) while holding `--suite core` at `50/50 = 100.0%`.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

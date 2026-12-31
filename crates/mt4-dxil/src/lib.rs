@@ -37,6 +37,7 @@ pub mod dxil;
 pub mod ir;
 pub mod msl;
 pub mod reflect;
+pub mod wgsl;
 
 use core::fmt;
 
@@ -44,11 +45,13 @@ pub use mt4_dxbc::{
     DescRangeBinding, DescType, DxbcStageInAttr as DxilStageInAttr, MslArgumentSpace,
     MslBindingModel, PixelShaderOptions, RootBindingPlan, RootParamBinding, RtvFormatClass,
     ShaderStage, StageOutputVar, StandaloneMslBinding, StaticSamplerBinding, StreamOutputEntry,
-    StreamOutputPlan, StreamOutputVertexElem, STAGE_IN_ATTRIBUTE_START_INDEX,
+    StreamOutputPlan, StreamOutputVertexElem, WgslBinding, WgslBindingKind,
+    STAGE_IN_ATTRIBUTE_START_INDEX,
 };
 pub use reflect::{
     format_dxil_ir, infer_root_binding_plan, reflect_dxil, DxilReflection, DxilResourceInfo,
 };
+pub use wgsl::{emit_wgsl, translate_dxil_to_wgsl, WgslDxilTranslation};
 
 /// Translation output produced under [`MslBindingModel::Standalone`].
 ///

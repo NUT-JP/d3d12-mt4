@@ -329,5 +329,893 @@ fn xorshift64_fuzz_no_panic_2000_cases() {
         let _ = format_dxil_ir(&input);
         let _ = translate_dxil_to_msl(&input, &plan);
         let _ = translate_dxil_standalone(&input);
+        let _ = mt4_dxil::translate_dxil_to_wgsl(&input);
+    }
+}
+
+fn assert_wgsl_valid(name: &str, wgsl: &str) {
+    let module = naga::front::wgsl::parse_str(wgsl).unwrap_or_else(|err| {
+        panic!(
+            "naga WGSL parse failed for {name}:\n{}\n--- WGSL ---\n{wgsl}",
+            err.emit_to_string(wgsl)
+        )
+    });
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    validator.validate(&module).unwrap_or_else(|err| {
+        panic!(
+            "naga WGSL validation failed for {name}:\n{}\n--- WGSL ---\n{wgsl}",
+            err.emit_to_string(wgsl)
+        )
+    });
+}
+
+#[test]
+fn translates_real_sm6_cs_u0_dxil_to_valid_wgsl() {
+    let dxil = include_bytes!("../../mt4-shader/tests/fixtures/cs_u0.dxil");
+    let tr = mt4_dxil::translate_dxil_to_wgsl(dxil).expect("translate cs_u0.dxil to WGSL");
+    assert_eq!(tr.stage, ShaderStage::Compute);
+    assert_eq!(tr.entry_point, "main_cs");
+    assert_eq!(tr.threads_per_threadgroup, [4, 1, 1]);
+    assert_eq!(tr.bindings.len(), 1);
+    assert!(tr.wgsl_source.contains("@group(0) @binding(0)"));
+    assert_wgsl_valid("dxil_cs_u0", &tr.wgsl_source);
+}
+
+#[test]
+fn translates_synthetic_dxil_multiblock_cs_vs_ps_to_valid_wgsl() {
+    use mt4_dxil::dxil::{
+        DxilCompType, DxilInterpMode, DxilProgram, DxilResource, DxilResourceClass,
+        DxilResourceShape, DxilSemanticKind, DxilSigElement,
+    };
+    use mt4_dxil::ir::{
+        BasicBlock, ConstVal, FunctionBody, FunctionDecl, Inst, InstKind, LlvmModule, LlvmType,
+    };
+    use std::collections::HashMap;
+
+    // Shared type IDs:
+    // 0: void, 1: i32, 2: f32, 3: i1, 4: resret_u32 (4xi32 + i32), 5: resret_f32 (4xf32 + i32), 6: handle_ty, 7: v4u32
+    let make_types = || {
+        vec![
+            LlvmType::Void,
+            LlvmType::Int(32),
+            LlvmType::Float,
+            LlvmType::Int(1),
+            LlvmType::Struct {
+                name: Some("dx.types.ResRet.i32".into()),
+                fields: vec![1, 1, 1, 1, 1],
+            },
+            LlvmType::Struct {
+                name: Some("dx.types.ResRet.f32".into()),
+                fields: vec![2, 2, 2, 2, 1],
+            },
+            LlvmType::Struct {
+                name: Some("dx.types.Handle".into()),
+                fields: vec![],
+            },
+            LlvmType::Vector { len: 4, elem: 1 },
+        ]
+    };
+    let make_fns = || {
+        vec![
+            FunctionDecl {
+                value_id: 900,
+                name: "dx.op.createHandle".into(),
+                fn_ty: 0,
+                is_proto: true,
+            },
+            FunctionDecl {
+                value_id: 901,
+                name: "dx.op.threadId.i32".into(),
+                fn_ty: 0,
+                is_proto: true,
+            },
+            FunctionDecl {
+                value_id: 902,
+                name: "dx.op.cbufferLoadLegacy.i32".into(),
+                fn_ty: 0,
+                is_proto: true,
+            },
+            FunctionDecl {
+                value_id: 903,
+                name: "dx.op.rawBufferLoad.i32".into(),
+                fn_ty: 0,
+                is_proto: true,
+            },
+            FunctionDecl {
+                value_id: 904,
+                name: "dx.op.rawBufferStore.i32".into(),
+                fn_ty: 0,
+                is_proto: true,
+            },
+            FunctionDecl {
+                value_id: 905,
+                name: "dx.op.atomicBinOp.i32".into(),
+                fn_ty: 0,
+                is_proto: true,
+            },
+            FunctionDecl {
+                value_id: 906,
+                name: "dx.op.pack4x8".into(),
+                fn_ty: 0,
+                is_proto: true,
+            },
+            FunctionDecl {
+                value_id: 907,
+                name: "dx.op.unpack4x8".into(),
+                fn_ty: 0,
+                is_proto: true,
+            },
+            FunctionDecl {
+                value_id: 908,
+                name: "dx.op.loadInput.f32".into(),
+                fn_ty: 0,
+                is_proto: true,
+            },
+            FunctionDecl {
+                value_id: 909,
+                name: "dx.op.storeOutput.f32".into(),
+                fn_ty: 0,
+                is_proto: true,
+            },
+            FunctionDecl {
+                value_id: 910,
+                name: "dx.op.sample.f32".into(),
+                fn_ty: 0,
+                is_proto: true,
+            },
+            FunctionDecl {
+                value_id: 911,
+                name: "dx.op.sampleCmp.f32".into(),
+                fn_ty: 0,
+                is_proto: true,
+            },
+            FunctionDecl {
+                value_id: 912,
+                name: "dx.op.cbufferLoadLegacy.f32".into(),
+                fn_ty: 0,
+                is_proto: true,
+            },
+        ]
+    };
+
+    // 1. Multi-block Compute shader: CondBr + Phi loop + cb0 + t0 + u0 (atomic + store) + pack4x8/unpack4x8
+    {
+        let mut lc = HashMap::new();
+        let mut vt = HashMap::new();
+        let mut put_i = |id: usize, v: u64| {
+            lc.insert(id, ConstVal::Int(1, v));
+            vt.insert(id, 1);
+        };
+        put_i(100, 57); // createHandle
+        put_i(101, 2); // CBV
+        put_i(102, 0); // SRV
+        put_i(103, 1); // UAV
+        put_i(104, 0); // range 0 / idx 0 / zero
+        put_i(105, 93); // threadId
+        put_i(106, 59); // cbufferLoadLegacy
+        put_i(107, 139); // rawBufferLoad
+        put_i(108, 140); // rawBufferStore
+        put_i(109, 78); // atomicBinOp
+        put_i(110, 4); // count / align
+        put_i(111, 1); // mask=1 / one / UClamp
+        put_i(112, 220); // pack4x8
+        put_i(113, 219); // unpack4x8
+        put_i(114, 0xF); // mask 0xF
+
+        let insts_bb0 = vec![
+            Inst {
+                value_id: Some(1),
+                ty: 6,
+                kind: InstKind::Call {
+                    callee: 900,
+                    args: vec![100, 101, 104, 104, 104],
+                },
+            },
+            Inst {
+                value_id: Some(2),
+                ty: 6,
+                kind: InstKind::Call {
+                    callee: 900,
+                    args: vec![100, 102, 104, 104, 104],
+                },
+            },
+            Inst {
+                value_id: Some(3),
+                ty: 6,
+                kind: InstKind::Call {
+                    callee: 900,
+                    args: vec![100, 103, 104, 104, 104],
+                },
+            },
+            Inst {
+                value_id: Some(4),
+                ty: 1,
+                kind: InstKind::Call {
+                    callee: 901,
+                    args: vec![105, 104],
+                },
+            },
+            Inst {
+                value_id: Some(5),
+                ty: 4,
+                kind: InstKind::Call {
+                    callee: 902,
+                    args: vec![106, 1, 104],
+                },
+            },
+            Inst {
+                value_id: Some(6),
+                ty: 1,
+                kind: InstKind::ExtractVal {
+                    agg: 5,
+                    indices: vec![0],
+                },
+            },
+            Inst {
+                value_id: Some(7),
+                ty: 4,
+                kind: InstKind::Call {
+                    callee: 903,
+                    args: vec![107, 2, 104, 104, 111, 110],
+                },
+            },
+            Inst {
+                value_id: Some(8),
+                ty: 1,
+                kind: InstKind::ExtractVal {
+                    agg: 7,
+                    indices: vec![0],
+                },
+            },
+            Inst {
+                value_id: None,
+                ty: 0,
+                kind: InstKind::Br { target: 1 },
+            },
+        ];
+        vt.insert(4, 1);
+        vt.insert(5, 4);
+        vt.insert(6, 1);
+        vt.insert(7, 4);
+        vt.insert(8, 1);
+        vt.insert(10, 1);
+        vt.insert(11, 1);
+        vt.insert(12, 3);
+        vt.insert(13, 1);
+        vt.insert(14, 1);
+        vt.insert(15, 7);
+        vt.insert(16, 1);
+        vt.insert(17, 1);
+        vt.insert(18, 4);
+        vt.insert(19, 1);
+
+        let insts_bb1 = vec![
+            Inst {
+                value_id: Some(10),
+                ty: 1,
+                kind: InstKind::Phi {
+                    incoming: vec![(104, 0), (11, 1)],
+                },
+            },
+            Inst {
+                value_id: Some(11),
+                ty: 1,
+                kind: InstKind::BinOp {
+                    op: 0,
+                    lhs: 10,
+                    rhs: 111,
+                    fast_math_flags: 0,
+                },
+            },
+            Inst {
+                value_id: Some(12),
+                ty: 3,
+                kind: InstKind::Cmp {
+                    pred: 36, // ULT
+                    lhs: 11,
+                    rhs: 110,
+                },
+            },
+            Inst {
+                value_id: None,
+                ty: 0,
+                kind: InstKind::CondBr {
+                    cond: 12,
+                    true_bb: 1,
+                    false_bb: 2,
+                },
+            },
+        ];
+
+        let insts_bb2 = vec![
+            Inst {
+                value_id: Some(13),
+                ty: 1,
+                kind: InstKind::BinOp {
+                    op: 0,
+                    lhs: 6,
+                    rhs: 8,
+                    fast_math_flags: 0,
+                },
+            },
+            Inst {
+                value_id: Some(14),
+                ty: 1,
+                kind: InstKind::Call {
+                    callee: 906,
+                    args: vec![112, 111, 13, 4, 11, 104],
+                },
+            },
+            Inst {
+                value_id: Some(15),
+                ty: 7,
+                kind: InstKind::Call {
+                    callee: 907,
+                    args: vec![113, 111, 14],
+                },
+            },
+            Inst {
+                value_id: Some(16),
+                ty: 1,
+                kind: InstKind::ExtractElem { vec: 15, idx: 104 },
+            },
+            Inst {
+                value_id: Some(17),
+                ty: 1,
+                kind: InstKind::Call {
+                    callee: 905,
+                    args: vec![109, 3, 104, 104, 104, 104, 16],
+                },
+            },
+            Inst {
+                value_id: Some(18),
+                ty: 4,
+                kind: InstKind::Call {
+                    callee: 903,
+                    args: vec![107, 3, 104, 104, 111, 110], // load from atomic UAV u0 -> atomicLoad
+                },
+            },
+            Inst {
+                value_id: Some(19),
+                ty: 1,
+                kind: InstKind::ExtractVal {
+                    agg: 18,
+                    indices: vec![0],
+                },
+            },
+            Inst {
+                value_id: None,
+                ty: 0,
+                kind: InstKind::Call {
+                    callee: 904,
+                    args: vec![108, 3, 110, 104, 19, 17, 17, 17, 111, 110],
+                },
+            },
+            Inst {
+                value_id: None,
+                ty: 0,
+                kind: InstKind::Ret { val: None },
+            },
+        ];
+
+        let module = LlvmModule {
+            types: make_types(),
+            globals: vec![],
+            functions: make_fns(),
+            global_consts: HashMap::new(),
+            value_types: HashMap::new(),
+            value_names: HashMap::new(),
+            metadata: vec![],
+            named_metadata: HashMap::new(),
+            bodies: vec![FunctionBody {
+                decl_idx: 0,
+                param_value_ids: vec![],
+                local_consts: lc,
+                value_types: vt,
+                blocks: vec![
+                    BasicBlock {
+                        instructions: insts_bb0,
+                    },
+                    BasicBlock {
+                        instructions: insts_bb1,
+                    },
+                    BasicBlock {
+                        instructions: insts_bb2,
+                    },
+                ],
+            }],
+            num_module_values: 200,
+        };
+        let prog = DxilProgram {
+            module: &module,
+            stage: ShaderStage::Compute,
+            shader_model: (6, 6),
+            entry_name: "main".into(),
+            entry_body_idx: 0,
+            threads_per_threadgroup: [8, 1, 1],
+            inputs: vec![],
+            outputs: vec![],
+            cbvs: vec![DxilResource {
+                class: DxilResourceClass::Cbv,
+                record_id: 0,
+                name: "cb0".into(),
+                space: 0,
+                lower_bound: 0,
+                range_size: 1,
+                shape: DxilResourceShape::CBuffer,
+                comp_type: DxilCompType::Invalid,
+                struct_stride: 0,
+                cb_size_bytes: 64,
+                sample_count: 0,
+                globally_coherent: false,
+                has_counter: false,
+                is_comparison_sampler: false,
+            }],
+            srvs: vec![DxilResource {
+                class: DxilResourceClass::Srv,
+                record_id: 0,
+                name: "t0".into(),
+                space: 0,
+                lower_bound: 0,
+                range_size: 1,
+                shape: DxilResourceShape::RawBuffer,
+                comp_type: DxilCompType::U32,
+                struct_stride: 0,
+                cb_size_bytes: 0,
+                sample_count: 0,
+                globally_coherent: false,
+                has_counter: false,
+                is_comparison_sampler: false,
+            }],
+            uavs: vec![DxilResource {
+                class: DxilResourceClass::Uav,
+                record_id: 0,
+                name: "u0".into(),
+                space: 0,
+                lower_bound: 0,
+                range_size: 1,
+                shape: DxilResourceShape::RawBuffer,
+                comp_type: DxilCompType::U32,
+                struct_stride: 0,
+                cb_size_bytes: 0,
+                sample_count: 0,
+                globally_coherent: false,
+                has_counter: false,
+                is_comparison_sampler: false,
+            }],
+            samplers: vec![],
+        };
+        let tr = mt4_dxil::emit_wgsl(&prog).expect("emit multi-block DXIL CS WGSL");
+        assert!(tr.wgsl_source.contains("array<atomic<u32>>"));
+        assert!(tr.wgsl_source.contains("atomicLoad("));
+        assert!(tr.wgsl_source.contains("atomicStore("));
+        assert_wgsl_valid("dxil_multiblock_cs_pack_atomic", &tr.wgsl_source);
+    }
+
+    // 2. Vertex shader: LoadInput + cbufferLoadLegacy + StoreOutput (@builtin(position) & @location(0))
+    {
+        let mut lc = HashMap::new();
+        let mut vt = HashMap::new();
+        let mut put_i = |id: usize, v: u64| {
+            lc.insert(id, ConstVal::Int(1, v));
+            vt.insert(id, 1);
+        };
+        put_i(100, 57);
+        put_i(101, 2);
+        put_i(102, 0);
+        put_i(103, 1);
+        put_i(104, 2);
+        put_i(105, 3);
+        put_i(106, 4);
+        put_i(107, 5);
+        put_i(108, 59);
+        let insts = vec![
+            Inst {
+                value_id: Some(1),
+                ty: 6,
+                kind: InstKind::Call {
+                    callee: 900,
+                    args: vec![100, 101, 102, 102, 102],
+                },
+            },
+            Inst {
+                value_id: Some(2),
+                ty: 5,
+                kind: InstKind::Call {
+                    callee: 912,
+                    args: vec![108, 1, 102],
+                },
+            },
+            Inst {
+                value_id: Some(3),
+                ty: 2,
+                kind: InstKind::ExtractVal {
+                    agg: 2,
+                    indices: vec![0],
+                },
+            },
+            Inst {
+                value_id: Some(4),
+                ty: 2,
+                kind: InstKind::Call {
+                    callee: 908,
+                    args: vec![106, 102, 102, 102],
+                },
+            },
+            Inst {
+                value_id: Some(5),
+                ty: 2,
+                kind: InstKind::BinOp {
+                    op: 0,
+                    lhs: 3,
+                    rhs: 4,
+                    fast_math_flags: 0,
+                },
+            },
+            Inst {
+                value_id: None,
+                ty: 0,
+                kind: InstKind::Call {
+                    callee: 909,
+                    args: vec![107, 102, 102, 102, 5],
+                },
+            },
+            Inst {
+                value_id: None,
+                ty: 0,
+                kind: InstKind::Call {
+                    callee: 909,
+                    args: vec![107, 103, 102, 102, 4],
+                },
+            },
+            Inst {
+                value_id: None,
+                ty: 0,
+                kind: InstKind::Ret { val: None },
+            },
+        ];
+        vt.insert(2, 5);
+        vt.insert(3, 2);
+        vt.insert(4, 2);
+        vt.insert(5, 2);
+        let module = LlvmModule {
+            types: make_types(),
+            globals: vec![],
+            functions: make_fns(),
+            global_consts: HashMap::new(),
+            value_types: HashMap::new(),
+            value_names: HashMap::new(),
+            metadata: vec![],
+            named_metadata: HashMap::new(),
+            bodies: vec![FunctionBody {
+                decl_idx: 0,
+                param_value_ids: vec![],
+                local_consts: lc,
+                value_types: vt,
+                blocks: vec![BasicBlock {
+                    instructions: insts,
+                }],
+            }],
+            num_module_values: 200,
+        };
+        let prog = DxilProgram {
+            module: &module,
+            stage: ShaderStage::Vertex,
+            shader_model: (6, 0),
+            entry_name: "main".into(),
+            entry_body_idx: 0,
+            threads_per_threadgroup: [0, 0, 0],
+            inputs: vec![DxilSigElement {
+                sig_id: 0,
+                semantic_name: "POSITION".into(),
+                semantic_index: 0,
+                comp_type: DxilCompType::F32,
+                semantic_kind: DxilSemanticKind::Arbitrary,
+                interp_mode: DxilInterpMode::Undefined,
+                rows: 1,
+                cols: 4,
+                start_row: 0,
+                start_col: 0,
+            }],
+            outputs: vec![
+                DxilSigElement {
+                    sig_id: 0,
+                    semantic_name: "SV_Position".into(),
+                    semantic_index: 0,
+                    comp_type: DxilCompType::F32,
+                    semantic_kind: DxilSemanticKind::Position,
+                    interp_mode: DxilInterpMode::Undefined,
+                    rows: 1,
+                    cols: 4,
+                    start_row: 0,
+                    start_col: 0,
+                },
+                DxilSigElement {
+                    sig_id: 1,
+                    semantic_name: "COLOR".into(),
+                    semantic_index: 0,
+                    comp_type: DxilCompType::F32,
+                    semantic_kind: DxilSemanticKind::Arbitrary,
+                    interp_mode: DxilInterpMode::Linear,
+                    rows: 1,
+                    cols: 4,
+                    start_row: 1,
+                    start_col: 0,
+                },
+            ],
+            cbvs: vec![DxilResource {
+                class: DxilResourceClass::Cbv,
+                record_id: 0,
+                name: "cb0".into(),
+                space: 0,
+                lower_bound: 0,
+                range_size: 1,
+                shape: DxilResourceShape::CBuffer,
+                comp_type: DxilCompType::Invalid,
+                struct_stride: 0,
+                cb_size_bytes: 64,
+                sample_count: 0,
+                globally_coherent: false,
+                has_counter: false,
+                is_comparison_sampler: false,
+            }],
+            srvs: vec![],
+            uavs: vec![],
+            samplers: vec![],
+        };
+        let tr = mt4_dxil::emit_wgsl(&prog).expect("emit DXIL VS WGSL");
+        assert!(tr.wgsl_source.contains("@builtin(position)"));
+        assert_wgsl_valid("dxil_vs_transform", &tr.wgsl_source);
+    }
+
+    // 3. Pixel shader: LoadInput + Texture2D t0 sample + Texture2D t1 sampleCmp depth + StoreOutput
+    {
+        let mut lc = HashMap::new();
+        let mut vt = HashMap::new();
+        let mut put_i = |id: usize, v: u64| {
+            lc.insert(id, ConstVal::Int(1, v));
+            vt.insert(id, 1);
+        };
+        put_i(100, 57); // createHandle
+        put_i(101, 0); // SRV / zero
+        put_i(102, 1); // reg/id 1
+        put_i(103, 3); // Sampler
+        put_i(104, 4); // loadInput
+        put_i(105, 5); // storeOutput
+        put_i(106, 60); // sample
+        put_i(107, 64); // sampleCmp
+        lc.insert(108, ConstVal::FloatBits(2, 0.5f32.to_bits() as u64));
+        vt.insert(108, 2);
+        let insts = vec![
+            Inst {
+                value_id: Some(1),
+                ty: 6,
+                kind: InstKind::Call {
+                    callee: 900,
+                    args: vec![100, 101, 101, 101, 101], // t0
+                },
+            },
+            Inst {
+                value_id: Some(2),
+                ty: 6,
+                kind: InstKind::Call {
+                    callee: 900,
+                    args: vec![100, 101, 102, 102, 101], // t1 (depth)
+                },
+            },
+            Inst {
+                value_id: Some(3),
+                ty: 6,
+                kind: InstKind::Call {
+                    callee: 900,
+                    args: vec![100, 103, 101, 101, 101], // s0
+                },
+            },
+            Inst {
+                value_id: Some(4),
+                ty: 6,
+                kind: InstKind::Call {
+                    callee: 900,
+                    args: vec![100, 103, 102, 102, 101], // s1 (cmp)
+                },
+            },
+            Inst {
+                value_id: Some(5),
+                ty: 2,
+                kind: InstKind::Call {
+                    callee: 908,
+                    args: vec![104, 101, 101, 101],
+                },
+            },
+            Inst {
+                value_id: Some(6),
+                ty: 5,
+                kind: InstKind::Call {
+                    callee: 910,
+                    args: vec![106, 1, 3, 5, 5, 108, 108, 101, 101, 101],
+                },
+            },
+            Inst {
+                value_id: Some(7),
+                ty: 5,
+                kind: InstKind::Call {
+                    callee: 911,
+                    args: vec![107, 2, 4, 5, 5, 108, 108, 101, 101, 101, 108],
+                },
+            },
+            Inst {
+                value_id: Some(8),
+                ty: 2,
+                kind: InstKind::ExtractVal {
+                    agg: 6,
+                    indices: vec![0],
+                },
+            },
+            Inst {
+                value_id: Some(9),
+                ty: 2,
+                kind: InstKind::ExtractVal {
+                    agg: 7,
+                    indices: vec![0],
+                },
+            },
+            Inst {
+                value_id: Some(10),
+                ty: 2,
+                kind: InstKind::BinOp {
+                    op: 2,
+                    lhs: 8,
+                    rhs: 9,
+                    fast_math_flags: 0,
+                },
+            },
+            Inst {
+                value_id: None,
+                ty: 0,
+                kind: InstKind::Call {
+                    callee: 909,
+                    args: vec![105, 101, 101, 101, 10],
+                },
+            },
+            Inst {
+                value_id: None,
+                ty: 0,
+                kind: InstKind::Ret { val: None },
+            },
+        ];
+        for id in [5, 8, 9, 10] {
+            vt.insert(id, 2);
+        }
+        vt.insert(6, 5);
+        vt.insert(7, 5);
+        let module = LlvmModule {
+            types: make_types(),
+            globals: vec![],
+            functions: make_fns(),
+            global_consts: HashMap::new(),
+            value_types: HashMap::new(),
+            value_names: HashMap::new(),
+            metadata: vec![],
+            named_metadata: HashMap::new(),
+            bodies: vec![FunctionBody {
+                decl_idx: 0,
+                param_value_ids: vec![],
+                local_consts: lc,
+                value_types: vt,
+                blocks: vec![BasicBlock {
+                    instructions: insts,
+                }],
+            }],
+            num_module_values: 200,
+        };
+        let prog = DxilProgram {
+            module: &module,
+            stage: ShaderStage::Pixel,
+            shader_model: (6, 0),
+            entry_name: "main".into(),
+            entry_body_idx: 0,
+            threads_per_threadgroup: [0, 0, 0],
+            inputs: vec![DxilSigElement {
+                sig_id: 0,
+                semantic_name: "TEXCOORD".into(),
+                semantic_index: 0,
+                comp_type: DxilCompType::F32,
+                semantic_kind: DxilSemanticKind::Arbitrary,
+                interp_mode: DxilInterpMode::Linear,
+                rows: 1,
+                cols: 2,
+                start_row: 0,
+                start_col: 0,
+            }],
+            outputs: vec![DxilSigElement {
+                sig_id: 0,
+                semantic_name: "SV_Target".into(),
+                semantic_index: 0,
+                comp_type: DxilCompType::F32,
+                semantic_kind: DxilSemanticKind::Target,
+                interp_mode: DxilInterpMode::Undefined,
+                rows: 1,
+                cols: 4,
+                start_row: 0,
+                start_col: 0,
+            }],
+            cbvs: vec![],
+            srvs: vec![
+                DxilResource {
+                    class: DxilResourceClass::Srv,
+                    record_id: 0,
+                    name: "t0".into(),
+                    space: 0,
+                    lower_bound: 0,
+                    range_size: 1,
+                    shape: DxilResourceShape::Texture2D,
+                    comp_type: DxilCompType::F32,
+                    struct_stride: 0,
+                    cb_size_bytes: 0,
+                    sample_count: 0,
+                    globally_coherent: false,
+                    has_counter: false,
+                    is_comparison_sampler: false,
+                },
+                DxilResource {
+                    class: DxilResourceClass::Srv,
+                    record_id: 1,
+                    name: "t1".into(),
+                    space: 0,
+                    lower_bound: 1,
+                    range_size: 1,
+                    shape: DxilResourceShape::Texture2D,
+                    comp_type: DxilCompType::F32,
+                    struct_stride: 0,
+                    cb_size_bytes: 0,
+                    sample_count: 0,
+                    globally_coherent: false,
+                    has_counter: false,
+                    is_comparison_sampler: false,
+                },
+            ],
+            uavs: vec![],
+            samplers: vec![
+                DxilResource {
+                    class: DxilResourceClass::Sampler,
+                    record_id: 0,
+                    name: "s0".into(),
+                    space: 0,
+                    lower_bound: 0,
+                    range_size: 1,
+                    shape: DxilResourceShape::Sampler,
+                    comp_type: DxilCompType::Invalid,
+                    struct_stride: 0,
+                    cb_size_bytes: 0,
+                    sample_count: 0,
+                    globally_coherent: false,
+                    has_counter: false,
+                    is_comparison_sampler: false,
+                },
+                DxilResource {
+                    class: DxilResourceClass::Sampler,
+                    record_id: 1,
+                    name: "s1".into(),
+                    space: 0,
+                    lower_bound: 1,
+                    range_size: 1,
+                    shape: DxilResourceShape::Sampler,
+                    comp_type: DxilCompType::Invalid,
+                    struct_stride: 0,
+                    cb_size_bytes: 0,
+                    sample_count: 0,
+                    globally_coherent: false,
+                    has_counter: false,
+                    is_comparison_sampler: true,
+                },
+            ],
+        };
+        let tr = mt4_dxil::emit_wgsl(&prog).expect("emit DXIL PS WGSL");
+        assert!(tr.wgsl_source.contains("texture_depth_2d"));
+        assert!(tr.wgsl_source.contains("sampler_comparison"));
+        assert_wgsl_valid("dxil_ps_sample_shadow", &tr.wgsl_source);
     }
 }

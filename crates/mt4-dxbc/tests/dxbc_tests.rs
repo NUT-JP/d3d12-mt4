@@ -745,5 +745,354 @@ fn xorshift64_fuzz_no_panic_2000_cases() {
         let _ = reflect_dxbc(&input);
         let _ = translate_dxbc_to_msl(&input, &plan);
         let _ = translate_dxbc_standalone(&input);
+        let _ = mt4_dxbc::translate_dxbc_to_wgsl(&input);
     }
+}
+
+fn assert_wgsl_valid(name: &str, wgsl: &str) {
+    let module = naga::front::wgsl::parse_str(wgsl).unwrap_or_else(|err| {
+        panic!(
+            "naga WGSL parse failed for {name}:\n{}\n--- WGSL ---\n{wgsl}",
+            err.emit_to_string(wgsl)
+        )
+    });
+    let mut validator = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    );
+    validator.validate(&module).unwrap_or_else(|err| {
+        panic!(
+            "naga WGSL validation failed for {name}:\n{}\n--- WGSL ---\n{wgsl}",
+            err.emit_to_string(wgsl)
+        )
+    });
+}
+
+#[test]
+fn translates_sm5_cs_branching_atomics_srv_tgsm_to_valid_wgsl() {
+    let mut cs: Vec<u32> = vec![
+        0x0005_0050, // cs_5_0
+        0,
+        op(155, 4), // dcl_thread_group 8, 1, 1
+        8,
+        1,
+        1,
+        op(104, 2), // dcl_temps 2
+        2,
+    ];
+    // dcl_constantbuffer cb0[2]
+    cs.push(op(89, 4));
+    cs.extend_from_slice(&op2d(8, 0, 2, 0, 0));
+    // dcl_resource_raw t0
+    cs.push(op(161, 3));
+    cs.extend_from_slice(&op1d(7, 0, 0, 0));
+    // dcl_uav_raw u0 (globally coherent)
+    cs.push(op(157 | (1 << 16), 3));
+    cs.extend_from_slice(&op1d(30, 0, 0, 0));
+    // dcl_tgsm_raw g0, 64
+    cs.push(op(159, 4));
+    cs.extend_from_slice(&op1d(32, 0, 0, 0));
+    cs.push(64);
+    // mov r0.x, vThreadID.x
+    cs.push(op(54, 4));
+    cs.extend_from_slice(&op1d(0, 0, 0, 1));
+    cs.push(op0d(32, 2, 2, 0));
+    // store_raw g0.x, l(0), r0.x
+    cs.push(op(166, 7));
+    cs.extend_from_slice(&op1d(32, 0, 0, 1));
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(0);
+    cs.extend_from_slice(&op1d(0, 0, 2, 0));
+    // sync_g_t (controls = 0x1)
+    cs.push(op(190 | (1 << 11), 1));
+    // ld_raw r1.x, l(0), t0.xxxx
+    cs.push(op(165, 7));
+    cs.extend_from_slice(&op1d(0, 1, 0, 1));
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(0);
+    cs.extend_from_slice(&op1d(7, 0, 2, 0));
+    // ult r0.y, r0.x, cb0[0].x
+    cs.push(op(79, 8));
+    cs.extend_from_slice(&op1d(0, 0, 0, 2));
+    cs.extend_from_slice(&op1d(0, 0, 2, 0));
+    cs.extend_from_slice(&op2d(8, 0, 0, 2, 0));
+    // if_nz r0.y
+    cs.push(op(31 | (1 << 18), 3));
+    cs.extend_from_slice(&op1d(0, 0, 2, 1));
+    //   iadd r1.x, r1.x, cb0[0].y
+    cs.push(op(30, 8));
+    cs.extend_from_slice(&op1d(0, 1, 0, 1));
+    cs.extend_from_slice(&op1d(0, 1, 2, 0));
+    cs.extend_from_slice(&op2d(8, 0, 0, 2, 1));
+    //   atomic_iadd u0, l(0), r1.x
+    cs.push(op(173, 7));
+    cs.extend_from_slice(&op1d(30, 0, 0, 0));
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(0);
+    cs.extend_from_slice(&op1d(0, 1, 2, 0));
+    //   atomic_iadd u0, l(4), r0.x (second atomic in same block tests unique temp names)
+    cs.push(op(173, 7));
+    cs.extend_from_slice(&op1d(30, 0, 0, 0));
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(4);
+    cs.extend_from_slice(&op1d(0, 0, 2, 0));
+    //   store_raw u0.x, l(8), r1.x
+    cs.push(op(166, 7));
+    cs.extend_from_slice(&op1d(30, 0, 0, 1));
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(8);
+    cs.extend_from_slice(&op1d(0, 1, 2, 0));
+    // else
+    cs.push(op(18, 1));
+    //   store_raw u0.x, l(0), l(0)
+    cs.push(op(166, 7));
+    cs.extend_from_slice(&op1d(30, 0, 0, 1));
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(0);
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(0);
+    // endif
+    cs.push(op(21, 1));
+    // ret
+    cs.push(op(62, 1));
+    cs[1] = cs.len() as u32;
+
+    let blob = wrap_dxbc(&[(
+        b"SHEX",
+        &cs.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+    )]);
+    let tr = mt4_dxbc::translate_dxbc_to_wgsl(&blob).expect("translate cs_5_0 to WGSL");
+    assert_eq!(tr.stage, ShaderStage::Compute);
+    assert_eq!(tr.entry_point, "main_cs");
+    assert_eq!(tr.threads_per_threadgroup, [8, 1, 1]);
+    assert_eq!(tr.bindings.len(), 3);
+    assert!(tr.wgsl_source.contains("var<workgroup> tgsm0:"));
+    assert!(tr.wgsl_source.contains("workgroupBarrier();"));
+    assert!(tr.wgsl_source.contains("array<atomic<u32>>"));
+    assert_wgsl_valid("dxbc_cs_branching_atomics_tgsm", &tr.wgsl_source);
+}
+
+#[test]
+fn translates_sm5_vs_and_ps_to_valid_wgsl() {
+    // Vertex shader with cb0, dp4, float position/color, and uint varying (@interpolate(flat))
+    let isgn_vs = make_sig_chunk(&[
+        ("POSITION", 0, 0, 3, 0, 0xF, 0x0),
+        ("COLOR", 0, 0, 3, 1, 0xF, 0x0),
+        ("TEXCOORD", 0, 0, 1, 2, 0x1, 0x0),
+    ]);
+    let osgn_vs = make_sig_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF, 0x0),
+        ("COLOR", 0, 0, 3, 1, 0xF, 0x0),
+        ("TEXCOORD", 0, 0, 1, 2, 0x1, 0x0),
+    ]);
+    let mut vs: Vec<u32> = vec![0x0001_0050, 0];
+    vs.push(op(89, 4));
+    vs.extend_from_slice(&op2d(8, 0, 4, 0, 0));
+    vs.push(op(95, 3));
+    vs.extend_from_slice(&op1d(1, 0, 0, 0xF));
+    vs.push(op(95, 3));
+    vs.extend_from_slice(&op1d(1, 1, 0, 0xF));
+    vs.push(op(95, 3));
+    vs.extend_from_slice(&op1d(1, 2, 0, 0x1));
+    vs.push(op(103, 4));
+    vs.extend_from_slice(&op1d(2, 0, 0, 0xF));
+    vs.push(1);
+    vs.push(op(101, 3));
+    vs.extend_from_slice(&op1d(2, 1, 0, 0xF));
+    vs.push(op(101, 3));
+    vs.extend_from_slice(&op1d(2, 2, 0, 0x1));
+    for row in 0..4u32 {
+        vs.push(op(17, 8));
+        vs.extend_from_slice(&op1d(2, 0, 0, 1 << row));
+        vs.extend_from_slice(&op1d(1, 0, 1, 0xE4));
+        vs.extend_from_slice(&op2d(8, 0, row, 1, 0xE4));
+    }
+    vs.push(op(54, 5));
+    vs.extend_from_slice(&op1d(2, 1, 0, 0xF));
+    vs.extend_from_slice(&op1d(1, 1, 1, 0xE4));
+    vs.push(op(54, 5));
+    vs.extend_from_slice(&op1d(2, 2, 0, 0x1));
+    vs.extend_from_slice(&op1d(1, 2, 2, 0));
+    vs.push(op(62, 1));
+    vs[1] = vs.len() as u32;
+    let vs_blob = wrap_dxbc(&[
+        (b"ISGN", &isgn_vs),
+        (b"OSGN", &osgn_vs),
+        (
+            b"SHEX",
+            &vs.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+        ),
+    ]);
+    let vs_tr = mt4_dxbc::translate_dxbc_to_wgsl(&vs_blob).expect("translate vs_5_0 to WGSL");
+    assert_eq!(vs_tr.stage, ShaderStage::Vertex);
+    assert!(vs_tr.wgsl_source.contains("@builtin(position)"));
+    assert!(vs_tr.wgsl_source.contains("@interpolate(flat)"));
+    assert_wgsl_valid("dxbc_vs_transform", &vs_tr.wgsl_source);
+
+    // Pixel shader with cb0 + two sample calls in one block + depth sample_c
+    let isgn_ps = make_sig_chunk(&[
+        ("SV_Position", 0, 1, 3, 0, 0xF, 0x0),
+        ("TEXCOORD", 0, 0, 3, 1, 0x3, 0x0),
+    ]);
+    let osgn_ps = make_sig_chunk(&[("SV_Target", 0, 64, 3, 0, 0xF, 0x0)]);
+    let mut ps: Vec<u32> = vec![0x0000_0050, 0, op(104, 2), 2];
+    ps.push(op(89, 4));
+    ps.extend_from_slice(&op2d(8, 0, 1, 0, 0));
+    ps.push(op(88 | (3 << 11), 4));
+    ps.extend_from_slice(&op1d(7, 0, 0, 0));
+    ps.push(0x5555);
+    ps.push(op(88 | (3 << 11), 4));
+    ps.extend_from_slice(&op1d(7, 1, 0, 0));
+    ps.push(0x5555);
+    ps.push(op(90, 3));
+    ps.extend_from_slice(&op1d(6, 0, 0, 0));
+    ps.push(op(90 | (1 << 11), 3));
+    ps.extend_from_slice(&op1d(6, 1, 0, 0));
+    ps.push(op(98 | (2 << 11), 3));
+    ps.extend_from_slice(&op1d(1, 1, 0, 0x3));
+    ps.push(op(101, 3));
+    ps.extend_from_slice(&op1d(2, 0, 0, 0xF));
+    // sample r0, v1, t0, s0
+    ps.push(op(69, 9));
+    ps.extend_from_slice(&op1d(0, 0, 0, 0xF));
+    ps.extend_from_slice(&op1d(1, 1, 1, 0xE4));
+    ps.extend_from_slice(&op1d(7, 0, 1, 0xE4));
+    ps.extend_from_slice(&op1d(6, 0, 0, 0));
+    // sample r1, v1, t0, s0 (second sample tests unique lexical temp names)
+    ps.push(op(69, 9));
+    ps.extend_from_slice(&op1d(0, 1, 0, 0xF));
+    ps.extend_from_slice(&op1d(1, 1, 1, 0xE4));
+    ps.extend_from_slice(&op1d(7, 0, 1, 0xE4));
+    ps.extend_from_slice(&op1d(6, 0, 0, 0));
+    // sample_c r1.x, v1, t1, s1, l(0.5)
+    ps.push(op(70, 11));
+    ps.extend_from_slice(&op1d(0, 1, 0, 0x1));
+    ps.extend_from_slice(&op1d(1, 1, 1, 0xE4));
+    ps.extend_from_slice(&op1d(7, 1, 1, 0xE4));
+    ps.extend_from_slice(&op1d(6, 1, 0, 0));
+    ps.push(op0d(4, 1, 0, 0));
+    ps.push(0.5f32.to_bits());
+    // mul r0, r0, cb0[0]
+    ps.push(op(56, 8));
+    ps.extend_from_slice(&op1d(0, 0, 0, 0xF));
+    ps.extend_from_slice(&op1d(0, 0, 1, 0xE4));
+    ps.extend_from_slice(&op2d(8, 0, 0, 1, 0xE4));
+    // mul o0, r0, r1.xxxx
+    ps.push(op(56, 7));
+    ps.extend_from_slice(&op1d(2, 0, 0, 0xF));
+    ps.extend_from_slice(&op1d(0, 0, 1, 0xE4));
+    ps.extend_from_slice(&op1d(0, 1, 2, 0));
+    ps.push(op(62, 1));
+    ps[1] = ps.len() as u32;
+    let ps_blob = wrap_dxbc(&[
+        (b"ISGN", &isgn_ps),
+        (b"OSGN", &osgn_ps),
+        (
+            b"SHEX",
+            &ps.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+        ),
+    ]);
+    let ps_tr = mt4_dxbc::translate_dxbc_to_wgsl(&ps_blob).expect("translate ps_5_0 to WGSL");
+    assert_eq!(ps_tr.stage, ShaderStage::Pixel);
+    assert!(ps_tr.wgsl_source.contains("texture_depth_2d"));
+    assert!(ps_tr.wgsl_source.contains("sampler_comparison"));
+    assert_wgsl_valid("dxbc_ps_albedo_shadow", &ps_tr.wgsl_source);
+}
+
+#[test]
+fn translates_sm5_bitfield_and_alu_ops_to_valid_wgsl() {
+    let mut cs: Vec<u32> = vec![
+        0x0005_0050,
+        0,
+        op(155, 4),
+        1,
+        1,
+        1,
+        op(104, 2),
+        2,
+    ];
+    // dcl_uav_raw u0
+    cs.push(op(157, 3));
+    cs.extend_from_slice(&op1d(30, 0, 0, 0));
+    // mov r0.x, vThreadID.x
+    cs.push(op(54, 4));
+    cs.extend_from_slice(&op1d(0, 0, 0, 1));
+    cs.push(op0d(32, 2, 2, 0));
+    // ubfe r0.y, l(4), l(2), r0.x
+    cs.push(op(87, 9));
+    cs.extend_from_slice(&op1d(0, 0, 0, 2));
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(4);
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(2);
+    cs.extend_from_slice(&op1d(0, 0, 2, 0));
+    // ibfe r0.z, l(4), l(2), r0.x
+    cs.push(op(81, 9));
+    cs.extend_from_slice(&op1d(0, 0, 0, 4));
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(4);
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(2);
+    cs.extend_from_slice(&op1d(0, 0, 2, 0));
+    // bfi r0.w, l(4), l(4), r0.y, r0.z
+    cs.push(op(140, 11));
+    cs.extend_from_slice(&op1d(0, 0, 0, 8));
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(4);
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(4);
+    cs.extend_from_slice(&op1d(0, 0, 2, 1));
+    cs.extend_from_slice(&op1d(0, 0, 2, 2));
+    // countbits r1.x, r0.w
+    cs.push(op(134, 5));
+    cs.extend_from_slice(&op1d(0, 1, 0, 1));
+    cs.extend_from_slice(&op1d(0, 0, 2, 3));
+    // bfrev r1.y, r0.w
+    cs.push(op(141, 5));
+    cs.extend_from_slice(&op1d(0, 1, 0, 2));
+    cs.extend_from_slice(&op1d(0, 0, 2, 3));
+    // utof r1.z, r1.x
+    cs.push(op(86, 5));
+    cs.extend_from_slice(&op1d(0, 1, 0, 4));
+    cs.extend_from_slice(&op1d(0, 1, 2, 0));
+    // sincos r1.x, r1.y, r1.z
+    cs.push(op(77, 7));
+    cs.extend_from_slice(&op1d(0, 1, 0, 1));
+    cs.extend_from_slice(&op1d(0, 1, 0, 2));
+    cs.extend_from_slice(&op1d(0, 1, 2, 2));
+    // ftoi r1.x, r1.x
+    cs.push(op(27, 5));
+    cs.extend_from_slice(&op1d(0, 1, 0, 1));
+    cs.extend_from_slice(&op1d(0, 1, 2, 0));
+    // ftou r1.y, r1.y
+    cs.push(op(28, 5));
+    cs.extend_from_slice(&op1d(0, 1, 0, 2));
+    cs.extend_from_slice(&op1d(0, 1, 2, 1));
+    // ishr r1.z, r1.x, l(1)
+    cs.push(op(42, 7));
+    cs.extend_from_slice(&op1d(0, 1, 0, 4));
+    cs.extend_from_slice(&op1d(0, 1, 2, 0));
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(1);
+    // udiv r1.w, r1.y, l(3)
+    cs.push(op(78, 7));
+    cs.extend_from_slice(&op1d(0, 1, 0, 8));
+    cs.extend_from_slice(&op1d(0, 1, 2, 1));
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(3);
+    // store_raw u0.x, l(0), r1.w
+    cs.push(op(166, 7));
+    cs.extend_from_slice(&op1d(30, 0, 0, 1));
+    cs.push(op0d(4, 1, 0, 0));
+    cs.push(0);
+    cs.extend_from_slice(&op1d(0, 1, 2, 3));
+    cs.push(op(62, 1));
+    cs[1] = cs.len() as u32;
+
+    let blob = wrap_dxbc(&[(
+        b"SHEX",
+        &cs.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+    )]);
+    let tr = mt4_dxbc::translate_dxbc_to_wgsl(&blob).expect("translate bitfield/ALU CS to WGSL");
+    assert_wgsl_valid("dxbc_cs_bitfield_alu", &tr.wgsl_source);
 }

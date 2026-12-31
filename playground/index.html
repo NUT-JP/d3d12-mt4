@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>d3d12-mt4 Shader Playground — Pure-Rust DXBC &amp; DXIL → Metal</title>
+  <title>d3d12-mt4 Shader Playground — Pure-Rust DXBC &amp; DXIL → Metal / WebGPU</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <h1>d3d12-mt4 <span>Shader Playground</span></h1>
-      <p class="subtitle">Pure-Rust · Zero-LLVM · WebAssembly · DXBC (SM4/5) &amp; DXIL (SM6.0–6.6) → Metal</p>
+      <p class="subtitle">Pure-Rust · Zero-LLVM · WebAssembly · DXBC (SM4/5) &amp; DXIL (SM6.0–6.6) → Metal 4 (MSL) &amp; WebGPU (WGSL)</p>
     </div>
     <nav class="links">
       <a href="https://github.com/NUT-JP/d3d12-mt4" target="_blank" rel="noreferrer">GitHub</a>
@@ -28,6 +28,14 @@
         <option value="1">SM5.0 DXBC Compute — Branching &amp; UAV Atomics</option>
         <option value="2">SM5.0 DXBC Vertex — 3D Transform &amp; Color</option>
         <option value="3">SM5.0 DXBC Pixel — Albedo Sample &amp; PCF Shadow</option>
+      </select>
+    </div>
+
+    <div class="control-group">
+      <label for="targetSelect">Output Target</label>
+      <select id="targetSelect">
+        <option value="msl">Metal Shading Language (MSL)</option>
+        <option value="wgsl">WebGPU Shading Language (WGSL)</option>
       </select>
     </div>
 
@@ -61,7 +69,7 @@
       <pre id="irOutput" class="code-view">Loading WebAssembly module…</pre>
 
       <details id="reflectionPanel" class="reflection-panel" open>
-        <summary>Shader Reflection &amp; Metal Binding Map</summary>
+        <summary id="reflectionTitle">Shader Reflection &amp; Metal Binding Map</summary>
         <div class="reflection-body">
           <div id="summaryGrid" class="summary-grid"></div>
           <table class="binding-table">
@@ -70,7 +78,7 @@
                 <th>Kind</th>
                 <th>D3D Register</th>
                 <th>Space</th>
-                <th>Metal Slot</th>
+                <th id="bindingSlotHeader">Metal Slot</th>
                 <th>Identifier</th>
               </tr>
             </thead>
@@ -82,13 +90,49 @@
 
     <section class="pane">
       <div class="pane-header">
-        <h2>Generated Metal Shading Language (MSL)</h2>
+        <h2 id="outputTitle">Generated Metal Shading Language (MSL)</h2>
         <div class="pane-actions">
           <button id="copyBtn" type="button" class="btn btn-small">Copy MSL</button>
           <button id="downloadBtn" type="button" class="btn btn-small">Download .metal</button>
         </div>
       </div>
       <pre id="mslOutput" class="code-view">Loading WebAssembly module…</pre>
+
+      <details id="webgpuPanel" class="webgpu-panel" open>
+        <summary>
+          <span>Live WebGPU Validator &amp; Compute Runner</span>
+          <span id="gpuStatusBadge" class="badge badge-muted">Checking WebGPU…</span>
+        </summary>
+        <div class="webgpu-body">
+          <p id="gpuInfo" class="gpu-info">Validating generated WGSL on your browser GPU when available.</p>
+          <pre id="gpuDiagnostics" class="gpu-diag" hidden></pre>
+          <div id="computeRunner" class="compute-runner" hidden>
+            <div class="runner-inputs">
+              <div class="runner-field">
+                <label for="cb0x">cb0[0].x</label>
+                <input id="cb0x" type="number" min="0" max="4294967295" value="8" />
+              </div>
+              <div class="runner-field">
+                <label for="cb0y">cb0[0].y</label>
+                <input id="cb0y" type="number" min="0" max="4294967295" value="100" />
+              </div>
+              <div class="runner-field">
+                <label for="cb0z">cb0[0].z</label>
+                <input id="cb0z" type="number" min="0" max="4294967295" value="0" />
+              </div>
+              <div class="runner-field">
+                <label for="cb0w">cb0[0].w</label>
+                <input id="cb0w" type="number" min="0" max="4294967295" value="0" />
+              </div>
+              <button id="runGpuBtn" type="button" class="btn btn-secondary">Run Compute on WebGPU</button>
+            </div>
+            <div id="gpuOutputWrap" class="gpu-output-wrap" hidden>
+              <div class="gpu-output-meta" id="gpuOutputMeta"></div>
+              <pre id="gpuOutputWords" class="gpu-output-words"></pre>
+            </div>
+          </div>
+        </div>
+      </details>
     </section>
   </main>
 

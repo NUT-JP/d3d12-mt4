@@ -13,3 +13,6 @@ categories = ["graphics", "compilers", "rendering"]
 
 [dependencies]
 mt4-dxbc = { version = "0.2.0", path = "../mt4-dxbc" }
+
+[dev-dependencies]
+naga = { version = "31", default-features = false, features = ["wgsl-in"] }

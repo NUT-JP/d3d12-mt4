@@ -35,6 +35,7 @@ pub mod container;
 pub mod msl;
 pub mod reflect;
 pub mod sm5;
+pub mod wgsl;
 
 use core::fmt;
 
@@ -44,6 +45,7 @@ pub use reflect::{
     DxbcResourceInfo, DxbcSamplerInfo,
 };
 pub use sm5::Sm5Program;
+pub use wgsl::{emit_wgsl, translate_dxbc_to_wgsl, WgslBinding, WgslBindingKind, WgslDxbcTranslation};
 
 /// Base Metal vertex `[[attribute(N)]]` index matching Apple Metal Shader Converter ABI.
 pub const STAGE_IN_ATTRIBUTE_START_INDEX: u32 = 11;

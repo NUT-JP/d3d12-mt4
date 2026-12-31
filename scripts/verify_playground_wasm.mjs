@@ -29,6 +29,20 @@ for (let presetId = 0; presetId <= 3; presetId++) {
     assert.equal(data.ok, true, `preset ${presetId} mode ${mode} failed: ${data.error}`);
     assert.ok(data.msl_source.length > 50, `preset ${presetId} mode ${mode} empty MSL`);
     assert.ok(data.ir_source.length > 20, `preset ${presetId} mode ${mode} empty IR`);
+    assert.equal(data.wgsl_error, "", `preset ${presetId} mode ${mode} WGSL error: ${data.wgsl_error}`);
+    assert.ok(data.wgsl_source.length > 50, `preset ${presetId} mode ${mode} empty WGSL`);
+    assert.ok(
+      typeof data.wgsl_entry_point === "string" && data.wgsl_entry_point.startsWith("main_"),
+      `preset ${presetId} mode ${mode} bad WGSL entry point: ${data.wgsl_entry_point}`
+    );
+    assert.ok(
+      Array.isArray(data.wgsl_bindings) && data.wgsl_bindings.length > 0,
+      `preset ${presetId} mode ${mode} missing WGSL bindings`
+    );
+    assert.ok(
+      data.wgsl_source.includes("@group(0) @binding(0)"),
+      `preset ${presetId} mode ${mode} missing @group(0) @binding(0)`
+    );
     assert.equal(data.binding_model, mode === 0 ? "standalone" : "mt4-bindless");
     if (mode === 0) {
       assert.ok(Array.isArray(data.bindings) && data.bindings.length > 0, `preset ${presetId} missing standalone bindings`);
